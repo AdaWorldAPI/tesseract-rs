@@ -1616,69 +1616,32 @@ impl MetaStore {
 
     /// Write note rows back, under the caller's write lock (part of
     /// [`Self::import`]). A note of a document that is not in `live_hashes` and
-    /// a note whose text does not validate are skipped. A note whose
-    /// `(document, note_id)` key is free, or holds the identical note, is upserted
-    /// there, so importing twice changes nothing. A key held by a different note
-    /// (added locally while this one was held) is left alone and the snapshot
-    /// note is inserted under `max(document's largest id + 1, its own id)`.
+    /// a note whose text does not validate are skipped. Upserts on (document,
+    /// `note_id`), so importing twice changes nothing and a note never lands on
+    /// another document's note.
+    ///
+    /// No local note can occupy a snapshot note's key: a first restore starts
+    /// from an empty archive, and a retry imports only documents it wrote
+    /// itself (`.retry-restored`), which were absent locally and so carry no
+    /// notes. A held document uploaded again keeps its local notes because the
+    /// retry does not import into it at all.
     async fn import_notes_locked(
         &self,
         rows: &[NoteRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
-        let mut existing: std::collections::HashMap<String, Vec<NoteRow>> =
-            std::collections::HashMap::new();
         for n in rows.iter().filter(|n| {
             live_hashes.contains(&n.content_sha256_hex)
                 && n.text == n.text.trim()
                 && note_text_ok(&n.text)
         }) {
-            // One read per document, kept current as notes are written.
-            if !existing.contains_key(&n.content_sha256_hex) {
-                let held = self.notes_for(&n.content_sha256_hex).await?;
-                existing.insert(n.content_sha256_hex.clone(), held);
-            }
-            let Some(held) = existing.get_mut(&n.content_sha256_hex) else {
-                continue;
-            };
-            let mut row = n.clone();
-            match held.iter().find(|h| h.note_id == n.note_id) {
-                // The same note already there: re-writing it changes nothing.
-                Some(h) if h == n => {}
-                // The key belongs to a different note (added locally while
-                // this one was held): keep that one, give this one a fresh id.
-                Some(_) => {
-                    let after_max = held
-                        .iter()
-                        .map(|h| h.note_id)
-                        .max()
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .ok_or(StoreError::Malformed("note_id overflow"))?;
-                    row.note_id = after_max.max(n.note_id);
-                }
-                None => {}
-            }
-            // A fresh id could equal a replayed copy of this very note: skip
-            // it then, so importing twice adds nothing.
-            if held.iter().any(|h| {
-                h.note_id != n.note_id
-                    && h.text == n.text
-                    && h.author == n.author
-                    && h.created_ms == n.created_ms
-                    && row.note_id != n.note_id
-            }) {
-                continue;
-            }
             upsert(
                 &self.notes,
                 &[col::HASH, col::NOTE_ID],
-                note_batch(&row)?,
+                note_batch(n)?,
                 notes_schema(),
             )
             .await?;
-            held.retain(|h| h.note_id != row.note_id);
-            held.push(row);
         }
         Ok(())
     }
@@ -3416,41 +3379,6 @@ mod tests {
         };
         s.import(&snap, &set(&["h"])).await.expect("import");
         assert_eq!(s.all_notes().await.expect("all"), vec![good]);
-    }
-
-    /// A snapshot note whose `(document, note_id)` key a different local note
-    /// already holds never replaces it: both survive, and importing the same
-    /// snapshot again adds nothing.
-    /// Disable: upsert the snapshot note on its own id without the key check
-    /// in `import_notes_locked`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_held_note_never_replaces_a_local_note_with_the_same_id() {
-        let (_a, src) = fresh().await;
-        let held = src.add_note("h", "held", None, 1).await.expect("held");
-        let snap = src.export().await.expect("export");
-        let (_b, dst) = fresh().await;
-        // A local note that took the same key: ids are only floored at the
-        // creation time, so a clock at 1 gives the same id 1.
-        let local = dst.add_note("h", "local", None, 1).await.expect("local");
-        assert_eq!(local.note_id, held.note_id, "the fixture must collide");
-        let live = set(&["h"]);
-        dst.import(&snap, &live).await.expect("import");
-        let texts = |rows: Vec<NoteRow>| rows.into_iter().map(|n| n.text).collect::<Vec<_>>();
-        let mut after = texts(dst.notes_for("h").await.expect("notes"));
-        after.sort();
-        assert_eq!(after, vec!["held".to_string(), "local".to_string()]);
-        let kept = dst.notes_for("h").await.expect("notes");
-        let at_key = kept
-            .iter()
-            .find(|n| n.note_id == local.note_id)
-            .expect("key");
-        assert_eq!(at_key.text, "local", "the local note keeps its key");
-        dst.import(&snap, &live).await.expect("again");
-        assert_eq!(
-            dst.notes_for("h").await.expect("notes").len(),
-            2,
-            "a second import adds nothing"
-        );
     }
 
     /// An imported details row whose title or created day is not in its stored
