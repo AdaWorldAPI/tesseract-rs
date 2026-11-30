@@ -1907,12 +1907,7 @@ impl MetaStore {
     ///
     /// # Errors
     /// [`MetaError::Store`] on a store failure.
-    pub async fn trash(
-        &self,
-        hash: &str,
-        now_ms: i64,
-        by: Option<&str>,
-    ) -> Result<(), MetaError> {
+    pub async fn trash(&self, hash: &str, now_ms: i64, by: Option<&str>) -> Result<(), MetaError> {
         let _write = self.writes.lock().await;
         if self.trash_row(hash).await?.is_some() {
             return Ok(());
@@ -1922,7 +1917,13 @@ impl MetaStore {
             trashed_ms: now_ms,
             trashed_by: by.map(str::to_string),
         };
-        upsert(&self.trash, &[col::HASH], trash_batch(&row)?, trash_schema()).await?;
+        upsert(
+            &self.trash,
+            &[col::HASH],
+            trash_batch(&row)?,
+            trash_schema(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1952,9 +1953,7 @@ impl MetaStore {
     ///
     /// # Errors
     /// As [`Self::definitions`].
-    pub async fn trashed(
-        &self,
-    ) -> Result<std::collections::HashMap<String, TrashRow>, StoreError> {
+    pub async fn trashed(&self) -> Result<std::collections::HashMap<String, TrashRow>, StoreError> {
         let batches = collect(&self.trash, None).await?;
         Ok(trash_from_batches(&batches)?
             .into_iter()
@@ -1979,10 +1978,9 @@ impl MetaStore {
         rows: &[TrashRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
-        for t in rows
-            .iter()
-            .filter(|t| hash_form_ok(&t.content_sha256_hex) && live_hashes.contains(&t.content_sha256_hex))
-        {
+        for t in rows.iter().filter(|t| {
+            hash_form_ok(&t.content_sha256_hex) && live_hashes.contains(&t.content_sha256_hex)
+        }) {
             upsert(&self.trash, &[col::HASH], trash_batch(t)?, trash_schema()).await?;
         }
         Ok(())
@@ -3764,9 +3762,12 @@ mod tests {
         };
         // `upper` and `short` are in the live set, so only the form check
         // rejects them; `dead` is well formed, so only the live check does.
-        s.import(&snap, &set(&[live.as_str(), upper.as_str(), short.as_str()]))
-            .await
-            .expect("import");
+        s.import(
+            &snap,
+            &set(&[live.as_str(), upper.as_str(), short.as_str()]),
+        )
+        .await
+        .expect("import");
         let got = s.trashed().await.expect("trashed");
         assert_eq!(got.keys().collect::<Vec<_>>(), vec![&live]);
     }

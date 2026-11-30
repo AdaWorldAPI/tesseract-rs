@@ -2628,7 +2628,13 @@ async fn document_assign(
     Form(f): Form<AssignForm>,
 ) -> Result<Redirect, Response> {
     let kind = parse_kind(&f.kind)?;
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash, Lifecycle::Live).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     state
         .store
         .meta()
@@ -2646,7 +2652,13 @@ async fn document_unassign(
     Form(f): Form<AssignForm>,
 ) -> Result<Redirect, Response> {
     let kind = parse_kind(&f.kind)?;
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash, Lifecycle::Live).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     state
         .store
         .meta()
@@ -2666,7 +2678,13 @@ async fn document_accept(
     Form(f): Form<AssignForm>,
 ) -> Result<Redirect, Response> {
     let kind = parse_kind(&f.kind)?;
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash, Lifecycle::Live).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     state
         .store
         .meta()
@@ -2797,7 +2815,13 @@ async fn document_details(
     Path(hash): Path<String>,
     Form(f): Form<DetailsForm>,
 ) -> Result<Redirect, Response> {
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash, Lifecycle::Live).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     let title = f.title.trim();
     if title.chars().count() > MAX_TITLE_CHARS {
         return Err(fail(
@@ -2861,7 +2885,13 @@ async fn note_add(
     Path(hash): Path<String>,
     Form(f): Form<NoteForm>,
 ) -> Result<Redirect, Response> {
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash, Lifecycle::Live).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     let author = caller.as_ref().map(|c| c.0.subject.as_str());
     state
         .store
@@ -2881,7 +2911,13 @@ async fn note_delete(
     Path((hash, id)): Path<(String, String)>,
     Form(f): Form<NoteDeleteForm>,
 ) -> Result<Redirect, Response> {
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash, Lifecycle::Live).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     let no_note = || fail(StatusCode::NOT_FOUND, "no note with this id");
     let Ok(note_id) = id.parse::<u64>() else {
         return Err(no_note());
@@ -2921,7 +2957,14 @@ async fn asn_redirect(
             )
         }
     };
-    if let Err(refused) = require_visible(&state, &scope_of(&state, caller.as_ref()), &hash, Lifecycle::Live).await {
+    if let Err(refused) = require_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await
+    {
         return refused;
     }
     Redirect::to(&format!("/documents/{hash}")).into_response()
@@ -8121,7 +8164,10 @@ mod tests {
         for uri in ["/documents", "/inbox"] {
             let (_, _, body) = send(&h, get_req(uri)).await;
             assert!(!body.contains(&hash), "{uri}: still listed");
-            assert!(body.contains(&other), "{uri}: a live document is unaffected");
+            assert!(
+                body.contains(&other),
+                "{uri}: a live document is unaffected"
+            );
         }
         for uri in [
             format!("/documents/{hash}"),
@@ -8137,7 +8183,10 @@ mod tests {
         assert!(page.contains(&format!("/trash/{hash}/restore")));
         assert!(page.contains(&format!("/trash/{hash}/delete")));
         assert!(page.contains("/trash/empty"));
-        assert!(!page.contains(&other), "a live document is on the trash page");
+        assert!(
+            !page.contains(&other),
+            "a live document is on the trash page"
+        );
     }
 
     /// Restore brings the document back: it is reachable and listed again and
@@ -8263,14 +8312,18 @@ mod tests {
         }
         assert!(meta.is_trashed(&k02).await.expect("t"), "still trashed");
 
-        let (status, _, _) = send(&h, as_role(post_form("/trash/empty", ""), "paperless.k01")).await;
+        let (status, _, _) =
+            send(&h, as_role(post_form("/trash/empty", ""), "paperless.k01")).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(h.state.store.get(&k01).await.expect("get").is_none());
         assert!(h.state.store.get(&k02).await.expect("get").is_some());
         assert!(meta.is_trashed(&k02).await.expect("t"));
 
         let (_, _, page) = send(&h, as_role(get_req("/trash"), "paperless.admin")).await;
-        assert!(page.contains(&format!("/trash/{k02}/restore")), "admin sees it");
+        assert!(
+            page.contains(&format!("/trash/{k02}/restore")),
+            "admin sees it"
+        );
     }
 
     /// A restore or a permanent delete that waits for the document's lock while
