@@ -977,8 +977,7 @@ pub async fn restore(
             let live: HashSet<String> = if fresh {
                 local_now
             } else {
-                let written: HashSet<String> = match std::fs::read_to_string(&retry_restored_path)
-                {
+                let written: HashSet<String> = match std::fs::read_to_string(&retry_restored_path) {
                     Ok(t) => t.lines().map(str::to_string).collect(),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
                     Err(e) => return Err(local(e)),
@@ -1572,7 +1571,11 @@ mod tests {
         let src = local().await;
         add(&src, b"fine", "a.png", 1, true).await;
         let b = add(&src, b"damaged", "b.png", 2, true).await;
-        src.store.meta().mark_reviewed(&b, 3).await.expect("review b");
+        src.store
+            .meta()
+            .mark_reviewed(&b, 3)
+            .await
+            .expect("review b");
         r.replicate(&src.store, &src.blobs, &no_lock)
             .await
             .expect("replicate");

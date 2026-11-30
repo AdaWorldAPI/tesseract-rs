@@ -26,8 +26,10 @@
 //! # Notes
 //!
 //! The paperless-ngx "Notes" tab: a document carries any number of short notes,
-//! each with its text, an optional author and a time. `note_id` is unique across
-//! the archive (`max + 1`, assigned under the write lock). The text is stored
+//! each with its text, an optional author and a time. A note is identified by
+//! `(content_sha256_hex, note_id)`: ids are per document, assigned under the
+//! write lock as `max(that document's largest id + 1, created ms)`, and a caller
+//! must never identify a note by `note_id` alone. The text is stored
 //! trimmed, 1 to [`MAX_NOTE_CHARS`] characters. A note belongs to one document:
 //! [`MetaStore::delete_note`] removes a note only through its own document's
 //! hash.
@@ -332,8 +334,9 @@ pub struct DetailsRow {
 /// One note on a document, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteRow {
-    /// Unique within its document (a note is identified by document and id).
-    /// Allocated as `max(largest id on the document + 1, created_ms)`, so a
+    /// Unique within its document only: a note's identity is
+    /// `(content_sha256_hex, note_id)`, never `note_id` alone (two documents
+    /// can hold the same number). Allocated under the write lock as `max(largest id on the document + 1, created_ms)`, so a
     /// note added after a snapshot was taken cannot take the id of a note the
     /// snapshot still holds, as long as the clock did not run backwards.
     pub note_id: u64,
@@ -708,14 +711,34 @@ fn reviews_from_batches(batches: &[RecordBatch]) -> Result<Vec<ReviewRow>, Store
 }
 
 fn details_batch(d: &DetailsRow) -> Result<RecordBatch, StoreError> {
+    details_batch_many(std::slice::from_ref(d))
+}
+
+/// One batch holding every row, so a single `merge_insert` writes them all in
+/// one atomic commit.
+fn details_batch_many(rows: &[DetailsRow]) -> Result<RecordBatch, StoreError> {
     RecordBatch::try_new(
         details_schema(),
         vec![
-            Arc::new(StringArray::from(vec![d.content_sha256_hex.as_str()])),
-            Arc::new(StringArray::from(vec![d.title.as_deref()])),
-            Arc::new(StringArray::from(vec![d.created_day.as_deref()])),
-            Arc::new(UInt32Array::from(vec![d.asn])),
-            Arc::new(Int64Array::from(vec![d.updated_ms])),
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|d| d.content_sha256_hex.as_str())
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|d| d.title.as_deref()).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|d| d.created_day.as_deref())
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt32Array::from(
+                rows.iter().map(|d| d.asn).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|d| d.updated_ms).collect::<Vec<_>>(),
+            )),
         ],
     )
     .map_err(|_| StoreError::Malformed("details batch assembly"))
@@ -842,6 +865,23 @@ fn day_shape_ok(s: &str) -> bool {
                 c.is_ascii_digit()
             }
         })
+}
+
+/// The title and created day as stored: a title is already trimmed, not empty
+/// and at most [`MAX_TITLE_CHARS`] characters; a day is shaped `YYYY-MM-DD`.
+/// The one check behind both [`MetaStore::set_details`] and the import of a
+/// snapshot's details. The error names the offending field.
+fn details_stored_form_ok(
+    title: Option<&str>,
+    created_day: Option<&str>,
+) -> Result<(), &'static str> {
+    if title.is_some_and(|t| t.is_empty() || t != t.trim() || t.chars().count() > MAX_TITLE_CHARS) {
+        return Err("title");
+    }
+    if created_day.is_some_and(|d| !day_shape_ok(d)) {
+        return Err("created day");
+    }
+    Ok(())
 }
 
 fn hashes_from_batches(batches: &[RecordBatch]) -> Result<Vec<String>, StoreError> {
@@ -1302,12 +1342,7 @@ impl MetaStore {
         now_ms: i64,
     ) -> Result<(), MetaError> {
         let title = title.map(str::trim).filter(|t| !t.is_empty());
-        if title.is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {
-            return Err(MetaError::InvalidDetails("title"));
-        }
-        if created_day.is_some_and(|d| !day_shape_ok(d)) {
-            return Err(MetaError::InvalidDetails("created day"));
-        }
+        details_stored_form_ok(title, created_day).map_err(MetaError::InvalidDetails)?;
         if asn == Some(0) {
             return Err(MetaError::InvalidDetails("archive serial number"));
         }
@@ -1404,7 +1439,10 @@ impl MetaStore {
     /// numbers in hash order, so the outcome does not depend on the order of
     /// the rows or on a retried import. A row that loses its number keeps its
     /// title and day; ASN `0` is never a number. A row left with nothing is
-    /// deleted, not stored empty. Upserts, so importing twice changes nothing.
+    /// deleted, not stored empty. A row whose title or created day is not in
+    /// its stored form (see `set_details`) is skipped. All surviving rows are
+    /// written in one batch, one atomic commit. Upserts, so importing twice
+    /// changes nothing.
     async fn import_details_locked(
         &self,
         rows: &[DetailsRow],
@@ -1413,6 +1451,9 @@ impl MetaStore {
         let mut incoming: Vec<&DetailsRow> = rows
             .iter()
             .filter(|r| live_hashes.contains(&r.content_sha256_hex))
+            .filter(|r| {
+                details_stored_form_ok(r.title.as_deref(), r.created_day.as_deref()).is_ok()
+            })
             .collect();
         incoming.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
         incoming.dedup_by(|a, b| a.content_sha256_hex == b.content_sha256_hex);
@@ -1427,6 +1468,9 @@ impl MetaStore {
             .filter(|r| !named.contains(r.content_sha256_hex.as_str()))
             .filter_map(|r| r.asn.map(|n| (n, r.content_sha256_hex)))
             .collect();
+        // Every row to write goes into ONE batch and one `merge_insert`, so a
+        // failure cannot leave two documents holding the same ASN.
+        let mut to_write: Vec<DetailsRow> = Vec::new();
         for r in incoming {
             let mut row = r.clone();
             row.asn = row.asn.filter(|&n| n > 0);
@@ -1443,10 +1487,13 @@ impl MetaStore {
                 self.details.delete(&predicate).await?;
                 continue;
             }
+            to_write.push(row);
+        }
+        if !to_write.is_empty() {
             upsert(
                 &self.details,
                 &[col::HASH],
-                details_batch(&row)?,
+                details_batch_many(&to_write)?,
                 details_schema(),
             )
             .await?;
@@ -1455,8 +1502,10 @@ impl MetaStore {
     }
 
     /// Add a note to a document. The text is trimmed and stored; the id is
-    /// `max(all note ids) + 1` (1 for the first), assigned under the write lock
-    /// so two concurrent adds cannot share one.
+    /// `max(that document's largest id + 1, now_ms)` (ids are per document;
+    /// identify a note by `(content_sha256_hex, note_id)`, never by `note_id`
+    /// alone), assigned under the write lock so two concurrent adds to one
+    /// document cannot share one.
     ///
     /// # Errors
     /// [`MetaError::InvalidNote`] for a text that is blank or longer than
@@ -1567,26 +1616,69 @@ impl MetaStore {
 
     /// Write note rows back, under the caller's write lock (part of
     /// [`Self::import`]). A note of a document that is not in `live_hashes` and
-    /// a note whose text does not validate are skipped. Upserts on (document,
-    /// `note_id`), so importing twice changes nothing and a note never lands on
-    /// another document's note.
+    /// a note whose text does not validate are skipped. A note whose
+    /// `(document, note_id)` key is free, or holds the identical note, is upserted
+    /// there, so importing twice changes nothing. A key held by a different note
+    /// (added locally while this one was held) is left alone and the snapshot
+    /// note is inserted under `max(document's largest id + 1, its own id)`.
     async fn import_notes_locked(
         &self,
         rows: &[NoteRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
+        let mut existing: std::collections::HashMap<String, Vec<NoteRow>> =
+            std::collections::HashMap::new();
         for n in rows.iter().filter(|n| {
             live_hashes.contains(&n.content_sha256_hex)
                 && n.text == n.text.trim()
                 && note_text_ok(&n.text)
         }) {
+            // One read per document, kept current as notes are written.
+            if !existing.contains_key(&n.content_sha256_hex) {
+                let held = self.notes_for(&n.content_sha256_hex).await?;
+                existing.insert(n.content_sha256_hex.clone(), held);
+            }
+            let Some(held) = existing.get_mut(&n.content_sha256_hex) else {
+                continue;
+            };
+            let mut row = n.clone();
+            match held.iter().find(|h| h.note_id == n.note_id) {
+                // The same note already there: re-writing it changes nothing.
+                Some(h) if h == n => {}
+                // The key belongs to a different note (added locally while
+                // this one was held): keep that one, give this one a fresh id.
+                Some(_) => {
+                    let after_max = held
+                        .iter()
+                        .map(|h| h.note_id)
+                        .max()
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or(StoreError::Malformed("note_id overflow"))?;
+                    row.note_id = after_max.max(n.note_id);
+                }
+                None => {}
+            }
+            // A fresh id could equal a replayed copy of this very note: skip
+            // it then, so importing twice adds nothing.
+            if held.iter().any(|h| {
+                h.note_id != n.note_id
+                    && h.text == n.text
+                    && h.author == n.author
+                    && h.created_ms == n.created_ms
+                    && row.note_id != n.note_id
+            }) {
+                continue;
+            }
             upsert(
                 &self.notes,
                 &[col::HASH, col::NOTE_ID],
-                note_batch(n)?,
+                note_batch(&row)?,
                 notes_schema(),
             )
             .await?;
+            held.retain(|h| h.note_id != row.note_id);
+            held.push(row);
         }
         Ok(())
     }
@@ -3324,6 +3416,79 @@ mod tests {
         };
         s.import(&snap, &set(&["h"])).await.expect("import");
         assert_eq!(s.all_notes().await.expect("all"), vec![good]);
+    }
+
+    /// A snapshot note whose `(document, note_id)` key a different local note
+    /// already holds never replaces it: both survive, and importing the same
+    /// snapshot again adds nothing.
+    /// Disable: upsert the snapshot note on its own id without the key check
+    /// in `import_notes_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_note_never_replaces_a_local_note_with_the_same_id() {
+        let (_a, src) = fresh().await;
+        let held = src.add_note("h", "held", None, 1).await.expect("held");
+        let snap = src.export().await.expect("export");
+        let (_b, dst) = fresh().await;
+        // A local note that took the same key: ids are only floored at the
+        // creation time, so a clock at 1 gives the same id 1.
+        let local = dst.add_note("h", "local", None, 1).await.expect("local");
+        assert_eq!(local.note_id, held.note_id, "the fixture must collide");
+        let live = set(&["h"]);
+        dst.import(&snap, &live).await.expect("import");
+        let texts = |rows: Vec<NoteRow>| rows.into_iter().map(|n| n.text).collect::<Vec<_>>();
+        let mut after = texts(dst.notes_for("h").await.expect("notes"));
+        after.sort();
+        assert_eq!(after, vec!["held".to_string(), "local".to_string()]);
+        let kept = dst.notes_for("h").await.expect("notes");
+        let at_key = kept
+            .iter()
+            .find(|n| n.note_id == local.note_id)
+            .expect("key");
+        assert_eq!(at_key.text, "local", "the local note keeps its key");
+        dst.import(&snap, &live).await.expect("again");
+        assert_eq!(
+            dst.notes_for("h").await.expect("notes").len(),
+            2,
+            "a second import adds nothing"
+        );
+    }
+
+    /// An imported details row whose title or created day is not in its stored
+    /// form is skipped, as `set_details` would refuse it.
+    /// Disable: drop the `details_stored_form_ok` filter in
+    /// `import_details_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_skips_details_not_in_stored_form() {
+        let (_d, s) = fresh().await;
+        let good = DetailsRow {
+            content_sha256_hex: "good".to_string(),
+            title: Some("Titel".to_string()),
+            created_day: Some("2026-01-02".to_string()),
+            asn: Some(1),
+            updated_ms: 1,
+        };
+        let row = |h: &str, title: Option<&str>, day: Option<&str>, asn: u32| DetailsRow {
+            content_sha256_hex: h.to_string(),
+            title: title.map(str::to_string),
+            created_day: day.map(str::to_string),
+            asn: Some(asn),
+            updated_ms: 1,
+        };
+        let too_long = "x".repeat(MAX_TITLE_CHARS + 1);
+        let snap = MetaSnapshot {
+            details: vec![
+                good.clone(),
+                // Each fails exactly one check.
+                row("padded", Some(" t "), None, 2),
+                row("empty", Some(""), None, 3),
+                row("long", Some(&too_long), None, 4),
+                row("badday", None, Some("2026-1-2"), 5),
+            ],
+            ..MetaSnapshot::default()
+        };
+        let live = set(&["good", "padded", "empty", "long", "badday"]);
+        s.import(&snap, &live).await.expect("import");
+        assert_eq!(s.all_details().await.expect("all"), vec![good]);
     }
 
     /// Saved views are not document metadata: forgetting a document and a
