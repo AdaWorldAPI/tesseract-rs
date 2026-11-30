@@ -1081,6 +1081,24 @@ async fn visible_rows(
     filter_visible(state, scope, rows).await
 }
 
+/// The documents next to `hash` in archive order (newest first; documents
+/// ingested in the same millisecond are ordered by hash, so the order is the
+/// same on every request): `(newer, older)`. Each is `None` when `hash` is the
+/// newest or the oldest document, or is not among `rows`.
+fn archive_neighbours(rows: &[DocumentRow], hash: &str) -> (Option<String>, Option<String>) {
+    let mut order: Vec<(i64, &str)> = rows
+        .iter()
+        .map(|r| (r.ingested_at_unix_ms, r.content_sha256_hex.as_str()))
+        .collect();
+    order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let Some(i) = order.iter().position(|(_, h)| *h == hash) else {
+        return (None, None);
+    };
+    let newer = i.checked_sub(1).map(|j| order[j].1.to_string());
+    let older = order.get(i + 1).map(|(_, h)| (*h).to_string());
+    (newer, older)
+}
+
 /// The document list: every document the caller may see that matches the
 /// search text and every filter, in the chosen order, `PAGE_SIZE` to a page.
 /// Without a search the order is the chosen one (newest first by default); with
@@ -1372,6 +1390,10 @@ struct DocumentDetailTemplate {
     customer_choices: Option<Vec<String>>,
     /// The document's notes, newest first (paperless-ngx's order).
     notes: Vec<NoteView>,
+    /// The next newer and next older document the caller may see, in archive
+    /// order (paperless-ngx's previous / next).
+    newer: Option<String>,
+    older: Option<String>,
     error: Option<String>,
 }
 
@@ -1564,6 +1586,8 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         customer: None,
         customer_choices: None,
         notes: Vec::new(),
+        newer: None,
+        older: None,
         error: Some(error.into()),
     }
 }
@@ -1675,6 +1699,15 @@ async fn document_detail_page(
             ))
         }
     };
+    let (newer, older) = match visible_rows(state, scope).await {
+        Ok(rows) => archive_neighbours(&rows, &hash),
+        Err(e) => {
+            return render(&not_found_detail(
+                &hash,
+                format!("archive read failed: {e}"),
+            ))
+        }
+    };
     let (suggestions, suggestions_note) = suggestions_for(state, &row, &assigns);
     let has_original =
         ContentSha256::from_hex(&row.content_sha256_hex).is_some_and(|k| state.blobs.contains(&k));
@@ -1715,6 +1748,8 @@ async fn document_detail_page(
         customer,
         customer_choices: scope.choices(),
         notes,
+        newer,
+        older,
         error: None,
     })
 }
@@ -7236,5 +7271,108 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(meta.notes_for(&k01).await.expect("notes").len(), 1);
         assert_eq!(meta.notes_for(&k02).await.expect("notes").len(), 2);
+    }
+
+    /// Seed a document ingested at `at_ms`; returns its hex hash.
+    async fn seed_at(h: &Harness, name: &[u8], at_ms: i64) -> String {
+        let hash = ContentSha256::of(name);
+        h.state
+            .store
+            .put(&hash, Some("doc.png"), 90, false, &sample_ir(), at_ms, None)
+            .await
+            .expect("put");
+        format!("{hash:?}")
+    }
+
+    fn newer_link(body: &str) -> Option<String> {
+        neighbour_link(body, "prev")
+    }
+
+    fn older_link(body: &str) -> Option<String> {
+        neighbour_link(body, "next")
+    }
+
+    /// The hash a `rel="prev"` / `rel="next"` neighbour link points at.
+    fn neighbour_link(body: &str, rel: &str) -> Option<String> {
+        let tail = format!("\" rel=\"{rel}\"");
+        let end = body.find(&tail)?;
+        let start = body[..end].rfind("/documents/")? + "/documents/".len();
+        Some(body[start..end].to_string())
+    }
+
+    /// The middle document links to the newer and the older one; the newest
+    /// has no newer link and the oldest no older link.
+    /// Disable: return `(None, None)` from `archive_neighbours`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_detail_page_links_the_newer_and_older_document() {
+        let h = harness().await;
+        let old = seed_at(&h, b"oldest", 1_000).await;
+        let mid = seed_at(&h, b"middle", 2_000).await;
+        let new = seed_at(&h, b"newest", 3_000).await;
+
+        let (_, _, body) = send(&h, get_req(&format!("/documents/{mid}"))).await;
+        assert_eq!(newer_link(&body).as_deref(), Some(new.as_str()));
+        assert_eq!(older_link(&body).as_deref(), Some(old.as_str()));
+
+        let (_, _, body) = send(&h, get_req(&format!("/documents/{new}"))).await;
+        assert_eq!(newer_link(&body), None, "the newest has no newer document");
+        assert_eq!(older_link(&body).as_deref(), Some(mid.as_str()));
+
+        let (_, _, body) = send(&h, get_req(&format!("/documents/{old}"))).await;
+        assert_eq!(newer_link(&body).as_deref(), Some(mid.as_str()));
+        assert_eq!(older_link(&body), None, "the oldest has no older document");
+    }
+
+    /// Documents ingested in the same millisecond are ordered by hash, so
+    /// the links agree with each other and do not change between requests.
+    /// Disable: drop `.then_with(|| a.1.cmp(b.1))` from `archive_neighbours`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_millisecond_documents_are_ordered_by_hash() {
+        let h = harness().await;
+        let mut hashes = Vec::new();
+        for name in [&b"tie a"[..], b"tie b", b"tie c", b"tie d"] {
+            hashes.push(seed_at(&h, name, 5_000).await);
+        }
+        hashes.sort();
+        for (i, hash) in hashes.iter().enumerate() {
+            let (_, _, body) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+            let want_newer = i.checked_sub(1).map(|j| hashes[j].clone());
+            let want_older = hashes.get(i + 1).cloned();
+            assert_eq!(newer_link(&body), want_newer, "newer of {hash}");
+            assert_eq!(older_link(&body), want_older, "older of {hash}");
+        }
+    }
+
+    /// A scoped caller never gets a link to a document it may not see: with
+    /// only its own document visible there is no neighbour at all, while an
+    /// admin on the same document gets links.
+    /// Disable: pass all rows (unfiltered `store.list`) to
+    /// `archive_neighbours` instead of `visible_rows`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighbour_links_skip_documents_outside_the_scope() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, none) = three_customers(&h).await;
+        let (_, _, body) = send(
+            &h,
+            as_role(get_req(&format!("/documents/{k01}")), "paperless.k01"),
+        )
+        .await;
+        assert_eq!(newer_link(&body), None);
+        assert_eq!(older_link(&body), None);
+        assert!(
+            !body.contains(k02.as_str()),
+            "another customer's document leaked"
+        );
+        assert!(!body.contains(none.as_str()), "an unfiled document leaked");
+
+        let (_, _, body) = send(
+            &h,
+            as_role(get_req(&format!("/documents/{k01}")), "paperless.admin"),
+        )
+        .await;
+        assert!(
+            newer_link(&body).is_some() || older_link(&body).is_some(),
+            "an admin sees the other documents as neighbours"
+        );
     }
 }
