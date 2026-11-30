@@ -55,6 +55,9 @@ use tesseract_ocr::{LstmRecognizer, RecognizerError};
 mod image_extract;
 pub use image_extract::{extract_page_image, GreyImage};
 
+mod info;
+pub use info::{with_document_info, PdfInfo, PdfInfoError};
+
 mod searchable_pdf;
 pub use searchable_pdf::{
     render_searchable_pdf, PageOcr, PlacedWord, RenderReport, SearchablePdfError,

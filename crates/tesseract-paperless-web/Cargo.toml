@@ -40,6 +40,8 @@ toml = "0.8"
 # The whole point of this crate: recognition through the ONE sanctioned
 # entry point, intake through the S-2 gate, storage through lancedb.
 tesseract-ogar = { path = "../tesseract-ogar" }
+# Searchable-PDF renderer + document information (the archive PDF view).
+tesseract-ocr-pdf = { path = "../tesseract-ocr-pdf" }
 tesseract-paperless = { path = "../tesseract-paperless", features = ["ocr", "store", "search", "matching", "auto-match"] }
 ogar-doc-ir = { path = "../../../OGAR/crates/ogar-doc-ir" }
 ogar-from-docv1 = { path = "../../../OGAR/crates/ogar-from-docv1" }
@@ -58,3 +60,5 @@ base64 = "0.22"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+# Reads the document information back out of a generated archive PDF.
+lopdf = "0.36"
