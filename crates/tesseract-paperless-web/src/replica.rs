@@ -54,6 +54,15 @@ pub const RESTORE_SNAPSHOT: &str = ".restore-snapshot.json";
 /// removed. Remove it by hand only to give those documents up.
 pub const SNAPSHOT_HOLD: &str = ".snapshot-hold";
 
+/// The documents a retry of held records wrote, one hash per line, appended
+/// before each document's row is written. Only these get their held metadata
+/// imported: a held document that was uploaded again before the retry is
+/// already local, and its metadata (a title set since, say) must not be
+/// overwritten by the old snapshot. The file outlives an interruption, so a
+/// resumed retry still imports metadata for documents it wrote before the
+/// interruption. Retries run at start-up, before the server accepts uploads.
+pub const RETRY_RESTORED: &str = ".retry-restored";
+
 /// Marker contents: which kind of restore is running.
 const MARKER_FIRST: &[u8] = b"restore in progress\n";
 const MARKER_RETRY: &[u8] = b"retry of held records in progress\n";
@@ -843,8 +852,10 @@ pub async fn restore(
     // A pin belongs to the restore its marker announces. A pin without a
     // marker is left over from a restore that finished (marker removed, pin
     // not yet), so a new restore drops it and reads the current snapshot.
+    let retry_restored_path = blobs.root().join(RETRY_RESTORED);
     if !marker.exists() {
         remove_if_present(&pinned)?;
+        remove_if_present(&retry_restored_path)?;
     }
     std::fs::write(&marker, if fresh { MARKER_FIRST } else { MARKER_RETRY }).map_err(local)?;
 
@@ -922,6 +933,9 @@ pub async fn restore(
                 Err(e) => return Err(e),
             }
         }
+        if !fresh {
+            append_line(&retry_restored_path, &hash)?;
+        }
         store
             .put(
                 &key,
@@ -963,7 +977,17 @@ pub async fn restore(
             let live: HashSet<String> = if fresh {
                 local_now
             } else {
-                local_now.intersection(&held).cloned().collect()
+                let written: HashSet<String> = match std::fs::read_to_string(&retry_restored_path)
+                {
+                    Ok(t) => t.lines().map(str::to_string).collect(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+                    Err(e) => return Err(local(e)),
+                };
+                local_now
+                    .intersection(&held)
+                    .filter(|h| written.contains(*h))
+                    .cloned()
+                    .collect()
             };
             // A retry imports only the held documents' rows, and no saved
             // views: those belong to no document, and a view deleted locally
@@ -992,12 +1016,28 @@ pub async fn restore(
         let body: String = list.iter().map(|h| format!("{h}\n")).collect();
         std::fs::write(&hold, body).map_err(local)?;
     }
+    // The retry's list of written documents goes before the marker: once the
+    // import above has run, an interruption that resumes the retry must not
+    // import those documents' held metadata a second time.
+    remove_if_present(&retry_restored_path)?;
     // Marker first, then the pin: while the marker exists the pin stays
     // authoritative, so an interruption between the two can never make a
     // resumed restore read a newer snapshot.
     std::fs::remove_file(&marker).map_err(local)?;
     remove_if_present(&pinned)?;
     Ok(report)
+}
+
+/// Append `line` and a newline to the file at `path`, creating it.
+fn append_line(path: &Path, line: &str) -> Result<(), ReplicaError> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(local)?;
+    writeln!(f, "{line}").map_err(local)?;
+    f.sync_all().map_err(local)
 }
 
 fn remove_if_present(path: &Path) -> Result<(), ReplicaError> {
@@ -1520,6 +1560,51 @@ mod tests {
         .expect("snapshot");
         assert!(up.reviews.iter().any(|v| v.content_sha256_hex == b));
         assert!(up.assignments.iter().any(|x| x.content_sha256_hex == b));
+    }
+
+    /// A held document uploaded again before the retry is already local, so
+    /// the retry does not restore it and does not import its held metadata:
+    /// what was set on the new upload stays. The hold is still cleared.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_document_uploaded_again_keeps_its_local_metadata() {
+        let bucket = Arc::new(MemoryStore::default());
+        let r = replica(&bucket);
+        let src = local().await;
+        add(&src, b"fine", "a.png", 1, true).await;
+        let b = add(&src, b"damaged", "b.png", 2, true).await;
+        src.store.meta().mark_reviewed(&b, 3).await.expect("review b");
+        r.replicate(&src.store, &src.blobs, &no_lock)
+            .await
+            .expect("replicate");
+        bucket
+            .objects
+            .lock()
+            .expect("lock")
+            .insert(r.record_key(&b), b"not json".to_vec());
+
+        let dst = local().await;
+        restore(&r, &dst.store, &dst.blobs).await.expect("restore");
+        assert!(has_snapshot_hold(dst.blobs.root()));
+        // The user uploads b again and reviews it before the next start.
+        add(&dst, b"damaged", "b.png", 7, true).await;
+        dst.store
+            .meta()
+            .mark_reviewed(&b, 9)
+            .await
+            .expect("review b locally");
+
+        let report = retry_held(&r, &dst.store, &dst.blobs).await.expect("retry");
+        assert_eq!((report.restored, report.skipped), (0, 0));
+        assert!(!has_snapshot_hold(dst.blobs.root()));
+        assert!(!dst.blobs.root().join(RETRY_RESTORED).exists());
+        let snap = dst.store.meta().export().await.expect("export");
+        assert!(
+            snap.reviews
+                .iter()
+                .any(|v| v.content_sha256_hex == b && v.reviewed_at_unix_ms == 9),
+            "the held review overwrote the local one: {:?}",
+            snap.reviews
+        );
     }
 
     /// A slow S3 does not hold the document's lock: an upload or delete of the
