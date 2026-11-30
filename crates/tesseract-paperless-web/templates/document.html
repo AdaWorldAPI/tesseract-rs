@@ -95,7 +95,7 @@
       <label>{{ self.t("Archive serial number") }}
         <span class="asn-row">
           <input name="asn" inputmode="numeric" pattern="[0-9]*" value="{{ asn }}">
-          <button type="button" class="secondary" data-next-asn="{{ next_asn }}" onclick="this.form.asn.value = this.dataset.nextAsn">{{ self.t("Next free") }}: {{ next_asn }}</button>
+          {% if let Some(n) = next_asn %}<button type="button" class="secondary" data-next-asn="{{ n }}" onclick="this.form.asn.value = this.dataset.nextAsn">{{ self.t("Next free") }}: {{ n }}</button>{% endif %}
         </span>
       </label>
       <button type="submit" class="act">{{ self.t("Save details") }}</button>

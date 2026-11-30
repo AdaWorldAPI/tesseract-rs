@@ -1170,22 +1170,22 @@ impl MetaStore {
     /// archive. A suggestion only; [`Self::set_details`] is what enforces
     /// uniqueness.
     ///
+    /// `None` when the highest ASN is `u32::MAX`: there is no number above it,
+    /// and a missing suggestion must not make the document page fail.
+    ///
     /// # Errors
-    /// As [`Self::definitions`]; [`StoreError::Malformed`] if the highest ASN is
-    /// `u32::MAX`.
-    pub async fn next_asn(&self) -> Result<u32, StoreError> {
+    /// As [`Self::definitions`].
+    pub async fn next_asn(&self) -> Result<Option<u32>, StoreError> {
         let max = self
             .all_details()
             .await?
             .into_iter()
             .filter_map(|r| r.asn)
             .max();
-        match max {
-            None => Ok(1),
-            Some(m) => m
-                .checked_add(1)
-                .ok_or(StoreError::Malformed("asn overflow")),
-        }
+        Ok(match max {
+            None => Some(1),
+            Some(m) => m.checked_add(1),
+        })
     }
 
     /// Write details rows back, under the caller's write lock (part of
@@ -2163,7 +2163,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_asn_is_unique_and_a_refused_set_writes_nothing() {
         let (_d, s) = fresh().await;
-        assert_eq!(s.next_asn().await.expect("next"), 1, "empty archive");
+        assert_eq!(s.next_asn().await.expect("next"), Some(1), "empty archive");
         s.set_details("a", Some("A"), None, Some(5), 1)
             .await
             .expect("a");
@@ -2182,7 +2182,7 @@ mod tests {
             .expect("b 6");
         assert_eq!(s.hash_for_asn(6).await.expect("asn").as_deref(), Some("b"));
         assert_eq!(s.hash_for_asn(9).await.expect("asn"), None);
-        assert_eq!(s.next_asn().await.expect("next"), 7);
+        assert_eq!(s.next_asn().await.expect("next"), Some(7));
         // A freed number can be taken by another document.
         s.set_details("a", Some("A"), None, None, 5)
             .await
@@ -2333,6 +2333,6 @@ mod tests {
             (row.title.as_deref(), row.created_day.as_deref(), row.asn),
             (Some("T"), Some("2024-03-04"), Some(3))
         );
-        assert_eq!(s.next_asn().await.expect("next"), 4);
+        assert_eq!(s.next_asn().await.expect("next"), Some(4));
     }
 }

@@ -1320,7 +1320,7 @@ struct DocumentDetailTemplate {
     /// The archive serial number as text; empty when none is set.
     asn: String,
     /// The next free ASN, offered beside the field.
-    next_asn: u32,
+    next_asn: Option<u32>,
     mime: String,
     source: String,
     page_count: u16,
@@ -1511,7 +1511,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         title: String::new(),
         created_day: String::new(),
         asn: String::new(),
-        next_asn: 1,
+        next_asn: None,
         mime: String::new(),
         source: String::new(),
         page_count: 0,
@@ -6662,6 +6662,29 @@ mod tests {
         let (_, _, page) = send(&h, get_req(&format!("/documents/{other}"))).await;
         assert!(page.contains("<h1>doc.png</h1>"));
         assert!(page.contains("data-next-asn=\"43\""));
+    }
+
+    /// The highest possible ASN leaves no next free number; every document
+    /// page still renders, without the hint. Disable: fail the page when
+    /// `next_asn` has no number.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_highest_asn_does_not_break_document_pages() {
+        let h = harness().await;
+        let top = seed(&h, b"asn top").await;
+        let other = seed(&h, b"asn other").await;
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/documents/{top}/details"),
+                &format!("asn={}", u32::MAX),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{other}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("name=\"asn\""), "the details form is there");
+        assert!(!page.contains("data-next-asn"), "no next free number");
     }
 
     /// An ASN another document holds is refused with a 409 that names the
