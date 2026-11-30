@@ -193,10 +193,19 @@ impl ArchiveSource {
     /// The hashes the caller may see, read from the hash column alone (no
     /// document bodies): what the tile counts need. Same rule as
     /// `routes::filter_visible`: everything for `Scope::All`, otherwise only
-    /// documents whose customer the scope covers.
+    /// documents whose customer the scope covers; in both cases without
+    /// documents in the trash.
     async fn visible_hashes(ctx: FolderCtx<'_>) -> Result<Vec<String>, String> {
         let store = &ctx.state.store;
-        let hashes = store.hashes().await.map_err(|e| e.to_string())?;
+        // Documents in the trash are not shown on the desktop.
+        let trashed = store.meta().trashed().await.map_err(|e| e.to_string())?;
+        let hashes: Vec<String> = store
+            .hashes()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|h| !trashed.contains_key(h))
+            .collect();
         if *ctx.scope == Scope::All {
             return Ok(hashes);
         }

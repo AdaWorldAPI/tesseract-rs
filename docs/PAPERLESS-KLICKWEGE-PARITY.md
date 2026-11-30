@@ -54,7 +54,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | `/settings` | — | ◐ branding through Railway variables only; no per-user UI settings | — |
 | `/config` | — | ✗ | — |
 | `/tasks` | — | ✗ OCR runs inline in the upload request; there is no task queue | — |
-| `/trash` | — | ✗ delete is final (it also removes the S3 copy) | — |
+| `/trash` | `GET /trash`, `POST /trash/:hash/restore`, `POST /trash/:hash/delete`, `POST /trash/empty` | ◐ the page lists the caller's trashed documents, newest trashed first, with restore, delete permanently and empty trash (the permanent delete also removes the S3 copy). A trashed document is out of every list, search, count and the desktop, and answers 404 on its own pages. Uploading its bytes is refused with a pointer to the trash. Scoped like the archive: another customer's trashed document is a 404. No automatic emptying after N days (paperless-ngx `EMPTY_TRASH_DELAY`, default 30 days), no bulk select, no trash permissions beyond the customer scope. The trash is part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
 | `/logs` | — | ✗ (stdout, Railway logs) | — |
 | Upload (drag and drop in the frame) | `/` + `POST /upload` | ◐ file or image URL, optional customer; one file per request; the S-2 dedup gate | H, body? |
 | — | `/inbox` | ＋ unreviewed documents, paged (paperless uses an inbox tag) | H, body? |
@@ -75,7 +75,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | History | — | ✗ |
 | Duplicates | — | ◐ the S-2 gate stops an exact duplicate at upload (same SHA-256) and opens the existing document; no near-duplicate tab |
 | Download | `GET …/original`, `GET …/archive.pdf?download=1` | ✅ original and archive version. Both need the kept original: for a document stored before originals were kept, both routes return 404 and the detail page hides the links; uploading the same file again attaches it |
-| Delete | `POST …/delete` | ◐ no trash, no undo |
+| Delete | `POST …/delete` | ◐ moves the document to the trash (see `/trash`), after a confirmation; restore from the trash. Nothing is removed until it is deleted from the trash. |
 | Mark reviewed (inbox) | `POST …/review` | ✅ ("next" goes to the next unreviewed document) |
 | Previous / next document | "Newer document" / "Older document" links above the heading | ◐ archive order (newest first; same-millisecond ties by hash) over the documents the caller may see; paperless-ngx follows the current list view and its filters, ours does not |
 | Print, email, share link, more like this | — | ✗ |

@@ -276,6 +276,18 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Sentence" => "Satz",
         "Delete this document from the archive?" => "Dieses Dokument aus dem Archiv löschen?",
         "Delete document" => "Dokument löschen",
+        // trash
+        "Trash" => "Papierkorb",
+        "Move to trash" => "In den Papierkorb",
+        "Move this document to the trash?" => "Dieses Dokument in den Papierkorb legen?",
+        "Restore" => "Wiederherstellen",
+        "Delete permanently" => "Endgültig löschen",
+        "Delete this document permanently?" => "Dieses Dokument endgültig löschen?",
+        "Empty trash" => "Papierkorb leeren",
+        "Delete every document in the trash permanently?" => "Alle Dokumente im Papierkorb endgültig löschen?",
+        "The trash is empty." => "Der Papierkorb ist leer.",
+        "Moved to the trash" => "In den Papierkorb gelegt",
+        "by" => "von",
         // saved views
         "Saved views" => "Gespeicherte Ansichten",
         "No saved views yet." => "Noch keine gespeicherten Ansichten.",

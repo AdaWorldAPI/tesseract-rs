@@ -12,6 +12,16 @@
 //! | [`DETAILS_TABLE`] | document with a title, created day or ASN | content_sha256_hex, title, created_day, asn, updated_ms |
 //! | [`NOTES_TABLE`] | note on a document | note_id, content_sha256_hex, text, author, created_ms |
 //! | [`SAVED_VIEWS_TABLE`] | saved document-list query | view_id, owner, name, query, created_ms |
+//! | [`TRASH_TABLE`] | document in the trash | content_sha256_hex, trashed_ms, trashed_by |
+//!
+//! # Trash
+//!
+//! The paperless-ngx soft delete. A document is in the trash exactly when it
+//! has a row here; the document row, its original and its other metadata stay
+//! untouched, so restoring is removing the row. Trashing an already trashed
+//! document keeps the original `trashed_ms`. [`MetaStore::forget_document`]
+//! (the permanent delete) and [`MetaStore::reconcile`] remove a document's
+//! trash row with the rest of its metadata.
 //!
 //! # Saved views
 //!
@@ -136,6 +146,9 @@ pub const NOTES_TABLE: &str = "notes";
 /// Saved views table name: one row per saved view.
 pub const SAVED_VIEWS_TABLE: &str = "saved_views";
 
+/// Trash table name: one row per document in the trash.
+pub const TRASH_TABLE: &str = "trash";
+
 /// Longest saved-view name accepted, in characters (after trimming).
 pub const MAX_VIEW_NAME_CHARS: usize = 128;
 
@@ -194,6 +207,8 @@ mod col {
     pub const VIEW_ID: &str = "view_id";
     pub const OWNER: &str = "owner";
     pub const QUERY: &str = "query";
+    pub const TRASHED_MS: &str = "trashed_ms";
+    pub const TRASHED_BY: &str = "trashed_by";
 }
 
 /// What a definition files documents under.
@@ -369,6 +384,22 @@ pub struct SavedViewRow {
     pub created_ms: i64,
 }
 
+/// One document in the trash, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashRow {
+    /// Hex `content_sha256` of the trashed document.
+    pub content_sha256_hex: String,
+    /// When it was moved to the trash, milliseconds since the Unix epoch.
+    pub trashed_ms: i64,
+    /// Who trashed it (the caller's subject), `None` when sign-in is off.
+    pub trashed_by: Option<String>,
+}
+
+/// `true` for the stored form of a document hash: 64 lowercase hex digits.
+fn hash_form_ok(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Every metadata row at one moment: what the S3 copy keeps and a restore
 /// writes back ([`MetaStore::export`], [`MetaStore::import`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -391,6 +422,9 @@ pub struct MetaSnapshot {
     /// Every saved view, sorted by `view_id`. A snapshot taken before saved
     /// views existed has none.
     pub saved_views: Vec<SavedViewRow>,
+    /// Every document in the trash, sorted by hash. A snapshot taken before
+    /// the trash existed has none.
+    pub trash: Vec<TrashRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -552,6 +586,14 @@ fn saved_views_schema() -> SchemaRef {
         Field::new(col::NAME, DataType::Utf8, false),
         Field::new(col::QUERY, DataType::Utf8, false),
         Field::new(col::CREATED_MS, DataType::Int64, false),
+    ]))
+}
+
+fn trash_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(col::HASH, DataType::Utf8, false),
+        Field::new(col::TRASHED_MS, DataType::Int64, false),
+        Field::new(col::TRASHED_BY, DataType::Utf8, true),
     ]))
 }
 
@@ -835,6 +877,35 @@ fn saved_views_from_batches(batches: &[RecordBatch]) -> Result<Vec<SavedViewRow>
     Ok(out)
 }
 
+fn trash_batch(t: &TrashRow) -> Result<RecordBatch, StoreError> {
+    RecordBatch::try_new(
+        trash_schema(),
+        vec![
+            Arc::new(StringArray::from(vec![t.content_sha256_hex.as_str()])),
+            Arc::new(Int64Array::from(vec![t.trashed_ms])),
+            Arc::new(StringArray::from(vec![t.trashed_by.as_deref()])),
+        ],
+    )
+    .map_err(|_| StoreError::Malformed("trash batch assembly"))
+}
+
+fn trash_from_batches(batches: &[RecordBatch]) -> Result<Vec<TrashRow>, StoreError> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let hash = typed::<StringArray>(batch, col::HASH)?;
+        let at = typed::<Int64Array>(batch, col::TRASHED_MS)?;
+        let by = typed::<StringArray>(batch, col::TRASHED_BY)?;
+        for i in 0..batch.num_rows() {
+            out.push(TrashRow {
+                content_sha256_hex: hash.value(i).to_string(),
+                trashed_ms: at.value(i),
+                trashed_by: (!by.is_null(i)).then(|| by.value(i).to_string()),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// A saved-view name as stored: trimmed, 1 to [`MAX_VIEW_NAME_CHARS`]
 /// characters.
 fn view_name_ok(trimmed: &str) -> bool {
@@ -902,6 +973,7 @@ pub struct MetaStore {
     details: Table,
     notes: Table,
     saved_views: Table,
+    trash: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -920,6 +992,7 @@ impl MetaStore {
         let details = open_or_create(db, DETAILS_TABLE, details_schema()).await?;
         let notes = open_or_create(db, NOTES_TABLE, notes_schema()).await?;
         let saved_views = open_or_create(db, SAVED_VIEWS_TABLE, saved_views_schema()).await?;
+        let trash = open_or_create(db, TRASH_TABLE, trash_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -928,6 +1001,7 @@ impl MetaStore {
             details,
             notes,
             saved_views,
+            trash,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -1790,6 +1864,91 @@ impl MetaStore {
         Ok(())
     }
 
+    /// Move a document to the trash. Re-trashing a document that is already
+    /// there keeps its first `trashed_ms` and `trashed_by`. Whether the
+    /// document exists is the caller's check.
+    ///
+    /// # Errors
+    /// [`MetaError::Store`] on a store failure.
+    pub async fn trash(&self, hash: &str, now_ms: i64, by: Option<&str>) -> Result<(), MetaError> {
+        let _write = self.writes.lock().await;
+        if self.trash_row(hash).await?.is_some() {
+            return Ok(());
+        }
+        let row = TrashRow {
+            content_sha256_hex: hash.to_string(),
+            trashed_ms: now_ms,
+            trashed_by: by.map(str::to_string),
+        };
+        upsert(
+            &self.trash,
+            &[col::HASH],
+            trash_batch(&row)?,
+            trash_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Take a document out of the trash. `true` when it was there.
+    ///
+    /// # Errors
+    /// [`StoreError::Db`] on a read or delete failure.
+    pub async fn restore(&self, hash: &str) -> Result<bool, StoreError> {
+        let _write = self.writes.lock().await;
+        if self.trash_row(hash).await?.is_none() {
+            return Ok(false);
+        }
+        let predicate = format!("{} = '{}'", col::HASH, sql_quote(hash));
+        self.trash.delete(&predicate).await?;
+        Ok(true)
+    }
+
+    async fn trash_row(&self, hash: &str) -> Result<Option<TrashRow>, StoreError> {
+        let predicate = format!("{} = '{}'", col::HASH, sql_quote(hash));
+        let batches = collect(&self.trash, Some(predicate)).await?;
+        Ok(trash_from_batches(&batches)?
+            .into_iter()
+            .find(|t| t.content_sha256_hex == hash))
+    }
+
+    /// Every document in the trash, keyed by hash, in one read.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn trashed(&self) -> Result<std::collections::HashMap<String, TrashRow>, StoreError> {
+        let batches = collect(&self.trash, None).await?;
+        Ok(trash_from_batches(&batches)?
+            .into_iter()
+            .map(|t| (t.content_sha256_hex.clone(), t))
+            .collect())
+    }
+
+    /// Whether one document is in the trash.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn is_trashed(&self, hash: &str) -> Result<bool, StoreError> {
+        Ok(self.trash_row(hash).await?.is_some())
+    }
+
+    /// Write trash rows back, under the caller's write lock (part of
+    /// [`Self::import`]). A row whose document is not in `live_hashes` or
+    /// whose hash is not in stored form (64 lowercase hex digits) is skipped.
+    /// Upserts on the hash, so importing twice changes nothing.
+    async fn import_trash_locked(
+        &self,
+        rows: &[TrashRow],
+        live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        for t in rows.iter().filter(|t| {
+            hash_form_ok(&t.content_sha256_hex) && live_hashes.contains(&t.content_sha256_hex)
+        }) {
+            upsert(&self.trash, &[col::HASH], trash_batch(t)?, trash_schema()).await?;
+        }
+        Ok(())
+    }
+
     /// Delete a document's assignments, review row, customer and details. Called by
     /// `LanceStore::delete` AFTER the document row is gone (spec R2a), so the
     /// worst case is an orphan, never a document with its metadata missing.
@@ -1804,6 +1963,7 @@ impl MetaStore {
         self.customers.delete(&predicate).await?;
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
+        self.trash.delete(&predicate).await?;
         Ok(())
     }
 
@@ -1872,6 +2032,19 @@ impl MetaStore {
         delete_hashes(&self.customers, &dead_customers).await?;
         delete_hashes(&self.details, &dead_details).await?;
         delete_hashes(&self.notes, &dead_notes).await?;
+        // Trash rows of documents that are gone are swept too; they are not
+        // counted in the report.
+        let dead_trash: Vec<TrashRow> = self
+            .trashed()
+            .await?
+            .into_values()
+            .filter(|t| !live_hashes.contains(&t.content_sha256_hex))
+            .collect();
+        let dead_trash: HashSet<&str> = dead_trash
+            .iter()
+            .map(|t| t.content_sha256_hex.as_str())
+            .collect();
+        delete_hashes(&self.trash, &dead_trash).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
@@ -1898,6 +2071,8 @@ impl MetaStore {
         let details = self.all_details().await?;
         let notes = self.all_notes().await?;
         let saved_views = self.all_saved_views().await?;
+        let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
+        trash.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
         Ok(MetaSnapshot {
             definitions,
             assignments,
@@ -1906,6 +2081,7 @@ impl MetaStore {
             details,
             notes,
             saved_views,
+            trash,
         })
     }
 
@@ -2016,7 +2192,7 @@ impl MetaStore {
             self.import_saved_views_locked(&snapshot.saved_views)
                 .await?;
         }
-        Ok(())
+        self.import_trash_locked(&snapshot.trash, live_hashes).await
     }
 }
 
@@ -3429,6 +3605,114 @@ mod tests {
         s.forget_document("anything").await.expect("forget");
         s.reconcile(&set(&[])).await.expect("reconcile");
         assert_eq!(s.all_saved_views().await.expect("all").len(), 1);
+    }
+
+    fn hex(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    /// A trashed document is listed with its time and actor; restore removes it
+    /// and reports whether it was there.
+    /// Disable: make `trash` skip the upsert, or make `restore` always `true`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trash_lists_and_restore_removes() {
+        let (_d, s) = fresh().await;
+        let h = hex('a');
+        assert!(!s.is_trashed(&h).await.expect("is"));
+        s.trash(&h, 10, Some("anna")).await.expect("trash");
+        let all = s.trashed().await.expect("trashed");
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all[&h],
+            TrashRow {
+                content_sha256_hex: h.clone(),
+                trashed_ms: 10,
+                trashed_by: Some("anna".to_string()),
+            }
+        );
+        assert!(s.is_trashed(&h).await.expect("is"));
+        assert!(s.restore(&h).await.expect("restore"));
+        assert!(!s.restore(&h).await.expect("again"));
+        assert!(s.trashed().await.expect("trashed").is_empty());
+    }
+
+    /// Trashing twice keeps the first time and actor.
+    /// Disable: drop the existing-row early return in `trash`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retrash_keeps_the_original_time() {
+        let (_d, s) = fresh().await;
+        let h = hex('b');
+        s.trash(&h, 5, Some("anna")).await.expect("first");
+        s.trash(&h, 99, None).await.expect("second");
+        let row = s.trashed().await.expect("trashed").remove(&h).expect("row");
+        assert_eq!(row.trashed_ms, 5);
+        assert_eq!(row.trashed_by.as_deref(), Some("anna"));
+    }
+
+    /// The trash survives export and import, importing twice changes nothing.
+    /// Disable: drop `import_trash_locked` from `import`, or the trash read
+    /// from `export`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trash_survives_export_and_import_idempotently() {
+        let (_a, src) = fresh().await;
+        let (h1, h2) = (hex('1'), hex('2'));
+        src.trash(&h1, 1, Some("anna")).await.expect("t1");
+        src.trash(&h2, 2, None).await.expect("t2");
+        let snap = src.export().await.expect("export");
+        assert_eq!(snap.trash.len(), 2);
+        let (_b, dst) = fresh().await;
+        let live = set(&[h1.as_str(), h2.as_str()]);
+        dst.import(&snap, &live).await.expect("import");
+        dst.import(&snap, &live).await.expect("again");
+        let mut got: Vec<TrashRow> = dst.trashed().await.expect("t").into_values().collect();
+        got.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
+        assert_eq!(got, snap.trash);
+    }
+
+    /// Import skips a trash row whose document is not live, and one whose hash
+    /// is not in stored form.
+    /// Disable: drop the live check, or the `hash_form_ok` check, in
+    /// `import_trash_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_skips_trash_rows_for_dead_or_malformed_hashes() {
+        let (_d, s) = fresh().await;
+        let (live, dead) = (hex('c'), hex('d'));
+        let upper = "A".repeat(64);
+        let short = "abc".to_string();
+        let row = |h: &str| TrashRow {
+            content_sha256_hex: h.to_string(),
+            trashed_ms: 1,
+            trashed_by: None,
+        };
+        let snap = MetaSnapshot {
+            trash: vec![row(&live), row(&dead), row(&upper), row(&short)],
+            ..MetaSnapshot::default()
+        };
+        // `upper` and `short` are in the live set, so only the form check
+        // rejects them; `dead` is well formed, so only the live check does.
+        s.import(
+            &snap,
+            &set(&[live.as_str(), upper.as_str(), short.as_str()]),
+        )
+        .await
+        .expect("import");
+        let got = s.trashed().await.expect("trashed");
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec![&live]);
+    }
+
+    /// The permanent delete path (`forget_document`) and `reconcile` both drop
+    /// trash rows of documents that are gone.
+    /// Disable: drop the trash delete from `forget_document` or `reconcile`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_and_reconcile_drop_trash_rows() {
+        let (_d, s) = fresh().await;
+        let (a, b) = (hex('e'), hex('f'));
+        s.trash(&a, 1, None).await.expect("a");
+        s.trash(&b, 1, None).await.expect("b");
+        s.forget_document(&a).await.expect("forget");
+        assert_eq!(s.trashed().await.expect("t").len(), 1);
+        s.reconcile(&set(&[])).await.expect("reconcile");
+        assert!(s.trashed().await.expect("t").is_empty());
     }
 
     /// The saved-views table is opened, not recreated, on a reopen.

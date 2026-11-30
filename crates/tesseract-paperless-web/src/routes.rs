@@ -73,7 +73,8 @@ branded!(
     DocumentsTemplate,
     DocumentDetailTemplate,
     DefinitionsTemplate,
-    DashboardTemplate
+    DashboardTemplate,
+    TrashTemplate
 );
 
 // Which main-menu entry a page belongs to (`base.html` marks it current).
@@ -106,6 +107,11 @@ impl DashboardTemplate {
         "dashboard"
     }
 }
+impl TrashTemplate {
+    fn nav(&self) -> &'static str {
+        "trash"
+    }
+}
 
 /// Uploads capped at 20 MB — scans run larger than the line-image demos this
 /// stack's other web crate targets; both the per-extractor and the raw-body
@@ -132,6 +138,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/preview", get(document_preview))
         .route("/documents/:hash/archive.pdf", get(document_archive_pdf))
         .route("/documents/:hash/delete", post(document_delete))
+        .route("/trash", get(trash_page))
+        .route("/trash/empty", post(trash_empty))
+        .route("/trash/:hash/restore", post(trash_restore))
+        .route("/trash/:hash/delete", post(trash_delete))
         .route("/documents/:hash/assign", post(document_assign))
         .route("/documents/:hash/unassign", post(document_unassign))
         .route("/documents/:hash/accept", post(document_accept))
@@ -190,13 +200,39 @@ pub(crate) fn scope_of(state: &AppState, caller: Option<&Extension<Caller>>) -> 
     }
 }
 
-/// Keep the rows `scope` may see. One read of the customers table, not one
-/// per row.
-pub(crate) async fn filter_visible(
+/// Which side of the trash a per-document route acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lifecycle {
+    /// Documents in the archive proper. A document in the trash answers the
+    /// same 404 as a hash the archive does not hold.
+    Live,
+    /// Documents in the trash (restore, permanent delete). A document that is
+    /// not in the trash answers 404, so the trash routes cannot act on live
+    /// documents.
+    Trashed,
+}
+
+impl Lifecycle {
+    /// Whether a document that is (`trashed`) or is not in the trash belongs
+    /// to this side.
+    fn admits(self, trashed: bool) -> bool {
+        trashed == (self == Self::Trashed)
+    }
+}
+
+/// Keep the rows `scope` may see that are on the `life` side of the trash. One
+/// read of the customers table and one of the trash table, not one per row.
+async fn filter_scoped(
     state: &AppState,
     scope: &Scope,
     rows: Vec<DocumentRow>,
+    life: Lifecycle,
 ) -> Result<Vec<DocumentRow>, tesseract_paperless::store::StoreError> {
+    let trashed = state.store.meta().trashed().await?;
+    let rows: Vec<DocumentRow> = rows
+        .into_iter()
+        .filter(|r| life.admits(trashed.contains_key(&r.content_sha256_hex)))
+        .collect();
     if *scope == Scope::All {
         return Ok(rows);
     }
@@ -207,10 +243,34 @@ pub(crate) async fn filter_visible(
         .collect())
 }
 
-/// The document must exist AND be visible to the caller. Both failures are
-/// the same 404, so a caller cannot tell another customer's document from a
-/// hash that is not in the archive.
-async fn require_visible(state: &AppState, scope: &Scope, hash: &str) -> Result<(), Response> {
+/// Keep the rows `scope` may see, without documents in the trash.
+pub(crate) async fn filter_visible(
+    state: &AppState,
+    scope: &Scope,
+    rows: Vec<DocumentRow>,
+) -> Result<Vec<DocumentRow>, tesseract_paperless::store::StoreError> {
+    filter_scoped(state, scope, rows, Lifecycle::Live).await
+}
+
+/// Keep the rows `scope` may see that are in the trash (the trash page).
+async fn filter_trashed(
+    state: &AppState,
+    scope: &Scope,
+    rows: Vec<DocumentRow>,
+) -> Result<Vec<DocumentRow>, tesseract_paperless::store::StoreError> {
+    filter_scoped(state, scope, rows, Lifecycle::Trashed).await
+}
+
+/// The document must exist, be visible to the caller AND be on the `life` side
+/// of the trash. Every failure is the same 404, so a caller cannot tell another
+/// customer's document from a hash that is not in the archive, nor a trashed
+/// document from a live one it has no business acting on.
+async fn require_visible(
+    state: &AppState,
+    scope: &Scope,
+    hash: &str,
+    life: Lifecycle,
+) -> Result<(), Response> {
     let not_found = || fail(StatusCode::NOT_FOUND, "no document with this hash");
     let read_failed = |e: tesseract_paperless::store::StoreError| {
         fail(
@@ -223,30 +283,37 @@ async fn require_visible(state: &AppState, scope: &Scope, hash: &str) -> Result<
         Ok(None) => return Err(not_found()),
         Err(e) => return Err(read_failed(e)),
     }
-    if *scope == Scope::All {
-        return Ok(());
+    if *scope != Scope::All {
+        // A failed customer read answers 404 too: a 500 here, for a hash whose
+        // row exists, would tell another customer's document from an unknown
+        // one.
+        let Ok(customer) = state.store.meta().customer_of(hash).await else {
+            return Err(not_found());
+        };
+        if !scope.covers(customer.as_deref()) {
+            return Err(not_found());
+        }
     }
-    // A failed customer read answers 404 too: a 500 here, for a hash whose
-    // row exists, would tell another customer's document from an unknown one.
-    let Ok(customer) = state.store.meta().customer_of(hash).await else {
-        return Err(not_found());
-    };
-    if scope.covers(customer.as_deref()) {
-        Ok(())
-    } else {
-        Err(not_found())
+    // After the scope check, so a read failure here is only ever reported for
+    // a document the caller may see.
+    match state.store.meta().is_trashed(hash).await {
+        Ok(trashed) if life.admits(trashed) => Ok(()),
+        Ok(_) => Err(not_found()),
+        Err(e) => Err(read_failed(e)),
     }
 }
 
 /// [`require_visible`], checked while holding the document's hash lock, which
 /// is returned to be held across the write that follows. Refiling, deletes,
 /// assignments, reviews and an upload's duplicate path all take this lock, so a
-/// move to another customer cannot land between the check and the write: a
-/// write that waited for the lock sees the document's customer as it is then.
+/// move to another customer (or to or from the trash) cannot land between the
+/// check and the write: a write that waited for the lock sees the document as
+/// it is then.
 async fn lock_visible(
     state: &AppState,
     scope: &Scope,
     hash: &str,
+    life: Lifecycle,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, Response> {
     let Some(key) = ContentSha256::from_hex(hash) else {
         return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
@@ -254,7 +321,7 @@ async fn lock_visible(
     #[cfg(test)]
     crate::state::lock_probe::reached(hash);
     let held = state.hash_lock(&key).lock_owned().await;
-    require_visible(state, scope, hash).await?;
+    require_visible(state, scope, hash, life).await?;
     Ok(held)
 }
 
@@ -443,6 +510,9 @@ async fn upload(
         }
         Err(IngestError::Hidden) => page_error(
             "this file is already in the archive, filed under a customer you cannot see".into(),
+        ),
+        Err(IngestError::Trashed) => page_error(
+            "this file is already in the archive, in the trash; restore it from the trash".into(),
         ),
         Err(e) => page_error(format!("ingestion failed: {e}")),
     }
@@ -1647,7 +1717,7 @@ async fn document_detail(
     // while it reads this document's customer, assignments, details and notes:
     // a refile to another customer cannot land between the check and those
     // reads, so the page never shows a document's metadata after it left scope.
-    let held = match lock_visible(&state, &scope, &hash).await {
+    let held = match lock_visible(&state, &scope, &hash, Lifecycle::Live).await {
         Ok(held) => held,
         Err(refused) => return refused,
     };
@@ -1849,7 +1919,7 @@ async fn load_original(
     // the document whose visibility was checked: a delete and re-upload of the
     // same bytes for another customer cannot slip in between. The lock is
     // released with this function, before any conversion or rendering.
-    let held = lock_visible(state, &scope_of(state, caller), hash).await?;
+    let held = lock_visible(state, &scope_of(state, caller), hash, Lifecycle::Live).await?;
     let row = match state.store.get(hash).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "no document with this hash")),
@@ -2222,7 +2292,50 @@ fn percent_encode_filename(name: &str) -> String {
     out
 }
 
+/// "Delete" on a document page moves it to the trash (paperless-ngx soft
+/// delete): the row, original, metadata and search entry stay, and the document
+/// leaves every list and search until it is restored. Only the trash's own
+/// route ([`trash_delete`]) removes anything. The caller's access is checked
+/// under the document's hash lock, so a move to another customer while the
+/// request waits for it is honoured.
 async fn document_delete(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+) -> Result<Redirect, Response> {
+    let scope = scope_of(&state, caller.as_ref());
+    let _held = lock_visible(&state, &scope, &hash, Lifecycle::Live).await?;
+    state
+        .store
+        .meta()
+        .trash(&hash, now_unix_ms(), view_owner(caller.as_ref()))
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to("/documents"))
+}
+
+/// Take a document out of the trash and open it.
+async fn trash_restore(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+) -> Result<Redirect, Response> {
+    let scope = scope_of(&state, caller.as_ref());
+    let _held = lock_visible(&state, &scope, &hash, Lifecycle::Trashed).await?;
+    state
+        .store
+        .meta()
+        .restore(&hash)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to(&format!("/documents/{hash}")))
+}
+
+/// Delete a document in the trash for good: row, search entry, original and the
+/// S3 copy, removed by [`delete_document_and_original`].
+async fn trash_delete(
     State(state): State<Arc<AppState>>,
     caller: Option<Extension<Caller>>,
     Path(hash): Path<String>,
@@ -2243,26 +2356,146 @@ async fn document_delete(
     // task still finishes and releases the lock only after the original is
     // gone. Holding the guard in the handler would drop it on cancellation
     // while a started unlink kept running. The caller's access is checked in
-    // that task too, under the lock, so a move to another customer while the
-    // delete waits for it is honoured.
-    let task = tokio::spawn(delete_document_and_original(state, hash, scope));
+    // that task too, under the lock, so a move to another customer, or a
+    // restore, while the delete waits for it is honoured.
+    let task = tokio::spawn(delete_document_and_original(
+        state,
+        hash,
+        scope,
+        Lifecycle::Trashed,
+    ));
     match task.await {
         Ok(Err(refused)) => return refused,
         Ok(Ok(())) => {}
         Err(e) => eprintln!("delete task failed: {e}"),
     }
-    Redirect::to("/documents").into_response()
+    Redirect::to("/trash").into_response()
 }
 
-/// The delete sequence behind [`document_delete`]: row, search entry, then
-/// original, under the document's hash lock, after checking under that lock
-/// that `scope` covers the document.
+/// Delete every document in the caller's scope that is in the trash, one at a
+/// time through the same sequence as [`trash_delete`], each under its own lock.
+/// A document restored or moved out of the caller's scope since the list was
+/// read answers 404 inside its task and is skipped. If the request is
+/// cancelled, the document being deleted still finishes; the rest stay in the
+/// trash.
+async fn trash_empty(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Response {
+    let scope = scope_of(&state, caller.as_ref());
+    let hashes: Vec<String> = match trashed_rows(&state, &scope).await {
+        Ok(rows) => rows.into_iter().map(|r| r.content_sha256_hex).collect(),
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("archive read failed: {e}"),
+            )
+        }
+    };
+    for hash in hashes {
+        let task = tokio::spawn(delete_document_and_original(
+            state.clone(),
+            hash,
+            scope.clone(),
+            Lifecycle::Trashed,
+        ));
+        match task.await {
+            // `Ok(Err(_))` is a document restored or moved since the list was read.
+            Ok(_) => {}
+            Err(e) => eprintln!("empty trash: delete task failed: {e}"),
+        }
+    }
+    Redirect::to("/trash").into_response()
+}
+
+/// Every document in the trash the scope may see, newest trashed first.
+async fn trashed_rows(
+    state: &AppState,
+    scope: &Scope,
+) -> Result<Vec<DocumentRow>, tesseract_paperless::store::StoreError> {
+    let total = state.store.count().await?;
+    let rows = state.store.list(total.max(1)).await?;
+    let mut rows = filter_trashed(state, scope, rows).await?;
+    let trash = state.store.meta().trashed().await?;
+    let when = |r: &DocumentRow| trash.get(&r.content_sha256_hex).map_or(0, |t| t.trashed_ms);
+    rows.sort_by(|a, b| {
+        when(b)
+            .cmp(&when(a))
+            .then_with(|| a.content_sha256_hex.cmp(&b.content_sha256_hex))
+    });
+    Ok(rows)
+}
+
+/// A row on the trash page.
+struct TrashItem {
+    hash_hex: String,
+    filename: String,
+    /// When it was moved to the trash, formatted.
+    trashed: String,
+    /// Who moved it there, or an em dash.
+    trashed_by: String,
+}
+
+#[derive(Template)]
+#[template(path = "trash.html")]
+struct TrashTemplate {
+    items: Vec<TrashItem>,
+    error: Option<String>,
+}
+
+/// The trash page: the caller's trashed documents with restore, permanent
+/// delete and empty-trash actions.
+async fn trash_page(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Html<String> {
+    let scope = scope_of(&state, caller.as_ref());
+    let read = async {
+        let mut rows = trashed_rows(&state, &scope).await?;
+        let meta = state.store.meta();
+        let trash = meta.trashed().await?;
+        // Display only: a failed read leaves the filenames in place.
+        match meta.all_details().await {
+            Ok(details) => overlay_titles(&mut rows, &details),
+            Err(e) => eprintln!("trash: details read failed: {e} (filenames shown)"),
+        }
+        let items: Vec<TrashItem> = rows
+            .into_iter()
+            .map(|r| {
+                let t = trash.get(&r.content_sha256_hex);
+                TrashItem {
+                    trashed: t.map_or_else(String::new, |t| format_unix_ms(t.trashed_ms)),
+                    trashed_by: t
+                        .and_then(|t| t.trashed_by.clone())
+                        .unwrap_or_else(|| "\u{2014}".to_string()),
+                    filename: r.filename.unwrap_or_else(|| "(untitled)".to_string()),
+                    hash_hex: r.content_sha256_hex,
+                }
+            })
+            .collect();
+        Ok::<_, tesseract_paperless::store::StoreError>(items)
+    };
+    match read.await {
+        Ok(items) => render(&TrashTemplate { items, error: None }),
+        Err(e) => render(&TrashTemplate {
+            items: Vec::new(),
+            error: Some(format!("archive read failed: {e}")),
+        }),
+    }
+}
+
+/// The permanent delete sequence behind [`trash_delete`] and [`trash_empty`]:
+/// row (which also removes the document's metadata, its trash row included),
+/// search entry, then original, under the document's hash lock, after checking
+/// under that lock that `scope` covers the document and that it is on the
+/// `life` side of the trash.
 async fn delete_document_and_original(
     state: Arc<AppState>,
     hash: String,
     scope: Scope,
+    life: Lifecycle,
 ) -> Result<(), Response> {
-    let _held = lock_visible(&state, &scope, &hash).await?;
+    let _held = lock_visible(&state, &scope, &hash, life).await?;
     let key = ContentSha256::from_hex(&hash);
     match state.store.delete(&hash).await {
         Ok(()) => {
@@ -2395,7 +2628,13 @@ async fn document_assign(
     Form(f): Form<AssignForm>,
 ) -> Result<Redirect, Response> {
     let kind = parse_kind(&f.kind)?;
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     state
         .store
         .meta()
@@ -2413,7 +2652,13 @@ async fn document_unassign(
     Form(f): Form<AssignForm>,
 ) -> Result<Redirect, Response> {
     let kind = parse_kind(&f.kind)?;
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     state
         .store
         .meta()
@@ -2433,7 +2678,13 @@ async fn document_accept(
     Form(f): Form<AssignForm>,
 ) -> Result<Redirect, Response> {
     let kind = parse_kind(&f.kind)?;
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     state
         .store
         .meta()
@@ -2458,7 +2709,7 @@ async fn document_review(
     Form(f): Form<ReviewForm>,
 ) -> Result<Redirect, Response> {
     let scope = scope_of(&state, caller.as_ref());
-    let held = lock_visible(&state, &scope, &hash).await?;
+    let held = lock_visible(&state, &scope, &hash, Lifecycle::Live).await?;
     // Validate `next` before anything is written: a refused request changes nothing.
     let to_inbox = match f.next.as_deref() {
         None | Some("") => false,
@@ -2526,7 +2777,7 @@ async fn document_customer(
 ) -> Result<Redirect, Response> {
     let scope = scope_of(&state, caller.as_ref());
     let customer = Some(f.customer.trim()).filter(|c| !c.is_empty());
-    let _held = lock_visible(&state, &scope, &hash).await?;
+    let _held = lock_visible(&state, &scope, &hash, Lifecycle::Live).await?;
     may_file_under(&scope, customer).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
     state
         .store
@@ -2564,7 +2815,13 @@ async fn document_details(
     Path(hash): Path<String>,
     Form(f): Form<DetailsForm>,
 ) -> Result<Redirect, Response> {
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     let title = f.title.trim();
     if title.chars().count() > MAX_TITLE_CHARS {
         return Err(fail(
@@ -2628,7 +2885,13 @@ async fn note_add(
     Path(hash): Path<String>,
     Form(f): Form<NoteForm>,
 ) -> Result<Redirect, Response> {
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     let author = caller.as_ref().map(|c| c.0.subject.as_str());
     state
         .store
@@ -2648,7 +2911,13 @@ async fn note_delete(
     Path((hash, id)): Path<(String, String)>,
     Form(f): Form<NoteDeleteForm>,
 ) -> Result<Redirect, Response> {
-    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
     let no_note = || fail(StatusCode::NOT_FOUND, "no note with this id");
     let Ok(note_id) = id.parse::<u64>() else {
         return Err(no_note());
@@ -2688,7 +2957,14 @@ async fn asn_redirect(
             )
         }
     };
-    if let Err(refused) = require_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await {
+    if let Err(refused) = require_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await
+    {
         return refused;
     }
     Redirect::to(&format!("/documents/{hash}")).into_response()
@@ -3009,13 +3285,20 @@ async fn dashboard(
     let read = async {
         let unreviewed = unreviewed_rows(&state, &scope).await?;
         // The total a scoped caller sees counts only its own documents.
-        let total = if scope == Scope::All {
-            state.store.count().await?
-        } else {
+        // Documents in the trash are not counted.
+        let total = {
             let all = state.store.hashes().await?;
-            let customers = state.store.meta().customers().await?;
+            let trashed = state.store.meta().trashed().await?;
+            let customers = if scope == Scope::All {
+                HashMap::new()
+            } else {
+                state.store.meta().customers().await?
+            };
             all.iter()
-                .filter(|h| scope.covers(customers.get(*h).map(String::as_str)))
+                .filter(|h| !trashed.contains_key(*h))
+                .filter(|h| {
+                    scope == Scope::All || scope.covers(customers.get(*h).map(String::as_str))
+                })
                 .count()
         };
         let defs = state.store.meta().definitions().await?;
@@ -3960,6 +4243,10 @@ mod tests {
     /// Slice B: a delete and an upload of the same document take the same
     /// lock, so the delete cannot remove an original between the upload's
     /// original and row writes. Holding the lock here stalls both.
+    ///
+    /// Re-pinned for the trash: the document page's delete now only moves the
+    /// document to the trash (it waits for the lock all the same); the removal
+    /// of row and original is asserted after the trash's permanent delete.
     #[tokio::test(flavor = "multi_thread")]
     async fn delete_and_upload_of_one_document_wait_for_each_other() {
         let h = harness().await;
@@ -4000,13 +4287,23 @@ mod tests {
         ));
         del.await.expect("join").expect("delete");
         // The lock is first-come: the upload attached the original, then the
-        // delete removed row and original together.
+        // delete moved the document to the trash, leaving row and original.
+        assert!(h.state.store.get(&hash).await.expect("get").is_some());
+        assert!(h.state.blobs.contains(&key));
+        assert!(h.state.store.meta().is_trashed(&hash).await.expect("t"));
+        // The permanent delete removes row and original together.
+        let (status, _, _) = send(&h, post_form(&format!("/trash/{hash}/delete"), "")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(h.state.store.get(&hash).await.expect("get").is_none());
         assert!(!h.state.blobs.contains(&key));
     }
 
     /// Slice B: a delete that started runs to the end even when its request is
     /// cancelled, so the hash lock is never released halfway through it.
+    ///
+    /// Re-pinned for the trash: the sequence that must survive cancellation is
+    /// the permanent delete, so the document is trashed first and the request is
+    /// `POST /trash/:hash/delete`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_delete_still_finishes_under_the_lock() {
         let h = harness().await;
@@ -4014,6 +4311,12 @@ mod tests {
         let hash = seed(&h, original).await;
         let key = ContentSha256::from_hex(&hash).expect("hex");
         h.state.blobs.put(&key, original).expect("put");
+        h.state
+            .store
+            .meta()
+            .trash(&hash, 1, None)
+            .await
+            .expect("trash");
 
         // Hold the lock so the delete is parked inside its sequence, then
         // cancel the request.
@@ -4021,7 +4324,7 @@ mod tests {
         let held = lock.lock().await;
         let reached = crate::state::lock_probe::expect(&hash);
         let app = h.app.clone();
-        let uri = format!("/documents/{hash}/delete");
+        let uri = format!("/trash/{hash}/delete");
         let req = tokio::spawn(async move { app.oneshot(post_form(&uri, "")).await });
         // Abort only once the delete has reached the lock (it signals just
         // before taking it), so the abort lands while it is parked there.
@@ -4118,6 +4421,9 @@ mod tests {
 
     /// Slice B: deleting a document removes its original; a malformed or
     /// unknown hash is 404 without touching the filesystem by that name.
+    ///
+    /// Re-pinned for the trash: the document page's delete keeps the original,
+    /// and the trash's permanent delete removes it (the original assertion).
     #[tokio::test(flavor = "multi_thread")]
     async fn delete_removes_the_original_and_bad_hashes_are_404() {
         let h = harness().await;
@@ -4127,6 +4433,12 @@ mod tests {
         h.state.blobs.put(&key, original).expect("put");
 
         let (status, _, _) = send(&h, post_form(&format!("/documents/{hash}/delete"), "")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(
+            h.state.blobs.contains(&key),
+            "moving to the trash removed the original"
+        );
+        let (status, _, _) = send(&h, post_form(&format!("/trash/{hash}/delete"), "")).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(
             !h.state.blobs.contains(&key),
@@ -5935,6 +6247,10 @@ mod tests {
             "not deleted"
         );
         assert!(
+            !h.state.store.meta().is_trashed(&k02).await.expect("t"),
+            "not trashed"
+        );
+        assert!(
             meta.assignments_for(&k02).await.expect("a").is_empty(),
             "not assigned"
         );
@@ -6193,6 +6509,10 @@ mod tests {
             assert!(
                 !meta.is_reviewed(&hash).await.expect("reviewed"),
                 "{route}: nothing marked reviewed"
+            );
+            assert!(
+                !meta.is_trashed(&hash).await.expect("trashed"),
+                "{route}: nothing moved to the trash"
             );
             let tags = meta
                 .assignments_for(&hash)
@@ -7802,6 +8122,341 @@ mod tests {
         assert!(
             newer_link(&body).is_some() || older_link(&body).is_some(),
             "an admin sees the other documents as neighbours"
+        );
+    }
+
+    // ---- trash ---------------------------------------------------------------
+
+    /// Which side of the trash a route admits is decided by `Lifecycle::admits`
+    /// alone: each side takes its own documents and refuses the other's.
+    /// Disable: invert the comparison in `Lifecycle::admits`.
+    #[test]
+    fn a_lifecycle_admits_only_its_own_side() {
+        assert!(Lifecycle::Live.admits(false));
+        assert!(!Lifecycle::Live.admits(true));
+        assert!(Lifecycle::Trashed.admits(true));
+        assert!(!Lifecycle::Trashed.admits(false));
+    }
+
+    /// The document page's delete moves the document to the trash: it leaves
+    /// the list and the inbox and answers 404 on its page and original, while
+    /// its row and original stay and `/trash` lists it.
+    /// Disable: make `document_delete` call `store.delete`, or drop the trash
+    /// check from `require_visible`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_document_moves_it_to_the_trash() {
+        let h = harness().await;
+        let original = b"goes to the trash";
+        let hash = seed(&h, original).await;
+        let other = seed(&h, b"stays live").await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, original).expect("put");
+
+        // Before the move it is listed, or the exclusion below measures nothing.
+        for uri in ["/documents", "/inbox"] {
+            let (_, _, body) = send(&h, get_req(uri)).await;
+            assert!(body.contains(&hash), "{uri}: listed before the move");
+        }
+        let (status, loc, _) = send(&h, post_form(&format!("/documents/{hash}/delete"), "")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/documents"));
+
+        for uri in ["/documents", "/inbox"] {
+            let (_, _, body) = send(&h, get_req(uri)).await;
+            assert!(!body.contains(&hash), "{uri}: still listed");
+            assert!(
+                body.contains(&other),
+                "{uri}: a live document is unaffected"
+            );
+        }
+        for uri in [
+            format!("/documents/{hash}"),
+            format!("/documents/{hash}/original"),
+        ] {
+            let (status, _, _) = send(&h, get_req(&uri)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert!(h.state.store.get(&hash).await.expect("get").is_some());
+        assert!(h.state.blobs.contains(&key), "the original was removed");
+        let (status, _, page) = send(&h, get_req("/trash")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(&format!("/trash/{hash}/restore")));
+        assert!(page.contains(&format!("/trash/{hash}/delete")));
+        assert!(page.contains("/trash/empty"));
+        assert!(
+            !page.contains(&other),
+            "a live document is on the trash page"
+        );
+    }
+
+    /// Restore brings the document back: it is reachable and listed again and
+    /// the trash no longer lists it; an empty trash says so and offers no
+    /// "empty" button.
+    /// Disable: skip `meta.restore` in `trash_restore`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restoring_a_document_brings_it_back() {
+        let h = harness().await;
+        let hash = seed(&h, b"restore me").await;
+        let (_, _, page) = send(&h, get_req("/trash")).await;
+        assert!(page.contains("Der Papierkorb ist leer."));
+        assert!(!page.contains("/trash/empty"), "nothing to empty");
+
+        send(&h, post_form(&format!("/documents/{hash}/delete"), "")).await;
+        let (status, _, _) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, loc, _) = send(&h, post_form(&format!("/trash/{hash}/restore"), "")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(format!("/documents/{hash}").as_str()));
+        let (status, _, _) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, list) = send(&h, get_req("/documents")).await;
+        assert!(list.contains(&hash));
+        let (_, _, page) = send(&h, get_req("/trash")).await;
+        assert!(!page.contains(&hash));
+        assert!(page.contains("Der Papierkorb ist leer."));
+    }
+
+    /// The trash routes act on trashed documents only: on a live one they are
+    /// 404 and nothing is removed or changed.
+    /// Disable: make `Lifecycle::Trashed` admit live documents.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_trash_routes_refuse_live_documents() {
+        let h = harness().await;
+        let original = b"live and well";
+        let hash = seed(&h, original).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, original).expect("put");
+        for uri in [
+            format!("/trash/{hash}/delete"),
+            format!("/trash/{hash}/restore"),
+        ] {
+            let (status, _, _) = send(&h, post_form(&uri, "")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert!(h.state.store.get(&hash).await.expect("get").is_some());
+        assert!(h.state.blobs.contains(&key));
+        let (status, _, _) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Deleting from the trash removes row, original and the trash row, and
+    /// redirects to the trash.
+    /// Disable: skip `store.delete` in `delete_document_and_original`, or drop
+    /// the trash delete from `MetaStore::forget_document`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_from_the_trash_removes_the_document_for_good() {
+        let h = harness().await;
+        let original = b"gone for good";
+        let hash = seed(&h, original).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, original).expect("put");
+        send(&h, post_form(&format!("/documents/{hash}/delete"), "")).await;
+        assert!(h.state.store.meta().is_trashed(&hash).await.expect("t"));
+
+        let (status, loc, _) = send(&h, post_form(&format!("/trash/{hash}/delete"), "")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/trash"));
+        assert!(h.state.store.get(&hash).await.expect("get").is_none());
+        assert!(!h.state.blobs.contains(&key));
+        assert!(h.state.store.meta().trashed().await.expect("t").is_empty());
+    }
+
+    /// Empty trash deletes every trashed document and leaves a live one alone.
+    /// Disable: make `trash_empty` delete every listed document regardless of
+    /// the trash, or stop after the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn emptying_the_trash_deletes_every_trashed_document_only() {
+        let h = harness().await;
+        let a = seed(&h, b"trashed a").await;
+        let b = seed(&h, b"trashed b").await;
+        let live = seed(&h, b"not trashed").await;
+        let meta = h.state.store.meta();
+        meta.trash(&a, 1, None).await.expect("a");
+        meta.trash(&b, 2, None).await.expect("b");
+
+        let (status, loc, _) = send(&h, post_form("/trash/empty", "")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/trash"));
+        for gone in [&a, &b] {
+            assert!(h.state.store.get(gone).await.expect("get").is_none());
+        }
+        assert!(h.state.store.get(&live).await.expect("get").is_some());
+        assert!(!meta.is_trashed(&live).await.expect("t"));
+        assert!(meta.trashed().await.expect("t").is_empty());
+    }
+
+    /// The trash is scoped like the archive: a caller sees only its own
+    /// customers' trashed documents, another customer's is 404 on restore and
+    /// delete, and "empty trash" leaves it alone.
+    /// Disable: use the unscoped rows in `trashed_rows`, or skip the customer
+    /// check in `require_visible` for `Lifecycle::Trashed`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_trash_is_scoped_to_the_callers_customers() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, _) = three_customers(&h).await;
+        let meta = h.state.store.meta();
+        meta.trash(&k01, 5, Some("a")).await.expect("k01");
+        meta.trash(&k02, 6, None).await.expect("k02");
+
+        let (_, _, page) = send(&h, as_role(get_req("/trash"), "paperless.k01")).await;
+        assert!(page.contains(&format!("/trash/{k01}/restore")));
+        assert!(!page.contains(&k02), "another customer's trash leaked");
+
+        for uri in [
+            format!("/trash/{k02}/restore"),
+            format!("/trash/{k02}/delete"),
+        ] {
+            let (status, _, _) = send(&h, as_role(post_form(&uri, ""), "paperless.k01")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert!(meta.is_trashed(&k02).await.expect("t"), "still trashed");
+
+        let (status, _, _) =
+            send(&h, as_role(post_form("/trash/empty", ""), "paperless.k01")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(h.state.store.get(&k01).await.expect("get").is_none());
+        assert!(h.state.store.get(&k02).await.expect("get").is_some());
+        assert!(meta.is_trashed(&k02).await.expect("t"));
+
+        let (_, _, page) = send(&h, as_role(get_req("/trash"), "paperless.admin")).await;
+        assert!(
+            page.contains(&format!("/trash/{k02}/restore")),
+            "admin sees it"
+        );
+    }
+
+    /// A restore or a permanent delete that waits for the document's lock while
+    /// the document moves to another customer is refused with 404 and changes
+    /// nothing: the access check runs under the lock.
+    /// Disable: check access before taking the lock in `lock_visible`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trash_write_waiting_for_the_lock_honours_a_concurrent_move() {
+        let h = harness_with(Some(POLICY)).await;
+        let meta = h.state.store.meta();
+        for route in ["restore", "delete"] {
+            let hash = seed(&h, format!("trashed then moved {route}").as_bytes()).await;
+            meta.set_customer(&hash, Some("K01"), 1).await.expect("k01");
+            meta.trash(&hash, 1, None).await.expect("trash");
+            let req = as_role(
+                post_form(&format!("/trash/{hash}/{route}"), ""),
+                "paperless.k01",
+            );
+            let (status, _) = send_while_moved(&h, &hash, req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route}: refused");
+            assert!(
+                h.state.store.get(&hash).await.expect("get").is_some(),
+                "{route}: the document must still exist"
+            );
+            assert!(
+                meta.is_trashed(&hash).await.expect("t"),
+                "{route}: still in the trash"
+            );
+        }
+    }
+
+    /// A trashed document is not counted or listed on the other surfaces: the
+    /// dashboard total and inbox count, the per-customer JSON and the desktop.
+    /// Disable: drop the trash filter from the dashboard total, from
+    /// `api::customer_documents` or from `ArchiveSource::visible_hashes`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trashed_document_is_left_out_of_counts_and_listings() {
+        let h = harness_with(Some(POLICY)).await;
+        let meta = h.state.store.meta();
+        let live = seed(&h, b"counted").await;
+        let trashed = seed(&h, b"not counted").await;
+        for hash in [&live, &trashed] {
+            meta.set_customer(hash, Some("K01"), 1).await.expect("k01");
+        }
+        let (_, _, before) = send(&h, as_role(get_req("/dashboard"), "paperless.k01")).await;
+        assert!(
+            before.contains("<span class=\"n\">2</span><span class=\"l\">Dokumente</span>"),
+            "two documents counted before the move"
+        );
+        meta.trash(&trashed, 1, None).await.expect("trash");
+
+        let (_, _, page) = send(&h, as_role(get_req("/dashboard"), "paperless.k01")).await;
+        assert!(page.contains("<span class=\"n\">1</span><span class=\"l\">Dokument</span>"));
+        assert!(page.contains("<span class=\"n\">1</span><span class=\"l\">zu prüfen</span>"));
+        assert!(!page.contains(&trashed));
+
+        let (_, _, body) = send(
+            &h,
+            as_role(get_req("/api/v1/customers/K01/documents"), "paperless.k01"),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["documents"][0]["hash"], live.as_str());
+
+        let scope = Scope::All;
+        let ctx = FolderCtx {
+            state: &h.state,
+            scope: &scope,
+        };
+        let folders = ArchiveSource.folders(ctx).await.expect("folders");
+        assert_eq!(folders[0].key, "all");
+        assert_eq!(folders[0].count, 1);
+        let listing = ArchiveSource
+            .listing(ctx, "all")
+            .await
+            .expect("listing")
+            .expect("all folder");
+        assert_eq!(listing.total, 1);
+    }
+
+    /// Uploading the bytes of a trashed document is refused with
+    /// `IngestError::Trashed` and changes nothing (no original attached); a
+    /// caller who cannot see the document still gets `Hidden`, so nothing leaks;
+    /// a live duplicate is unaffected.
+    /// Disable: drop the `is_trashed` check from the duplicate path in
+    /// `ingest_for_customer`, or test it before `may_see`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uploading_a_trashed_document_is_refused_and_leaks_nothing() {
+        let h = harness_with(Some(POLICY)).await;
+        let bytes = b"trashed duplicate bytes";
+        let hash = seed(&h, bytes).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        let meta = h.state.store.meta();
+        meta.trash(&hash, 1, None).await.expect("trash");
+
+        // Not an image: proves the bytes never reached the decoder or OCR.
+        match ingest(&h.state, bytes.to_vec(), None, "image/png").await {
+            Err(IngestError::Trashed) => {}
+            other => panic!("expected Trashed, got {other:?}"),
+        }
+        assert!(
+            IngestError::Trashed.to_string().contains("trash"),
+            "the message names the trash"
+        );
+        assert!(!h.state.blobs.contains(&key), "an original was attached");
+
+        // Filed under K02 and trashed: K01 is told nothing about it.
+        meta.set_customer(&hash, Some("K02"), 1).await.expect("k02");
+        let k01 = Scope::Customers(["K01".to_string()].into_iter().collect());
+        match ingest_for_customer(
+            &h.state,
+            bytes.to_vec(),
+            None,
+            "image/png",
+            Some("K01"),
+            &k01,
+            crate::state::OcrLang::default(),
+        )
+        .await
+        {
+            Err(IngestError::Hidden) => {}
+            other => panic!("expected Hidden, got {other:?}"),
+        }
+
+        let live_bytes = b"live duplicate bytes";
+        seed(&h, live_bytes).await;
+        let outcome = ingest(&h.state, live_bytes.to_vec(), None, "image/png")
+            .await
+            .expect("ingest");
+        assert!(
+            matches!(outcome, IngestOutcome::Duplicate { .. }),
+            "{outcome:?}"
         );
     }
 }

@@ -294,8 +294,8 @@
   </div>
   {% endif %}
 
-  <form class="delete" action="/documents/{{ hash_hex }}/delete" method="post" onsubmit="return confirm('{{ self.t("Delete this document from the archive?") }}');">
-    <button type="submit" class="danger">{{ self.t("Delete document") }}</button>
+  <form class="delete" action="/documents/{{ hash_hex }}/delete" method="post" onsubmit="return confirm('{{ self.t("Move this document to the trash?") }}');">
+    <button type="submit" class="danger">{{ self.t("Move to trash") }}</button>
   </form>
   </section>
   <aside class="pane pane-preview">

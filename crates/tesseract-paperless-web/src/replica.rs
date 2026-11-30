@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
     AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow,
-    SavedViewRow, Source,
+    SavedViewRow, Source, TrashRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -191,6 +191,17 @@ pub struct SnapshotFile {
     /// existed, which then restores with none.
     #[serde(default)]
     saved_views: Vec<SavedViewJson>,
+    /// Every document in the trash. Absent in a snapshot written before the
+    /// trash existed, which then restores with none.
+    #[serde(default)]
+    trash: Vec<TrashJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TrashJson {
+    content_sha256_hex: String,
+    trashed_ms: i64,
+    trashed_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +316,15 @@ impl SnapshotFile {
                     created_ms: v.created_ms,
                 })
                 .collect(),
+            trash: s
+                .trash
+                .iter()
+                .map(|t| TrashJson {
+                    content_sha256_hex: t.content_sha256_hex.clone(),
+                    trashed_ms: t.trashed_ms,
+                    trashed_by: t.trashed_by.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -392,6 +412,15 @@ impl SnapshotFile {
                     name: v.name.clone(),
                     query: v.query.clone(),
                     created_ms: v.created_ms,
+                })
+                .collect(),
+            trash: self
+                .trash
+                .iter()
+                .map(|t| TrashRow {
+                    content_sha256_hex: t.content_sha256_hex.clone(),
+                    trashed_ms: t.trashed_ms,
+                    trashed_by: t.trashed_by.clone(),
                 })
                 .collect(),
         })
@@ -1977,5 +2006,35 @@ mod tests {
         old.as_object_mut().expect("object").remove("saved_views");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").saved_views.is_empty());
+    }
+
+    /// The trash travels through the S3 snapshot JSON, and a snapshot written
+    /// before the trash existed still loads, with none. Disable: drop `trash`
+    /// from `from_snapshot` or `to_snapshot`, or the `serde(default)`.
+    #[test]
+    fn trash_survives_the_snapshot_json_and_old_snapshots_still_load() {
+        let snapshot = MetaSnapshot {
+            trash: vec![
+                TrashRow {
+                    content_sha256_hex: "a".repeat(64),
+                    trashed_ms: 5,
+                    trashed_by: Some("anna".into()),
+                },
+                TrashRow {
+                    content_sha256_hex: "b".repeat(64),
+                    trashed_ms: 6,
+                    trashed_by: None,
+                },
+            ],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.to_snapshot().expect("snapshot").trash, snapshot.trash);
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("trash");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old.to_snapshot().expect("snapshot").trash.is_empty());
     }
 }
