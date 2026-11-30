@@ -7,6 +7,7 @@
 // add an allocation to a path that ends the request.
 #![allow(clippy::result_large_err)]
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use askama::Template;
@@ -509,6 +510,10 @@ struct DocumentListItem {
     page_count: u16,
     confidence: String,
     low_confidence: bool,
+    /// The link that shows this document in the document list's preview pane,
+    /// keeping the list's filters and page; empty where there is no pane (the
+    /// inbox).
+    preview_href: String,
 }
 
 /// Characters of document text shown as a list preview.
@@ -552,7 +557,14 @@ impl DocumentListItem {
             page_count: r.page_count,
             confidence: confidence_str(r.mean_confidence, text),
             low_confidence: r.low_confidence,
+            preview_href: String::new(),
         }
+    }
+
+    /// The row with its preview-pane link set.
+    fn with_preview_href(mut self, href: String) -> Self {
+        self.preview_href = href;
+        self
     }
 }
 
@@ -569,157 +581,607 @@ fn confidence_str(mean_confidence: u32, text: &str) -> String {
 struct DocumentsTemplate {
     /// `"documents"` or `"inbox"`: the same list template serves both.
     nav: &'static str,
-    /// Page links for the inbox; `None` on the document list.
+    /// Page links, on both the inbox and the document list.
     pager: Option<Pager>,
     query: String,
     count: usize,
     documents: Vec<DocumentListItem>,
     error: Option<String>,
+    /// The filter bar and preview pane of the document list; empty on the
+    /// inbox, which has neither.
+    filters: FilterView,
 }
 
-#[derive(serde::Deserialize)]
+/// Documents per page of the document list.
+const PAGE_SIZE: usize = 50;
+
+/// One option of a filter `<select>`.
+struct Choice {
+    id: u32,
+    name: String,
+    selected: bool,
+}
+
+/// A tag the list is filtered by, with the link that drops it again.
+struct ActiveTag {
+    name: String,
+    remove_href: String,
+}
+
+/// The document shown in the preview pane.
+struct PreviewView {
+    hash_hex: String,
+    filename: String,
+}
+
+/// What the document list's filter bar and preview pane render: the options
+/// of each select, the current values, and the query string that reproduces
+/// the filters in a link.
+#[derive(Default)]
+struct FilterView {
+    correspondents: Vec<Choice>,
+    document_types: Vec<Choice>,
+    /// Tags that can still be added: not retired, not already active.
+    tag_choices: Vec<Choice>,
+    active_tags: Vec<ActiveTag>,
+    /// The active tag ids, comma separated, carried by a hidden input.
+    tags_value: String,
+    added_from: String,
+    added_to: String,
+    /// The sort order's query value; empty when none was asked for.
+    sort: &'static str,
+    /// The search text and filters as a query string, without `page` and
+    /// `preview`. Empty when nothing is set.
+    filter_query: String,
+    /// Whether any filter (not the sort order, not the search) is set.
+    filtered: bool,
+    preview: Option<PreviewView>,
+}
+
+/// The order of the document list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SortOrder {
+    /// Newest ingest first.
+    #[default]
+    AddedDesc,
+    AddedAsc,
+    /// By filename, case-insensitive; documents without one last.
+    TitleAsc,
+    TitleDesc,
+    PagesDesc,
+    ConfidenceAsc,
+}
+
+impl SortOrder {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "added_desc" => Self::AddedDesc,
+            "added_asc" => Self::AddedAsc,
+            "title_asc" => Self::TitleAsc,
+            "title_desc" => Self::TitleDesc,
+            "pages_desc" => Self::PagesDesc,
+            "confidence_asc" => Self::ConfidenceAsc,
+            _ => return None,
+        })
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AddedDesc => "added_desc",
+            Self::AddedAsc => "added_asc",
+            Self::TitleAsc => "title_asc",
+            Self::TitleDesc => "title_desc",
+            Self::PagesDesc => "pages_desc",
+            Self::ConfidenceAsc => "confidence_asc",
+        }
+    }
+}
+
+/// The document list's query string. Every value is text: an HTML form sends
+/// an empty string for a select left on "any", which a numeric field would
+/// refuse with a 400, so the values are parsed in [`ListFilter::from_query`].
+#[derive(serde::Deserialize, Default)]
 struct DocumentsQuery {
     q: Option<String>,
+    /// A correspondent definition id.
+    correspondent: Option<String>,
+    /// A document type definition id.
+    document_type: Option<String>,
+    /// Tag definition ids, comma separated (a repeated key does not reach a
+    /// `Query` extractor as a list).
+    tags: Option<String>,
+    /// One more tag id, merged into `tags` (the filter form's tag select).
+    tag_add: Option<String>,
+    /// `YYYY-MM-DD`, inclusive, UTC.
+    added_from: Option<String>,
+    added_to: Option<String>,
+    sort: Option<String>,
+    page: Option<String>,
+    /// The hash of the document shown in the preview pane.
+    preview: Option<String>,
+}
+
+/// `v` trimmed, or `None` for an absent or blank value.
+fn non_empty(v: &Option<String>) -> Option<&str> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// What the document list is narrowed and ordered by. A document is kept only
+/// if it matches EVERY filter that is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ListFilter {
+    correspondent: Option<u32>,
+    document_type: Option<u32>,
+    /// Sorted, without duplicates; a document needs all of them.
+    tags: Vec<u32>,
+    /// `YYYY-MM-DD`, already validated; the whole day counts.
+    added_from: Option<String>,
+    added_to: Option<String>,
+    /// `None`: not asked for (or not a known order).
+    sort: Option<SortOrder>,
+}
+
+impl ListFilter {
+    /// The filter a query asks for, and a message for each date that did not
+    /// parse (that bound is then not applied).
+    fn from_query(q: &DocumentsQuery) -> (Self, Vec<String>) {
+        let id = |v: &Option<String>| non_empty(v).and_then(|s| s.parse::<u32>().ok());
+        let mut tags: Vec<u32> = non_empty(&q.tags)
+            .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        tags.extend(id(&q.tag_add));
+        tags.sort_unstable();
+        tags.dedup();
+
+        let mut problems = Vec::new();
+        let mut date = |v: &Option<String>| -> Option<String> {
+            let text = non_empty(v)?;
+            if day_start_ms(text).is_some() {
+                Some(text.to_string())
+            } else {
+                problems.push(format!(
+                    "{text:?} is not a date (use YYYY-MM-DD); that bound was ignored"
+                ));
+                None
+            }
+        };
+        let added_from = date(&q.added_from);
+        let added_to = date(&q.added_to);
+
+        let filter = Self {
+            correspondent: id(&q.correspondent),
+            document_type: id(&q.document_type),
+            tags,
+            added_from,
+            added_to,
+            sort: non_empty(&q.sort).and_then(SortOrder::parse),
+        };
+        (filter, problems)
+    }
+
+    /// Whether a filter on filing (not date) is set, so assignments are needed.
+    fn needs_assignments(&self) -> bool {
+        self.correspondent.is_some() || self.document_type.is_some() || !self.tags.is_empty()
+    }
+
+    /// Whether any filter is set; the sort order is not one.
+    fn is_active(&self) -> bool {
+        self.needs_assignments() || self.added_from.is_some() || self.added_to.is_some()
+    }
+
+    fn tags_csv(&self) -> String {
+        self.tags
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// The Unix time in milliseconds at the start (UTC) of a `YYYY-MM-DD` day;
+/// `None` for anything else, including a day the calendar does not have.
+fn day_start_ms(s: &str) -> Option<i64> {
+    let mut parts = s.split('-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return None;
+    }
+    if ![y, m, d]
+        .iter()
+        .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * 86_400_000)
+}
+
+/// Days from 1970-01-01 to a civil date (Howard Hinnant's `days_from_civil`,
+/// the inverse of the algorithm in [`format_unix_ms`]).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The rows that match every filter that is set, in their input order.
+fn filter_documents(
+    rows: Vec<DocumentRow>,
+    assignments: &[AssignmentRow],
+    f: &ListFilter,
+) -> Vec<DocumentRow> {
+    let held: HashSet<(&str, MetaKind, u32)> = if f.needs_assignments() {
+        assignments
+            .iter()
+            .map(|a| (a.content_sha256_hex.as_str(), a.kind, a.definition_id))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let from = f.added_from.as_deref().and_then(day_start_ms);
+    // The whole `added_to` day counts, so the bound is the last millisecond.
+    let to = f
+        .added_to
+        .as_deref()
+        .and_then(day_start_ms)
+        .map(|ms| ms + 86_400_000 - 1);
+    rows.into_iter()
+        .filter(|r| {
+            let h = r.content_sha256_hex.as_str();
+            f.correspondent
+                .is_none_or(|id| held.contains(&(h, MetaKind::Correspondent, id)))
+                && f.document_type
+                    .is_none_or(|id| held.contains(&(h, MetaKind::DocumentType, id)))
+                && f.tags
+                    .iter()
+                    .all(|id| held.contains(&(h, MetaKind::Tag, *id)))
+                && from.is_none_or(|ms| r.ingested_at_unix_ms >= ms)
+                && to.is_none_or(|ms| r.ingested_at_unix_ms <= ms)
+        })
+        .collect()
+}
+
+/// Order `rows`; equal keys fall back to the hash, so the order is the same
+/// on every request.
+fn sort_documents(rows: &mut [DocumentRow], order: SortOrder) {
+    // A document without a filename comes last in both title orders.
+    let by_title = |a: &DocumentRow, b: &DocumentRow, descending: bool| match (
+        &a.filename,
+        &b.filename,
+    ) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(x), Some(y)) => {
+            let o = x.to_lowercase().cmp(&y.to_lowercase());
+            if descending {
+                o.reverse()
+            } else {
+                o
+            }
+        }
+    };
+    rows.sort_by(|a, b| {
+        let primary = match order {
+            SortOrder::AddedDesc => b.ingested_at_unix_ms.cmp(&a.ingested_at_unix_ms),
+            SortOrder::AddedAsc => a.ingested_at_unix_ms.cmp(&b.ingested_at_unix_ms),
+            SortOrder::TitleAsc => by_title(a, b, false),
+            SortOrder::TitleDesc => by_title(a, b, true),
+            SortOrder::PagesDesc => b.page_count.cmp(&a.page_count),
+            SortOrder::ConfidenceAsc => a.mean_confidence.cmp(&b.mean_confidence),
+        };
+        primary.then_with(|| a.content_sha256_hex.cmp(&b.content_sha256_hex))
+    });
+}
+
+/// The rows that match the filter, in the filter's order (newest first when
+/// none was asked for).
+fn select_documents(
+    rows: Vec<DocumentRow>,
+    assignments: &[AssignmentRow],
+    f: &ListFilter,
+) -> Vec<DocumentRow> {
+    let mut rows = filter_documents(rows, assignments, f);
+    sort_documents(&mut rows, f.sort.unwrap_or_default());
+    rows
+}
+
+/// `s` as a query-string value: every byte but the unreserved characters is
+/// percent-encoded.
+fn pct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The search text and filters as a query string, without `page` and
+/// `preview`. A sort order is kept once it was asked for, because with a search
+/// it replaces the ranking.
+fn filter_query(query: &str, f: &ListFilter) -> String {
+    let mut parts = Vec::new();
+    if !query.is_empty() {
+        parts.push(format!("q={}", pct(query)));
+    }
+    if let Some(id) = f.correspondent {
+        parts.push(format!("correspondent={id}"));
+    }
+    if let Some(id) = f.document_type {
+        parts.push(format!("document_type={id}"));
+    }
+    if !f.tags.is_empty() {
+        parts.push(format!("tags={}", f.tags_csv()));
+    }
+    if let Some(d) = &f.added_from {
+        parts.push(format!("added_from={}", pct(d)));
+    }
+    if let Some(d) = &f.added_to {
+        parts.push(format!("added_to={}", pct(d)));
+    }
+    if let Some(order) = f.sort {
+        parts.push(format!("sort={}", order.as_str()));
+    }
+    parts.join("&")
+}
+
+/// The document list's link for a search text and filters.
+fn documents_href(query: &str, f: &ListFilter) -> String {
+    let fq = filter_query(query, f);
+    if fq.is_empty() {
+        "/documents".to_string()
+    } else {
+        format!("/documents?{fq}")
+    }
+}
+
+/// The document list's link up to where `page=` goes.
+fn documents_page_base(filter_query: &str) -> String {
+    if filter_query.is_empty() {
+        "/documents?".to_string()
+    } else {
+        format!("/documents?{filter_query}&")
+    }
+}
+
+impl FilterView {
+    fn build(defs: &[DefinitionRow], f: &ListFilter, query: &str) -> Self {
+        // A retired definition stays listed while it is the current choice, so
+        // the filter in force is never hidden from the person who set it.
+        let choices = |kind: MetaKind, selected: Option<u32>| -> Vec<Choice> {
+            defs.iter()
+                .filter(|d| {
+                    d.kind == kind && (!d.retired || Some(d.definition_id) == selected)
+                })
+                .map(|d| Choice {
+                    id: d.definition_id,
+                    name: d.name.clone(),
+                    selected: Some(d.definition_id) == selected,
+                })
+                .collect()
+        };
+        let tag_name = |id: u32| {
+            defs.iter()
+                .find(|d| d.kind == MetaKind::Tag && d.definition_id == id)
+                .map_or_else(|| format!("#{id}"), |d| d.name.clone())
+        };
+        let active_tags = f
+            .tags
+            .iter()
+            .map(|&id| {
+                let mut without = f.clone();
+                without.tags.retain(|t| *t != id);
+                ActiveTag {
+                    name: tag_name(id),
+                    remove_href: documents_href(query, &without),
+                }
+            })
+            .collect();
+        let tag_choices = defs
+            .iter()
+            .filter(|d| {
+                d.kind == MetaKind::Tag && !d.retired && !f.tags.contains(&d.definition_id)
+            })
+            .map(|d| Choice {
+                id: d.definition_id,
+                name: d.name.clone(),
+                selected: false,
+            })
+            .collect();
+        Self {
+            correspondents: choices(MetaKind::Correspondent, f.correspondent),
+            document_types: choices(MetaKind::DocumentType, f.document_type),
+            tag_choices,
+            active_tags,
+            tags_value: f.tags_csv(),
+            added_from: f.added_from.clone().unwrap_or_default(),
+            added_to: f.added_to.clone().unwrap_or_default(),
+            sort: f.sort.map_or("", SortOrder::as_str),
+            filter_query: filter_query(query, f),
+            filtered: f.is_active(),
+            preview: None,
+        }
+    }
 }
 
 const LIST_LIMIT: usize = 200;
 
+/// The document list's error page, with the filter bar as far as it was built.
+fn documents_error(query: String, filters: FilterView, message: String) -> Html<String> {
+    render(&DocumentsTemplate {
+        nav: "documents",
+        pager: None,
+        query,
+        count: 0,
+        documents: Vec::new(),
+        error: Some(message),
+        filters,
+    })
+}
+
+/// Every archived document the scope may see, newest first.
+async fn visible_rows(
+    state: &AppState,
+    scope: &Scope,
+) -> Result<Vec<DocumentRow>, tesseract_paperless::store::StoreError> {
+    let total = state.store.count().await?;
+    let rows = state.store.list(total.max(1)).await?;
+    filter_visible(state, scope, rows).await
+}
+
+/// The document list: every document the caller may see that matches the
+/// search text and every filter, in the chosen order, `PAGE_SIZE` to a page.
+/// Without a search the order is the chosen one (newest first by default); with
+/// one it is the ranking, unless an order was asked for.
 async fn documents(
     State(state): State<Arc<AppState>>,
     caller: Option<Extension<Caller>>,
     Query(q): Query<DocumentsQuery>,
 ) -> Html<String> {
-    let query = q.q.unwrap_or_default();
+    let query = q.q.clone().unwrap_or_default();
     let scope = scope_of(&state, caller.as_ref());
+    let (filter, problems) = ListFilter::from_query(&q);
+    let problem = (!problems.is_empty()).then(|| problems.join("; "));
 
-    if query.trim().is_empty() {
-        // A scoped caller reads the whole table and keeps its own rows, so the
-        // newest LIST_LIMIT of THEIR documents show, not their share of the
-        // newest LIST_LIMIT overall (the same exactness `unreviewed_rows` keeps).
-        let listed = async {
-            let limit = if scope == Scope::All {
-                LIST_LIMIT
-            } else {
-                state.store.count().await?.max(1)
-            };
-            let rows = state.store.list(limit).await?;
-            let mut rows = filter_visible(&state, &scope, rows).await?;
-            rows.truncate(LIST_LIMIT);
-            Ok::<_, tesseract_paperless::store::StoreError>(rows)
-        };
-        return match listed.await {
-            Ok(rows) => render(&DocumentsTemplate {
-                nav: "documents",
-                pager: None,
-                query,
-                count: rows.len(),
-                documents: rows.into_iter().map(DocumentListItem::from).collect(),
-                error: None,
-            }),
-            Err(e) => render(&DocumentsTemplate {
-                nav: "documents",
-                pager: None,
-                query,
-                count: 0,
-                documents: Vec::new(),
-                error: Some(format!("archive read failed: {e}")),
-            }),
-        };
-    }
-
-    // Ranked full-text search (BM25 + snippet generation) is CPU/disk work,
-    // dispatched off the async runtime the same way OCR and the search-index
-    // write already are.
-    // A scoped caller's results are filtered after the search, so it searches
-    // every entry in the index: cutting to LIST_LIMIT first would let other
-    // customers' documents push its own matches out, and a limit taken from
-    // the archive's row count would let stale index entries (no archive row)
-    // use up slots. The cut to LIST_LIMIT comes after the filter.
-    let scoped = scope != Scope::All;
-    let st = state.clone();
-    let q_for_search = query.clone();
-    let results = match tokio::task::spawn_blocking(move || {
-        if scoped {
-            st.search.search_every_match(&q_for_search)
-        } else {
-            st.search.search(&q_for_search, LIST_LIMIT)
-        }
-    })
-    .await
-    {
-        Ok(Ok(results)) => results,
-        Ok(Err(e)) => {
-            return render(&DocumentsTemplate {
-                nav: "documents",
-                pager: None,
-                query,
-                count: 0,
-                documents: Vec::new(),
-                error: Some(format!("search failed: {e}")),
-            })
-        }
+    let defs = match state.store.meta().definitions().await {
+        Ok(d) => d,
         Err(e) => {
-            return render(&DocumentsTemplate {
-                nav: "documents",
-                pager: None,
+            return documents_error(
                 query,
-                count: 0,
-                documents: Vec::new(),
-                error: Some(format!("search task failed: {e}")),
-            })
+                FilterView::default(),
+                format!("archive read failed: {e}"),
+            )
         }
     };
-
-    // Each hit is joined back to its archive row for display metadata the
-    // search index does not carry (page_count/confidence/low_confidence).
-    // N+1 lookups over a LIST_LIMIT-bounded result set -- a named, honest
-    // cost rather than a hidden one; see `ingest.rs`'s doc comment on the
-    // store/index consistency gap this join can also surface (a hit with no
-    // matching row) via `Ok(None)` below.
-    // The index holds every customer's documents; a hit the caller may not see
-    // is dropped here, before its snippet is cut.
-    let customers = if scope == Scope::All {
-        Default::default()
+    let mut view = FilterView::build(&defs, &filter, &query);
+    let assignments = if filter.needs_assignments() {
+        match state.store.meta().all_assignments().await {
+            Ok(a) => a,
+            Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
+        }
     } else {
-        match state.store.meta().customers().await {
-            Ok(c) => c,
+        Vec::new()
+    };
+    // The whole table is read and the scope applied before anything is cut, so
+    // a scoped caller's list and count are exactly their own documents.
+    let rows = match visible_rows(&state, &scope).await {
+        Ok(r) => r,
+        Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
+    };
+
+    let mut hits = None;
+    let selected = if query.trim().is_empty() {
+        select_documents(rows, &assignments, &filter)
+    } else {
+        // Ranked full-text search (BM25 + snippet generation) is CPU/disk work,
+        // dispatched off the async runtime the same way OCR and the
+        // search-index write are. Every match is taken: the filters and the
+        // paging come after, so a hit they would keep is never cut before them.
+        let st = state.clone();
+        let q_for_search = query.clone();
+        let results = match tokio::task::spawn_blocking(move || {
+            st.search.search_every_match(&q_for_search)
+        })
+        .await
+        {
+            Ok(Ok(results)) => results,
+            Ok(Err(e)) => return documents_error(query, view, format!("search failed: {e}")),
             Err(e) => {
-                return render(&DocumentsTemplate {
-                    nav: "documents",
-                    pager: None,
-                    query,
-                    count: 0,
-                    documents: Vec::new(),
-                    error: Some(format!("archive read failed: {e}")),
-                })
+                return documents_error(query, view, format!("search task failed: {e}"))
+            }
+        };
+        // Each hit is joined back to its archive row for the metadata the
+        // index does not carry. A hit with no row is another customer's
+        // document (dropped by the scope above) or, for a caller who sees
+        // everything, a stale index entry -- see `ingest.rs`'s doc comment on
+        // the store/index consistency gap.
+        let mut by_hash: HashMap<String, DocumentRow> = rows
+            .into_iter()
+            .map(|r| (r.content_sha256_hex.clone(), r))
+            .collect();
+        let mut ordered = Vec::with_capacity(results.hits.len());
+        for hit in &results.hits {
+            match by_hash.remove(&hit.hash_hex) {
+                Some(row) => ordered.push(row),
+                None if scope == Scope::All => eprintln!(
+                    "search hit {} has no matching archive row (index/archive drift)",
+                    hit.hash_hex
+                ),
+                None => {}
             }
         }
+        let mut ordered = filter_documents(ordered, &assignments, &filter);
+        if let Some(order) = filter.sort {
+            sort_documents(&mut ordered, order);
+        }
+        hits = Some(results);
+        ordered
     };
-    let mut documents = Vec::with_capacity(results.hits.len().min(LIST_LIMIT));
-    for hit in &results.hits {
-        if !scope.covers(customers.get(&hit.hash_hex).map(String::as_str)) {
-            continue;
-        }
-        if documents.len() == LIST_LIMIT {
-            break;
-        }
-        match state.store.get(&hit.hash_hex).await {
-            Ok(Some(row)) => documents.push(DocumentListItem::from_search_hit(row, &results)),
-            Ok(None) => eprintln!(
-                "search hit {} has no matching archive row (index/archive drift)",
-                hit.hash_hex
-            ),
-            Err(e) => eprintln!("archive read failed for search hit {}: {e}", hit.hash_hex),
-        }
-    }
+
+    let total = selected.len();
+    // The pane shows only a document of the result the caller is looking at,
+    // so a hash from elsewhere (another customer's, or filtered out) opens
+    // nothing.
+    view.preview = q
+        .preview
+        .as_deref()
+        .and_then(|h| selected.iter().find(|r| r.content_sha256_hex == h))
+        .map(|r| PreviewView {
+            hash_hex: r.content_sha256_hex.clone(),
+            filename: r
+                .filename
+                .clone()
+                .unwrap_or_else(|| "(untitled)".to_string()),
+        });
+    let base = documents_page_base(&view.filter_query);
+    let pager = Pager::sized(
+        total,
+        non_empty(&q.page).and_then(|s| s.parse().ok()),
+        PAGE_SIZE,
+        &base,
+    );
+    let page = pager.page;
+    let documents = selected
+        .into_iter()
+        .skip((page - 1) * PAGE_SIZE)
+        .take(PAGE_SIZE)
+        .map(|r| {
+            let href = format!("{base}page={page}&preview={}", r.content_sha256_hex);
+            let item = match &hits {
+                Some(results) => DocumentListItem::from_search_hit(r, results),
+                None => DocumentListItem::from(r),
+            };
+            item.with_preview_href(href)
+        })
+        .collect();
 
     render(&DocumentsTemplate {
         nav: "documents",
-        pager: None,
-        count: documents.len(),
+        pager: Some(pager),
         query,
+        count: total,
         documents,
-        error: None,
+        error: problem,
+        filters: view,
     })
 }
 
@@ -1901,25 +2363,38 @@ async fn unreviewed_rows(
     filter_visible(state, scope, rows).await
 }
 
-/// The inbox: documents to review, as paperless-ngx's inbox. Shows at most
-/// `LIST_LIMIT`, and counts all of them.
-/// Inbox page links: 1-based page, previous and next page when they exist.
+/// Page links of a list: the 1-based page, the previous and next page where
+/// they exist, and the link to each.
 struct Pager {
     page: usize,
     prev: Option<usize>,
     next: Option<usize>,
+    href_prev: Option<String>,
+    href_next: Option<String>,
 }
 
 impl Pager {
-    /// The page shown for `total` documents when `requested` was asked for:
-    /// clamped to `1..=pages`, with neighbours only where they exist.
+    /// The inbox's pager: pages of `LIST_LIMIT`, linked as `/inbox?page=N`.
     fn for_total(total: usize, requested: Option<usize>) -> Self {
-        let pages = total.div_ceil(LIST_LIMIT).max(1);
+        Self::sized(total, requested, LIST_LIMIT, "/inbox?")
+    }
+
+    /// The page shown for `total` documents in pages of `size` when
+    /// `requested` was asked for: clamped to `1..=pages`, with neighbours only
+    /// where they exist. A page links to `{base}page=N`, so `base` is the list's
+    /// address up to and including the `?` or `&` that precedes it.
+    fn sized(total: usize, requested: Option<usize>, size: usize, base: &str) -> Self {
+        let pages = total.div_ceil(size).max(1);
         let page = requested.unwrap_or(1).clamp(1, pages);
+        let prev = (page > 1).then(|| page - 1);
+        let next = (page < pages).then(|| page + 1);
+        let href = |n: usize| format!("{base}page={n}");
         Pager {
             page,
-            prev: (page > 1).then(|| page - 1),
-            next: (page < pages).then(|| page + 1),
+            prev,
+            next,
+            href_prev: prev.map(href),
+            href_next: next.map(href),
         }
     }
 }
@@ -1954,6 +2429,7 @@ async fn inbox(
                     .map(DocumentListItem::from)
                     .collect(),
                 error: None,
+                filters: FilterView::default(),
             })
         }
         Err(e) => render(&DocumentsTemplate {
@@ -1963,6 +2439,7 @@ async fn inbox(
             count: 0,
             documents: Vec::new(),
             error: Some(format!("archive read failed: {e}")),
+            filters: FilterView::default(),
         }),
     }
 }
@@ -4099,6 +4576,632 @@ mod tests {
             (3, Some(2), None),
             "past the end clamps"
         );
+    }
+
+    // ---- document list: filters, sort, pages, preview pane ---------------------
+
+    fn list_row(
+        hash: &str,
+        filename: Option<&str>,
+        ingested_at_unix_ms: i64,
+        page_count: u16,
+        mean_confidence: u32,
+    ) -> DocumentRow {
+        DocumentRow {
+            content_sha256_hex: hash.to_string(),
+            document_guid: [0; 16],
+            filename: filename.map(str::to_string),
+            mime: "image/png".to_string(),
+            source: "ocr".to_string(),
+            page_count,
+            mean_confidence,
+            low_confidence: false,
+            doc_ir_json: String::new(),
+            ingested_at_unix_ms,
+            spo_json: None,
+        }
+    }
+
+    fn held(hash: &str, kind: MetaKind, definition_id: u32) -> AssignmentRow {
+        AssignmentRow {
+            content_sha256_hex: hash.to_string(),
+            kind,
+            definition_id,
+            source: Source::Manual,
+            assigned_at_unix_ms: 1,
+        }
+    }
+
+    fn hashes(rows: &[DocumentRow]) -> Vec<&str> {
+        rows.iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .collect()
+    }
+
+    fn query_of(pairs: &[(&str, &str)]) -> DocumentsQuery {
+        let mut q = DocumentsQuery::default();
+        for (k, v) in pairs {
+            let v = Some((*v).to_string());
+            match *k {
+                "correspondent" => q.correspondent = v,
+                "document_type" => q.document_type = v,
+                "tags" => q.tags = v,
+                "tag_add" => q.tag_add = v,
+                "added_from" => q.added_from = v,
+                "added_to" => q.added_to = v,
+                "sort" => q.sort = v,
+                other => panic!("unknown key {other}"),
+            }
+        }
+        q
+    }
+
+    /// Four documents, newest first a, b, c, d, filed so that each filter
+    /// alone keeps some and the combinations keep fewer.
+    fn filed_four() -> (Vec<DocumentRow>, Vec<AssignmentRow>) {
+        let rows = vec![
+            list_row("a", Some("a.png"), 4, 1, 90),
+            list_row("b", Some("b.png"), 3, 1, 90),
+            list_row("c", Some("c.png"), 2, 1, 90),
+            list_row("d", Some("d.png"), 1, 1, 90),
+        ];
+        let assignments = vec![
+            held("a", MetaKind::Correspondent, 1),
+            held("a", MetaKind::Tag, 5),
+            held("a", MetaKind::Tag, 6),
+            held("a", MetaKind::DocumentType, 9),
+            held("b", MetaKind::Correspondent, 1),
+            held("b", MetaKind::Tag, 5),
+            held("c", MetaKind::Correspondent, 2),
+            held("c", MetaKind::Tag, 5),
+            held("c", MetaKind::Tag, 6),
+        ];
+        (rows, assignments)
+    }
+
+    /// Every filter that is set must match, so combining filters narrows the
+    /// list. CAN FIRE: each filter alone drops something. Disable: make `tags`
+    /// match ANY listed tag, or ignore the kind in the assignment lookup.
+    #[test]
+    fn combined_filters_narrow_the_list() {
+        let (rows, assignments) = filed_four();
+        let pick = |f: ListFilter| {
+            let kept = select_documents(rows.clone(), &assignments, &f);
+            kept.iter()
+                .map(|r| r.content_sha256_hex.clone())
+                .collect::<Vec<_>>()
+        };
+        let corr = |id| ListFilter {
+            correspondent: Some(id),
+            ..ListFilter::default()
+        };
+        let tags = |ids: &[u32]| ListFilter {
+            tags: ids.to_vec(),
+            ..ListFilter::default()
+        };
+        assert_eq!(pick(ListFilter::default()), ["a", "b", "c", "d"]);
+        assert_eq!(pick(corr(1)), ["a", "b"]);
+        assert_eq!(pick(tags(&[5])), ["a", "b", "c"]);
+        assert_eq!(pick(tags(&[5, 6])), ["a", "c"], "a document needs every tag");
+        assert_eq!(
+            pick(ListFilter {
+                correspondent: Some(1),
+                tags: vec![5, 6],
+                ..ListFilter::default()
+            }),
+            ["a"],
+            "correspondent AND tags is narrower than either"
+        );
+        assert_eq!(
+            pick(ListFilter {
+                document_type: Some(9),
+                ..ListFilter::default()
+            }),
+            ["a"]
+        );
+        // Id 9 is a document type, not a correspondent: the kind counts.
+        assert!(pick(corr(9)).is_empty());
+        assert!(pick(tags(&[7])).is_empty(), "a tag nobody holds keeps nothing");
+    }
+
+    /// Both date bounds are inclusive: the whole of each named day counts.
+    /// Disable: make the upper bound `<` the start of `added_to`'s day.
+    #[test]
+    fn the_date_range_is_inclusive_at_both_ends() {
+        let day = 1_705_276_800_000_i64; // 2024-01-15 00:00:00 UTC
+        assert_eq!(day_start_ms("2024-01-15"), Some(day));
+        let last = day + 86_400_000 - 1;
+        let rows = vec![
+            list_row("before", None, day - 1, 1, 1),
+            list_row("first", None, day, 1, 1),
+            list_row("mid", None, day + 43_200_000, 1, 1),
+            list_row("last", None, last, 1, 1),
+            list_row("after", None, last + 1, 1, 1),
+        ];
+        let range = |from: Option<&str>, to: Option<&str>| {
+            let f = ListFilter {
+                added_from: from.map(str::to_string),
+                added_to: to.map(str::to_string),
+                ..ListFilter::default()
+            };
+            let mut kept = hashes(&filter_documents(rows.clone(), &[], &f))
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            kept.sort();
+            kept
+        };
+        assert_eq!(
+            range(Some("2024-01-15"), Some("2024-01-15")),
+            ["first", "last", "mid"]
+        );
+        assert_eq!(
+            range(Some("2024-01-15"), None),
+            ["after", "first", "last", "mid"]
+        );
+        assert_eq!(
+            range(None, Some("2024-01-15")),
+            ["before", "first", "last", "mid"]
+        );
+        assert_eq!(range(None, None).len(), 5);
+        assert!(
+            range(Some("2024-01-16"), Some("2024-01-15")).is_empty(),
+            "a reversed range keeps nothing"
+        );
+    }
+
+    /// Dates are `YYYY-MM-DD` and must exist on the calendar.
+    #[test]
+    fn dates_that_do_not_exist_are_not_dates() {
+        assert_eq!(day_start_ms("1970-01-01"), Some(0));
+        assert!(day_start_ms("2024-02-29").is_some(), "2024 is a leap year");
+        for bad in [
+            "2023-02-29",
+            "2024-02-30",
+            "2024-13-01",
+            "2024-00-10",
+            "2024-04-31",
+            "24-01-15",
+            "2024-1-5",
+            "2024-01-15-01",
+            "2024/01/15",
+            "",
+            "today",
+        ] {
+            assert_eq!(day_start_ms(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Each order, on rows that tell the orders apart. Disable: reverse any one
+    /// comparison in `sort_documents`.
+    #[test]
+    fn every_sort_order_orders_as_named() {
+        let rows = vec![
+            list_row("h1", Some("beta.png"), 20, 3, 70),
+            list_row("h2", Some("Alpha.png"), 30, 9, 95),
+            list_row("h3", None, 10, 1, 40),
+            list_row("h4", Some("gamma.png"), 40, 5, 85),
+        ];
+        let order = |o: SortOrder| {
+            let mut r = rows.clone();
+            sort_documents(&mut r, o);
+            r.iter()
+                .map(|r| r.content_sha256_hex.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(SortOrder::AddedDesc), ["h4", "h2", "h1", "h3"]);
+        assert_eq!(order(SortOrder::AddedAsc), ["h3", "h1", "h2", "h4"]);
+        // "Alpha" before "beta": the comparison ignores case; no filename last.
+        assert_eq!(order(SortOrder::TitleAsc), ["h2", "h1", "h4", "h3"]);
+        assert_eq!(
+            order(SortOrder::TitleDesc),
+            ["h4", "h1", "h2", "h3"],
+            "no filename stays last when the order is reversed"
+        );
+        assert_eq!(order(SortOrder::PagesDesc), ["h2", "h4", "h1", "h3"]);
+        assert_eq!(order(SortOrder::ConfidenceAsc), ["h3", "h1", "h4", "h2"]);
+        // Equal keys fall back to the hash, whatever the input order.
+        let tied = vec![
+            list_row("z", Some("same"), 5, 2, 50),
+            list_row("m", Some("same"), 5, 2, 50),
+            list_row("a", Some("same"), 5, 2, 50),
+        ];
+        for o in [
+            SortOrder::AddedDesc,
+            SortOrder::AddedAsc,
+            SortOrder::TitleAsc,
+            SortOrder::TitleDesc,
+            SortOrder::PagesDesc,
+            SortOrder::ConfidenceAsc,
+        ] {
+            let mut r = tied.clone();
+            sort_documents(&mut r, o);
+            assert_eq!(hashes(&r), ["a", "m", "z"], "{o:?}");
+        }
+    }
+
+    /// An unknown (or empty) sort is the default, newest first, and says so by
+    /// leaving `sort` unset. Each name round-trips.
+    #[test]
+    fn an_unknown_sort_is_added_desc() {
+        for o in [
+            SortOrder::AddedDesc,
+            SortOrder::AddedAsc,
+            SortOrder::TitleAsc,
+            SortOrder::TitleDesc,
+            SortOrder::PagesDesc,
+            SortOrder::ConfidenceAsc,
+        ] {
+            assert_eq!(SortOrder::parse(o.as_str()), Some(o));
+        }
+        for bad in ["bogus", "", "ADDED_ASC", "added_asc "] {
+            let (f, _) = ListFilter::from_query(&query_of(&[("sort", bad)]));
+            assert_eq!(f.sort, None, "{bad:?}");
+            let rows = vec![
+                list_row("old", None, 1, 1, 1),
+                list_row("new", None, 2, 1, 1),
+            ];
+            assert_eq!(
+                hashes(&select_documents(rows, &[], &f)),
+                ["new", "old"],
+                "{bad:?}"
+            );
+        }
+        let (f, _) = ListFilter::from_query(&query_of(&[("sort", "added_asc")]));
+        assert_eq!(f.sort, Some(SortOrder::AddedAsc));
+    }
+
+    /// A form sends an empty string for a select left on "any"; that is no
+    /// filter, not an error. Tags arrive as one comma list plus the tag the
+    /// form adds. A date that does not parse is reported and not applied.
+    #[test]
+    fn the_query_is_read_leniently() {
+        let (f, problems) = ListFilter::from_query(&query_of(&[
+            ("correspondent", ""),
+            ("document_type", "  "),
+            ("tags", ""),
+            ("tag_add", ""),
+            ("added_from", ""),
+            ("added_to", ""),
+            ("sort", ""),
+        ]));
+        assert_eq!(f, ListFilter::default());
+        assert!(problems.is_empty());
+        assert!(!f.is_active());
+
+        let (f, problems) = ListFilter::from_query(&query_of(&[
+            ("correspondent", "3"),
+            ("tags", "7, x,3,,7,-1"),
+            ("tag_add", "5"),
+        ]));
+        assert_eq!(f.correspondent, Some(3));
+        assert_eq!(f.tags, [3, 5, 7], "sorted, no duplicates, junk dropped");
+        assert!(problems.is_empty());
+        assert!(f.is_active());
+
+        let (f, problems) = ListFilter::from_query(&query_of(&[
+            ("added_from", "2024-02-30"),
+            ("added_to", "2024-03-01"),
+        ]));
+        assert_eq!(f.added_from, None);
+        assert_eq!(f.added_to.as_deref(), Some("2024-03-01"));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("2024-02-30"), "{problems:?}");
+    }
+
+    /// Search text and values are percent-encoded; the page and the preview are
+    /// not part of the filter's own query.
+    #[test]
+    fn the_filter_query_encodes_and_keeps_every_filter() {
+        let f = ListFilter {
+            correspondent: Some(1),
+            document_type: Some(2),
+            tags: vec![3, 4],
+            added_from: Some("2024-01-01".to_string()),
+            added_to: Some("2024-02-01".to_string()),
+            sort: Some(SortOrder::TitleAsc),
+        };
+        assert_eq!(
+            filter_query("a b&c=ä", &f),
+            "q=a%20b%26c%3D%C3%A4&correspondent=1&document_type=2&tags=3,4\
+             &added_from=2024-01-01&added_to=2024-02-01&sort=title_asc"
+        );
+        assert_eq!(filter_query("", &ListFilter::default()), "");
+        assert_eq!(documents_href("", &ListFilter::default()), "/documents");
+        assert_eq!(documents_page_base(""), "/documents?");
+        assert_eq!(documents_page_base("tags=3"), "/documents?tags=3&");
+    }
+
+    /// The inbox's links keep the shape the template used to hardcode, and the
+    /// document list's pager links where its base says.
+    #[test]
+    fn pager_links_follow_their_base() {
+        let p = Pager::for_total(LIST_LIMIT + 1, None);
+        assert_eq!(p.href_prev, None);
+        assert_eq!(p.href_next.as_deref(), Some("/inbox?page=2"));
+        let p = Pager::for_total(LIST_LIMIT + 1, Some(2));
+        assert_eq!(p.href_prev.as_deref(), Some("/inbox?page=1"));
+        assert_eq!(p.href_next, None);
+        let p = Pager::sized(2 * PAGE_SIZE + 1, Some(2), PAGE_SIZE, "/documents?tags=3&");
+        assert_eq!(p.href_prev.as_deref(), Some("/documents?tags=3&page=1"));
+        assert_eq!(p.href_next.as_deref(), Some("/documents?tags=3&page=3"));
+    }
+
+    /// A correspondent filter lists only the documents filed under it. CAN FIRE
+    /// and can stay silent: unfiltered, both are listed. Disable: skip
+    /// `filter_documents` in the no-search branch of `documents`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_filters_by_correspondent() {
+        let h = harness().await;
+        let a = seed(&h, b"filter-a").await;
+        let b = seed(&h, b"filter-b").await;
+        let meta = h.state.store.meta();
+        let stadtwerke = meta
+            .create_definition(MetaKind::Correspondent, "Stadtwerke", 1)
+            .await
+            .expect("create")
+            .definition_id;
+        meta.assign(&a, MetaKind::Correspondent, stadtwerke, Source::Manual, 1)
+            .await
+            .expect("assign");
+
+        let (status, _, body) = send(&h, get_req("/documents")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&a) && body.contains(&b), "unfiltered: both");
+        assert!(body.contains("2 Dokumente"), "{body}");
+
+        let (_, _, body) = send(
+            &h,
+            get_req(&format!("/documents?correspondent={stadtwerke}")),
+        )
+        .await;
+        assert!(body.contains(&a));
+        assert!(!body.contains(&b), "the other document is filtered out");
+        assert!(body.contains("1 Dokument</p>"), "the count is the match count");
+        // The select keeps the choice; the option is there and selected.
+        assert!(
+            body.contains(&format!("<option value=\"{stadtwerke}\" selected>Stadtwerke")),
+            "{body}"
+        );
+
+        // A form sends empty strings for the selects left on "any".
+        let (status, _, body) = send(
+            &h,
+            get_req("/documents?q=&correspondent=&document_type=&tags=&tag_add=&added_from=&added_to=&sort=added_desc"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&a) && body.contains(&b));
+
+        // Nothing matches: say so rather than "No documents yet".
+        let (_, _, body) = send(&h, get_req("/documents?correspondent=999")).await;
+        assert!(body.contains("Keine Dokumente passen zu diesen Filtern"));
+        assert!(!body.contains("Noch keine Dokumente"));
+    }
+
+    /// Tags combine with AND, the form's `tag_add` joins the list, and an
+    /// active tag has a chip whose link drops just that tag.
+    /// Disable: match any listed tag instead of all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tags_in_the_list_filter_combine_with_and() {
+        let h = harness().await;
+        let both = seed(&h, b"tags-both").await;
+        let one = seed(&h, b"tags-one").await;
+        let meta = h.state.store.meta();
+        let energie = meta
+            .create_definition(MetaKind::Tag, "Energie", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let steuer = meta
+            .create_definition(MetaKind::Tag, "Steuer", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        for (hash, tag) in [(&both, energie), (&both, steuer), (&one, energie)] {
+            meta.assign(hash, MetaKind::Tag, tag, Source::Manual, 1)
+                .await
+                .expect("assign");
+        }
+
+        let (_, _, body) = send(&h, get_req(&format!("/documents?tags={energie}"))).await;
+        assert!(body.contains(&both) && body.contains(&one), "one tag: both");
+        for uri in [
+            format!("/documents?tags={energie},{steuer}"),
+            format!("/documents?tags={energie}&tag_add={steuer}"),
+        ] {
+            let (_, _, body) = send(&h, get_req(&uri)).await;
+            assert!(body.contains(&both), "{uri}");
+            assert!(!body.contains(&one), "{uri}: needs every tag");
+            assert!(body.contains("1 Dokument</p>"), "{uri}");
+        }
+
+        // Both active tags have a chip; removing one keeps the other.
+        let (_, _, body) = send(
+            &h,
+            get_req(&format!("/documents?tags={energie},{steuer}")),
+        )
+        .await;
+        assert!(
+            body.contains(&format!("href=\"/documents?tags={steuer}\"")),
+            "the chip of {energie} keeps {steuer}: {body}"
+        );
+        assert!(body.contains(&format!("href=\"/documents?tags={energie}\"")));
+        // An active tag is no longer offered for adding; an inactive one is.
+        assert!(!body.contains(&format!("<option value=\"{energie}\">Energie")));
+        let (_, _, body) = send(&h, get_req(&format!("/documents?tags={steuer}"))).await;
+        assert!(body.contains(&format!("<option value=\"{energie}\">Energie")));
+        assert!(!body.contains(&format!("<option value=\"{steuer}\">Steuer")));
+    }
+
+    /// Every page link keeps every filter, the sort order and the search text;
+    /// the list is cut into pages, none dropped.
+    /// Disable: build the pager base from `/documents?` alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_document_pager_keeps_the_filters() {
+        let h = harness().await;
+        for i in 0..=PAGE_SIZE {
+            seed(&h, format!("paged {i}").as_bytes()).await;
+        }
+        let list = "<li class=\"doc\">";
+        let (_, _, first) = send(
+            &h,
+            get_req("/documents?added_from=1970-01-01&sort=title_asc"),
+        )
+        .await;
+        assert_eq!(first.matches(list).count(), PAGE_SIZE);
+        assert!(first.contains(&format!("{} Dokumente", PAGE_SIZE + 1)));
+        assert!(
+            first.contains("href=\"/documents?added_from=1970-01-01&amp;sort=title_asc&amp;page=2\""),
+            "{first}"
+        );
+        assert!(!first.contains("rel=\"prev\""));
+
+        let (_, _, second) = send(
+            &h,
+            get_req("/documents?added_from=1970-01-01&sort=title_asc&page=2"),
+        )
+        .await;
+        assert_eq!(second.matches(list).count(), 1, "the 51st document");
+        assert!(
+            second.contains("href=\"/documents?added_from=1970-01-01&amp;sort=title_asc&amp;page=1\""),
+            "{second}"
+        );
+        assert!(!second.contains("rel=\"next\""));
+
+        // The two pages together are every document, once each.
+        let ids = |body: &str| -> HashSet<String> {
+            body.split("href=\"/documents/")
+                .skip(1)
+                .filter(|s| s.len() >= 64 && s[..64].bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|s| s[..64].to_string())
+                .collect()
+        };
+        let all: HashSet<String> = ids(&first).union(&ids(&second)).cloned().collect();
+        assert_eq!(all.len(), PAGE_SIZE + 1);
+
+        // A page past the end is the last page.
+        let (_, _, past) = send(&h, get_req("/documents?page=99")).await;
+        assert_eq!(past.matches(list).count(), 1);
+    }
+
+    /// The inbox keeps `/inbox?page=N` links and its single-column layout.
+    /// Disable: build the inbox pager with a `/documents?` base.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_inbox_pager_links_are_unchanged() {
+        let h = harness().await;
+        for i in 0..=LIST_LIMIT {
+            seed(&h, format!("inbox page {i}").as_bytes()).await;
+        }
+        let (_, _, first) = send(&h, get_req("/inbox")).await;
+        assert!(first.contains("href=\"/inbox?page=2\""), "{first}");
+        assert!(!first.contains("rel=\"prev\""));
+        let (_, _, second) = send(&h, get_req("/inbox?page=2")).await;
+        assert!(second.contains("href=\"/inbox?page=1\""), "{second}");
+        for body in [&first, &second] {
+            assert!(
+                !body.contains("class=\"a2-duo doc-duo\""),
+                "the inbox is not a dual page"
+            );
+            assert!(!body.contains("class=\"pane pane-preview\""));
+            assert!(!body.contains("name=\"correspondent\""), "no filter bar");
+        }
+    }
+
+    /// The document list is a dual page: list left, preview right. The pane
+    /// shows the chosen document's preview and the links to it, and shows
+    /// nothing for a hash the list does not contain.
+    /// Disable: skip the `selected.iter().find` check on `preview`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_preview_pane_shows_only_a_listed_document() {
+        let h = harness().await;
+        let a = seed(&h, b"duo-a").await;
+        let b = seed(&h, b"duo-b").await;
+        let stadtwerke = h
+            .state
+            .store
+            .meta()
+            .create_definition(MetaKind::Correspondent, "Stadtwerke", 1)
+            .await
+            .expect("create")
+            .definition_id;
+        h.state
+            .store
+            .meta()
+            .assign(&a, MetaKind::Correspondent, stadtwerke, Source::Manual, 1)
+            .await
+            .expect("assign");
+        let img = |hash: &str| format!("<img class=\"preview\" src=\"/documents/{hash}/preview\"");
+
+        let (_, _, body) = send(&h, get_req(&format!("/documents?preview={a}"))).await;
+        let duo = body.find("class=\"a2-duo doc-duo\"").expect("two panes");
+        let list = body.find("class=\"pane pane-list\"").expect("list pane");
+        let pane = body
+            .find("class=\"pane pane-preview\"")
+            .expect("preview pane");
+        let shown = body.find(&img(&a)).expect("the chosen preview");
+        assert!(duo < list && list < pane && pane < shown, "{body}");
+        assert!(!body.contains(&img(&b)), "only the chosen document");
+        assert!(body.contains(&format!("href=\"/documents/{a}/archive.pdf\"")));
+        assert!(!body.contains("Wählen Sie ein Dokument für die Vorschau"));
+        // Each list entry links to its own preview, keeping page and filters.
+        assert!(body.contains(&format!("href=\"/documents?page=1&amp;preview={b}\"")));
+
+        // No choice: the note, and no image.
+        let (_, _, body) = send(&h, get_req("/documents")).await;
+        assert!(body.contains("Wählen Sie ein Dokument für die Vorschau"));
+        assert!(!body.contains("<img class=\"preview\""));
+
+        // A well-formed hash that is not in the archive opens nothing.
+        let unknown = format!("{:?}", ContentSha256::of(b"never stored"));
+        let (_, _, body) = send(&h, get_req(&format!("/documents?preview={unknown}"))).await;
+        assert!(!body.contains("<img class=\"preview\""));
+        assert!(!body.contains(&unknown), "the hash is not echoed");
+
+        // A document the filters leave out opens nothing either, and the
+        // entries' preview links keep the filter.
+        let (_, _, body) = send(
+            &h,
+            get_req(&format!(
+                "/documents?correspondent={stadtwerke}&preview={b}"
+            )),
+        )
+        .await;
+        assert!(!body.contains(&b));
+        assert!(!body.contains("<img class=\"preview\""));
+        assert!(body.contains(&format!(
+            "href=\"/documents?correspondent={stadtwerke}&amp;page=1&amp;preview={a}\""
+        )));
+    }
+
+    /// Another customer's document opens no preview for a scoped caller, even
+    /// by its hash; an unrestricted caller still gets it.
+    /// Disable: look the preview hash up in the unscoped rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreign_hash_opens_no_preview() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, _) = three_customers(&h).await;
+        let (_, _, body) = send(
+            &h,
+            as_role(
+                get_req(&format!("/documents?preview={k02}")),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert!(body.contains(&k01), "own document listed");
+        assert!(!body.contains(&k02), "the foreign hash appears nowhere");
+        assert!(!body.contains("<img class=\"preview\""));
+
+        let (_, _, body) = send(
+            &h,
+            as_role(
+                get_req(&format!("/documents?preview={k02}")),
+                "paperless.admin",
+            ),
+        )
+        .await;
+        assert!(body.contains(&format!("<img class=\"preview\" src=\"/documents/{k02}/preview\"")));
     }
 
     /// A form on a page opened from the inbox returns to it with the inbox
