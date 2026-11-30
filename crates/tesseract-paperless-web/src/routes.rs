@@ -4926,6 +4926,31 @@ mod tests {
         assert_eq!(p.href_next.as_deref(), Some("/documents?tags=3&page=3"));
     }
 
+    /// The sort select's default is the automatic order (empty value), so a
+    /// first search submitted from the list keeps relevance order instead of
+    /// sending `added_desc`. Disable: select `added_desc` while browsing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_default_sort_is_sent_empty() {
+        let h = harness().await;
+        seed(&h, b"sort-default").await;
+        let (_, _, browse) = send(&h, get_req("/documents")).await;
+        assert!(
+            browse.contains("<option value=\"\" selected>Neueste zuerst</option>"),
+            "{browse}"
+        );
+        assert!(
+            !browse.contains("value=\"added_desc\" selected"),
+            "{browse}"
+        );
+        let (_, _, search) = send(&h, get_req("/documents?q=sort")).await;
+        assert!(
+            search.contains("<option value=\"\" selected>Beste Treffer</option>"),
+            "{search}"
+        );
+        let (_, _, chosen) = send(&h, get_req("/documents?sort=added_desc")).await;
+        assert!(chosen.contains("value=\"added_desc\" selected"), "{chosen}");
+    }
+
     /// A correspondent filter lists only the documents filed under it. CAN FIRE
     /// and can stay silent: unfiltered, both are listed. Disable: skip
     /// `filter_documents` in the no-search branch of `documents`.

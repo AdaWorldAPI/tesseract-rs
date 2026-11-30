@@ -97,8 +97,11 @@
       </label>
       <label>{{ self.t("Sort") }}
         <select name="sort">
-          {% if !query.is_empty() %}<option value=""{% if filters.sort.is_empty() %} selected{% endif %}>{{ self.t("Best match") }}</option>{% endif %}
-          <option value="added_desc"{% if filters.sort == "added_desc" || (filters.sort.is_empty() && query.is_empty()) %} selected{% endif %}>{{ self.t("Newest first") }}</option>
+          {# The empty value is the automatic order: newest first while browsing,
+             relevance once a search is entered, so a first search is not
+             re-sorted by date. #}
+          <option value=""{% if filters.sort.is_empty() %} selected{% endif %}>{% if query.is_empty() %}{{ self.t("Newest first") }}{% else %}{{ self.t("Best match") }}{% endif %}</option>
+          {% if !query.is_empty() || filters.sort == "added_desc" %}<option value="added_desc"{% if filters.sort == "added_desc" %} selected{% endif %}>{{ self.t("Newest first") }}</option>{% endif %}
           <option value="added_asc"{% if filters.sort == "added_asc" %} selected{% endif %}>{{ self.t("Oldest first") }}</option>
           <option value="title_asc"{% if filters.sort == "title_asc" %} selected{% endif %}>{{ self.t("Title A–Z") }}</option>
           <option value="title_desc"{% if filters.sort == "title_desc" %} selected{% endif %}>{{ self.t("Title Z–A") }}</option>
