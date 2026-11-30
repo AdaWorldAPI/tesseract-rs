@@ -1605,6 +1605,12 @@ mod tests {
             .mark_reviewed(&b, 3)
             .await
             .expect("review b");
+        let held_note = src
+            .store
+            .meta()
+            .add_note(&b, "held", None, 2)
+            .await
+            .expect("held note");
         r.replicate(&src.store, &src.blobs, &no_lock)
             .await
             .expect("replicate");
@@ -1617,13 +1623,20 @@ mod tests {
         let dst = local().await;
         restore(&r, &dst.store, &dst.blobs).await.expect("restore");
         assert!(has_snapshot_hold(dst.blobs.root()));
-        // The user uploads b again and reviews it before the next start.
+        // The user uploads b again, reviews it and adds a note before the next
+        // start. The note gets the same id as the held one (both created at 2).
         add(&dst, b"damaged", "b.png", 7, true).await;
         dst.store
             .meta()
             .mark_reviewed(&b, 9)
             .await
             .expect("review b locally");
+        let local_note = dst
+            .store
+            .meta()
+            .add_note(&b, "local", None, 2)
+            .await
+            .expect("local note");
 
         let report = retry_held(&r, &dst.store, &dst.blobs).await.expect("retry");
         assert_eq!((report.restored, report.skipped), (0, 0));
@@ -1636,6 +1649,16 @@ mod tests {
                 .any(|v| v.content_sha256_hex == b && v.reviewed_at_unix_ms == 9),
             "the held review overwrote the local one: {:?}",
             snap.reviews
+        );
+        assert_eq!(
+            local_note.note_id, held_note.note_id,
+            "the fixture must collide"
+        );
+        let notes = dst.store.meta().notes_for(&b).await.expect("notes");
+        assert_eq!(
+            notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            vec!["local"],
+            "the held note replaced or joined the local one"
         );
     }
 
