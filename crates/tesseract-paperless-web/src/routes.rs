@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{DefaultBodyLimit, Form, Multipart, Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -20,7 +20,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, Source, MAX_TITLE_CHARS,
+    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, SavedViewRow, Source,
+    MAX_TITLE_CHARS,
 };
 use tesseract_paperless::auto_match::Cue;
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
@@ -140,6 +141,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/notes", post(note_add))
         .route("/documents/:hash/notes/:id/delete", post(note_delete))
         .route("/asn/:n", get(asn_redirect))
+        .route("/views", post(view_save))
+        .route("/views/:id", get(view_open))
+        .route("/views/:id/delete", post(view_delete))
         .route(
             "/api/v1/customers/:code/documents",
             get(crate::api::customer_documents),
@@ -621,11 +625,22 @@ struct PreviewView {
     has_original: bool,
 }
 
+/// One of the caller's saved views, as the document list links it.
+struct SavedViewItem {
+    id: u64,
+    name: String,
+    /// `/views/{id}`: opening it redirects to the list with the stored query.
+    href: String,
+}
+
 /// What the document list's filter bar and preview pane render: the options
 /// of each select, the current values, and the query string that reproduces
 /// the filters in a link.
 #[derive(Default)]
 struct FilterView {
+    /// The caller's own saved views, by name; empty on the inbox and when the
+    /// read failed.
+    saved_views: Vec<SavedViewItem>,
     correspondents: Vec<Choice>,
     document_types: Vec<Choice>,
     /// Tags that can still be added: not retired, not already active.
@@ -1011,6 +1026,7 @@ impl FilterView {
             })
             .collect();
         Self {
+            saved_views: Vec::new(),
             correspondents: choices(MetaKind::Correspondent, f.correspondent),
             document_types: choices(MetaKind::DocumentType, f.document_type),
             tag_choices,
@@ -1129,6 +1145,26 @@ async fn documents(
         }
     };
     let mut view = FilterView::build(&defs, &filter, &query);
+    // The caller's own saved views. A failed read leaves the block empty: the
+    // list itself does not depend on it.
+    match state
+        .store
+        .meta()
+        .saved_views_for(view_owner(caller.as_ref()))
+        .await
+    {
+        Ok(rows) => {
+            view.saved_views = rows
+                .into_iter()
+                .map(|v| SavedViewItem {
+                    id: v.view_id,
+                    href: format!("/views/{}", v.view_id),
+                    name: v.name,
+                })
+                .collect();
+        }
+        Err(e) => eprintln!("documents: saved views read failed: {e}"),
+    }
     let assignments = if filter.needs_assignments() {
         match state.store.meta().all_assignments().await {
             Ok(a) => a,
@@ -2270,9 +2306,10 @@ fn meta_fail(e: &MetaError) -> Response {
     let status = match e {
         MetaError::NameTaken { .. } | MetaError::AsnTaken { .. } => StatusCode::CONFLICT,
         MetaError::UnknownDefinition { .. } => StatusCode::NOT_FOUND,
-        MetaError::InvalidCustomer | MetaError::InvalidDetails(_) | MetaError::InvalidNote(_) => {
-            StatusCode::BAD_REQUEST
-        }
+        MetaError::InvalidCustomer
+        | MetaError::InvalidDetails(_)
+        | MetaError::InvalidNote(_)
+        | MetaError::InvalidView(_) => StatusCode::BAD_REQUEST,
         MetaError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     fail(status, e.to_string())
@@ -2644,6 +2681,132 @@ async fn asn_redirect(
         return refused;
     }
     Redirect::to(&format!("/documents/{hash}")).into_response()
+}
+
+// ---- saved views -----------------------------------------------------------
+
+/// The owner a saved view is stored under: the caller's subject, `None`
+/// without sign-in. A view is listed, opened and deleted only for the owner it
+/// was saved under.
+fn view_owner(caller: Option<&Extension<Caller>>) -> Option<&str> {
+    caller.map(|c| c.0.subject.as_str())
+}
+
+/// The canonical form of a document-list query string: only the keys
+/// [`DocumentsQuery`] knows and that belong to a stored view (search text and
+/// filters, not `page` or `preview`), values normalised, in a fixed order. An
+/// unparseable query or a bad date is an error, so nothing a person typed or a
+/// store held can reach a redirect except through this function.
+fn canonical_view_query(raw: &str) -> Result<String, String> {
+    let bad = || "the saved query is not a valid document-list query".to_string();
+    let uri: Uri = format!("/documents?{raw}").parse().map_err(|_| bad())?;
+    let Query(q) = Query::<DocumentsQuery>::try_from_uri(&uri).map_err(|_| bad())?;
+    let text = q.q.as_deref().map(str::trim).unwrap_or_default();
+    let (filter, problems) = ListFilter::from_query(&q);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    Ok(filter_query(text, &filter))
+}
+
+/// The document list's link for a stored (canonical) query. Always under
+/// `/documents`.
+fn saved_query_href(query: &str) -> String {
+    if query.is_empty() {
+        "/documents".to_string()
+    } else {
+        format!("/documents?{query}")
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ViewForm {
+    /// The view's name; blank or over the limit is a 400.
+    #[serde(default)]
+    name: String,
+    /// The document-list query to store, as the list page's current
+    /// `filter_query`. Normalised by [`canonical_view_query`] before it is
+    /// stored.
+    #[serde(default)]
+    query: String,
+}
+
+/// Save the current document-list query under a name (paperless-ngx "save
+/// view"). The query is stored in its canonical form, so what a later open
+/// redirects to contains only known keys. The owner is the caller's subject.
+async fn view_save(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Form(f): Form<ViewForm>,
+) -> Result<Redirect, Response> {
+    let query = canonical_view_query(&f.query).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    state
+        .store
+        .meta()
+        .add_saved_view(view_owner(caller.as_ref()), &f.name, &query, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to(&saved_query_href(&query)))
+}
+
+/// The saved view with this id if it exists AND the caller owns it. A bad id,
+/// an absent view and another owner's view are the same 404.
+async fn owned_view(
+    state: &AppState,
+    caller: Option<&Extension<Caller>>,
+    id: &str,
+) -> Result<SavedViewRow, Response> {
+    let not_found = || fail(StatusCode::NOT_FOUND, "no saved view with this id");
+    let Ok(view_id) = id.parse::<u64>() else {
+        return Err(not_found());
+    };
+    match state.store.meta().saved_view(view_id).await {
+        Ok(Some(v)) if v.owner.as_deref() == view_owner(caller) => Ok(v),
+        Ok(_) => Err(not_found()),
+        Err(e) => Err(fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("archive read failed: {e}"),
+        )),
+    }
+}
+
+/// Open a saved view: redirect to the document list with its stored query. The
+/// query is normalised again on the way out, so even a row that did not come
+/// through [`view_save`] (a restored snapshot) can only lead to a link under
+/// `/documents` with known keys; one that does not parse opens the plain list.
+async fn view_open(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+) -> Result<Redirect, Response> {
+    let view = owned_view(&state, caller.as_ref(), &id).await?;
+    let query = canonical_view_query(&view.query).unwrap_or_default();
+    Ok(Redirect::to(&saved_query_href(&query)))
+}
+
+/// Delete a saved view of the caller's own. Another owner's view and an absent
+/// one are the same 404 and nothing is removed.
+async fn view_delete(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+) -> Result<Redirect, Response> {
+    let not_found = || fail(StatusCode::NOT_FOUND, "no saved view with this id");
+    let Ok(view_id) = id.parse::<u64>() else {
+        return Err(not_found());
+    };
+    let removed = state
+        .store
+        .meta()
+        .delete_saved_view(view_owner(caller.as_ref()), view_id)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    if !removed {
+        return Err(not_found());
+    }
+    state.replicate_metadata();
+    Ok(Redirect::to("/documents"))
 }
 
 // ---- inbox and dashboard ---------------------------------------------------
@@ -7271,6 +7434,217 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(meta.notes_for(&k01).await.expect("notes").len(), 1);
         assert_eq!(meta.notes_for(&k02).await.expect("notes").len(), 2);
+    }
+
+    // ---- saved views ---------------------------------------------------------
+
+    /// `req` as sent by a signed-in caller with this subject. No grants: the
+    /// saved-view tests run without a customer policy, and `as_role` always
+    /// gives the subject `oidc:t`, so two owners need this.
+    fn as_subject(mut req: Request<Body>, subject: &str) -> Request<Body> {
+        req.extensions_mut().insert(Caller {
+            subject: subject.to_string(),
+            grants: Vec::new(),
+        });
+        req
+    }
+
+    /// Saving the list's query and opening the view lands on the list with the
+    /// same search and filters, normalised (tag ids sorted, one key order), and
+    /// the row belongs to the caller's subject. An empty query is "all
+    /// documents".
+    /// Disable: skip `add_saved_view` in `view_save`, or make `view_open`
+    /// redirect to `/documents` without the stored query.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_view_opens_the_list_with_the_same_filters() {
+        let h = harness().await;
+        let want = "/documents?q=rechnung&tags=1,2&sort=title_asc";
+        let body = "name=Offen&query=q%3Drechnung%26tags%3D2%2C1%26sort%3Dtitle_asc";
+        let (status, loc, _) = send(&h, as_role(post_form("/views", body), "paperless.k01")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(want), "saving lands on the saved list");
+        let meta = h.state.store.meta();
+        let views = meta.saved_views_for(Some("oidc:t")).await.expect("views");
+        assert_eq!(views.len(), 1);
+        assert_eq!(
+            (views[0].name.as_str(), views[0].query.as_str()),
+            ("Offen", "q=rechnung&tags=1,2&sort=title_asc")
+        );
+        let open = format!("/views/{}", views[0].view_id);
+        let (status, loc, _) = send(&h, as_role(get_req(&open), "paperless.k01")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(want));
+        let (_, loc, _) = send(
+            &h,
+            as_role(post_form("/views", "name=Alle&query="), "paperless.k01"),
+        )
+        .await;
+        assert_eq!(loc.as_deref(), Some("/documents"));
+    }
+
+    /// Whatever is saved or held, a view redirects only to `/documents` with
+    /// known keys: junk keys, `page` and `preview` are dropped on the way in,
+    /// and a stored row that did not come through the form (a restored
+    /// snapshot) is normalised again on the way out; one that does not parse
+    /// opens the plain list.
+    /// Disable: store the raw form query in `view_save`, or redirect to the
+    /// stored query as it is in `view_open` (the two halves are separate).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_view_redirects_only_under_documents_with_known_keys() {
+        let h = harness().await;
+        let junk = "name=J&query=evil%3D1%26q%3D%252F%252Fevil.example%26page%3D9%26preview%3Dabc%26sort%3Dnope";
+        let (status, loc, _) = send(&h, as_role(post_form("/views", junk), "paperless.k01")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let loc = loc.expect("location");
+        assert!(loc.starts_with("/documents?"), "{loc}");
+        assert_eq!(loc, "/documents?q=%2F%2Fevil.example");
+        let stored = h
+            .state
+            .store
+            .meta()
+            .saved_views_for(Some("oidc:t"))
+            .await
+            .expect("views");
+        assert_eq!(stored[0].query, "q=%2F%2Fevil.example");
+
+        let meta = h.state.store.meta();
+        let raw = meta
+            .add_saved_view(
+                Some("oidc:t"),
+                "raw",
+                "https://evil.example/&evil=1&page=2",
+                1,
+            )
+            .await
+            .expect("raw");
+        let unparsable = meta
+            .add_saved_view(Some("oidc:t"), "space", "q=a b", 2)
+            .await
+            .expect("space");
+        for v in [&raw, &unparsable] {
+            let uri = format!("/views/{}", v.view_id);
+            let (status, loc, _) = send(&h, as_role(get_req(&uri), "paperless.k01")).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert_eq!(loc.as_deref(), Some("/documents"), "{}", v.query);
+        }
+    }
+
+    /// Another owner's view, and a caller without sign-in, get the 404 of an
+    /// absent view on open and on delete, and the view survives; a bad id is
+    /// the same 404; the owner opens and deletes it.
+    /// Disable: drop the owner comparison in `owned_view`, or in
+    /// `MetaStore::delete_saved_view`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_owners_view_is_not_found_and_survives() {
+        let h = harness().await;
+        let (status, _, _) = send(
+            &h,
+            as_subject(post_form("/views", "name=Meine&query=q%3Dx"), "anna"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let meta = h.state.store.meta();
+        let id = meta.saved_views_for(Some("anna")).await.expect("views")[0].view_id;
+        let open = format!("/views/{id}");
+        let delete = format!("/views/{id}/delete");
+        for (what, req) in [
+            ("bert opens", as_subject(get_req(&open), "bert")),
+            ("bert deletes", as_subject(post_form(&delete, ""), "bert")),
+            ("anonymous opens", get_req(&open)),
+            ("anonymous deletes", post_form(&delete, "")),
+            ("bad id opens", as_subject(get_req("/views/abc"), "anna")),
+            (
+                "bad id deletes",
+                as_subject(post_form("/views/abc/delete", ""), "anna"),
+            ),
+        ] {
+            let (status, _, _) = send(&h, req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{what}");
+        }
+        assert_eq!(
+            meta.all_saved_views().await.expect("all").len(),
+            1,
+            "survives"
+        );
+        let (status, loc, _) = send(&h, as_subject(get_req(&open), "anna")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/documents?q=x"));
+        let (status, loc, _) = send(&h, as_subject(post_form(&delete, ""), "anna")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/documents"));
+        assert_eq!(meta.all_saved_views().await.expect("all"), Vec::new());
+    }
+
+    /// A blank or over-long name, a bad date and an over-long query are a 400
+    /// and write nothing; a name of exactly the limit is accepted.
+    /// Disable: drop the name or query checks in `MetaStore::add_saved_view`,
+    /// or the `problems` check in `canonical_view_query`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invalid_view_is_a_400_and_writes_nothing() {
+        let name_limit = tesseract_paperless::archive_meta::MAX_VIEW_NAME_CHARS;
+        let query_limit = tesseract_paperless::archive_meta::MAX_VIEW_QUERY_CHARS;
+        let h = harness().await;
+        let long_name = format!("name={}&query=", "n".repeat(name_limit + 1));
+        let long_query = format!("name=n&query=q%3D{}", "x".repeat(query_limit + 1));
+        for body in [
+            "name=&query=q%3Dx".to_string(),
+            "name=+%0A+&query=q%3Dx".to_string(),
+            long_name,
+            "name=n&query=added_from%3D2026-13-45".to_string(),
+            long_query,
+        ] {
+            let (status, _, _) = send(&h, post_form("/views", &body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:.40}");
+        }
+        let meta = h.state.store.meta();
+        assert_eq!(meta.all_saved_views().await.expect("all"), Vec::new());
+        let fits = format!("name={}&query=", "n".repeat(name_limit));
+        let (status, _, _) = send(&h, post_form("/views", &fits)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(meta.all_saved_views().await.expect("all").len(), 1);
+    }
+
+    /// The document list shows the caller's own views, each linking
+    /// `/views/{id}` with a delete form, never another owner's; the save form
+    /// carries the current canonical query; a view name is escaped.
+    /// Disable: drop the owner filter in `MetaStore::saved_views_for`, drop the
+    /// `saved_views` fill in `documents`, or print the name with `|safe`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_documents_page_lists_the_callers_own_views_only() {
+        let h = harness().await;
+        let meta = h.state.store.meta();
+        let anna = meta
+            .add_saved_view(Some("anna"), "Anna<i>x</i>", "q=a", 1)
+            .await
+            .expect("anna");
+        meta.add_saved_view(Some("bert"), "Bert Ansicht", "", 2)
+            .await
+            .expect("bert");
+        meta.add_saved_view(None, "Anonym Ansicht", "", 3)
+            .await
+            .expect("anonymous");
+
+        let (_, _, page) = send(&h, as_subject(get_req("/documents"), "anna")).await;
+        assert!(
+            page.contains(&format!("href=\"/views/{}\"", anna.view_id)),
+            "{page}"
+        );
+        assert!(page.contains(&format!("action=\"/views/{}/delete\"", anna.view_id)));
+        assert!(page.contains("Anna&lt;i&gt;x"), "the name is escaped");
+        assert!(!page.contains("Anna<i>x</i>"));
+        assert!(!page.contains("Bert Ansicht") && !page.contains("Anonym Ansicht"));
+
+        let (_, _, page) = send(&h, get_req("/documents")).await;
+        assert!(page.contains("Anonym Ansicht"));
+        assert!(!page.contains("Anna&lt;") && !page.contains("Bert Ansicht"));
+
+        let (_, _, page) = send(&h, get_req("/documents?correspondent=2&tags=3&page=2")).await;
+        assert!(
+            page.contains("name=\"query\" value=\"correspondent=2"),
+            "{page}"
+        );
+        let (_, _, page) = send(&h, get_req("/documents")).await;
+        assert!(page.contains("name=\"query\" value=\"\""));
     }
 
     /// Seed a document ingested at `at_ms`; returns its hex hash.

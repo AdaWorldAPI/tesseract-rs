@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow, Source,
+    AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow,
+    SavedViewRow, Source,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -177,6 +178,19 @@ pub struct SnapshotFile {
     /// existed, which then restores with none.
     #[serde(default)]
     notes: Vec<NoteJson>,
+    /// Every saved view. Absent in a snapshot written before saved views
+    /// existed, which then restores with none.
+    #[serde(default)]
+    saved_views: Vec<SavedViewJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedViewJson {
+    view_id: u64,
+    owner: Option<String>,
+    name: String,
+    query: String,
+    created_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +285,17 @@ impl SnapshotFile {
                     created_ms: n.created_ms,
                 })
                 .collect(),
+            saved_views: s
+                .saved_views
+                .iter()
+                .map(|v| SavedViewJson {
+                    view_id: v.view_id,
+                    owner: v.owner.clone(),
+                    name: v.name.clone(),
+                    query: v.query.clone(),
+                    created_ms: v.created_ms,
+                })
+                .collect(),
         }
     }
 
@@ -347,6 +372,17 @@ impl SnapshotFile {
                     text: n.text.clone(),
                     author: n.author.clone(),
                     created_ms: n.created_ms,
+                })
+                .collect(),
+            saved_views: self
+                .saved_views
+                .iter()
+                .map(|v| SavedViewRow {
+                    view_id: v.view_id,
+                    owner: v.owner.clone(),
+                    name: v.name.clone(),
+                    query: v.query.clone(),
+                    created_ms: v.created_ms,
                 })
                 .collect(),
         })
@@ -1756,5 +1792,43 @@ mod tests {
         old.as_object_mut().expect("object").remove("notes");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").notes.is_empty());
+    }
+
+    /// Saved views travel through the S3 snapshot JSON with their owner (a
+    /// view without one keeps `None`), and a snapshot written before saved
+    /// views existed still loads, with none. Disable: drop `saved_views` from
+    /// `from_snapshot` or `to_snapshot`, or the `serde(default)`.
+    #[test]
+    fn saved_views_survive_the_snapshot_json_and_old_snapshots_still_load() {
+        let snapshot = MetaSnapshot {
+            saved_views: vec![
+                SavedViewRow {
+                    view_id: 3,
+                    owner: Some("anna".into()),
+                    name: "Offene Rechnungen".into(),
+                    query: "tag=2&q=rechnung".into(),
+                    created_ms: 9,
+                },
+                SavedViewRow {
+                    view_id: 4,
+                    owner: None,
+                    name: "Alle".into(),
+                    query: String::new(),
+                    created_ms: 10,
+                },
+            ],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").saved_views,
+            snapshot.saved_views
+        );
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("saved_views");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old.to_snapshot().expect("snapshot").saved_views.is_empty());
     }
 }
