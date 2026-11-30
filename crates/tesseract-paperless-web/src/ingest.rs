@@ -108,6 +108,10 @@ pub enum IngestError {
     /// The archive already holds these bytes, filed under a customer the
     /// uploader cannot see. Nothing was changed.
     Hidden,
+    /// The archive already holds these bytes and the document is in the
+    /// trash. Nothing was changed: the uploader restores it from the trash
+    /// instead (paperless-ngx answers "duplicate (in trash)" the same way).
+    Trashed,
 }
 
 impl std::fmt::Display for IngestError {
@@ -121,6 +125,10 @@ impl std::fmt::Display for IngestError {
             Self::Store(e) => write!(f, "archive write: {e}"),
             Self::Search(e) => write!(f, "search index write: {e}"),
             Self::Hidden => write!(f, "already held under a customer the uploader cannot see"),
+            Self::Trashed => write!(
+                f,
+                "this file is already in the archive, in the trash; restore it from the trash"
+            ),
         }
     }
 }
@@ -187,6 +195,18 @@ pub async fn ingest_for_customer(
             if !may_see(state, scope, &hex).await {
                 drop(held);
                 return Err(IngestError::Hidden);
+            }
+            // After the visibility check, so a caller who cannot see the
+            // document learns nothing about it, not even that it is trashed.
+            if state
+                .store
+                .meta()
+                .is_trashed(&hex)
+                .await
+                .map_err(IngestError::Store)?
+            {
+                drop(held);
+                return Err(IngestError::Trashed);
             }
             // Deterministic from the hash alone — no store round-trip needed to
             // learn the address a Stored ingest of these exact bytes already
@@ -323,9 +343,19 @@ pub async fn ingest_for_customer(
         .is_some()
     {
         let visible = may_see(state, scope, &hex).await;
+        let trashed = visible
+            && state
+                .store
+                .meta()
+                .is_trashed(&hex)
+                .await
+                .map_err(IngestError::Store)?;
         drop(held);
         if !visible {
             return Err(IngestError::Hidden);
+        }
+        if trashed {
+            return Err(IngestError::Trashed);
         }
         return Ok(IngestOutcome::Duplicate {
             hash_hex: hex,
