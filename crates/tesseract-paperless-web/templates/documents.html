@@ -2,16 +2,37 @@
 {% block title %}{% if nav == "inbox" %}{{ self.t("Inbox") }}{% else %}{{ self.t("Documents") }}{% endif %} — {{ self.brand().name }}{% endblock %}
 {% block style %}
   .count { color: var(--brand-muted); font-size: .9rem; }
-  form.search { display: flex; gap: .5rem; margin-bottom: 1.25rem; }
-  form.search input[type=text] {
+  form.filters { margin-bottom: 1.25rem; }
+  form.filters .search { display: flex; gap: .5rem; margin-bottom: .75rem; }
+  form.filters input[type=text] {
     flex: 1; padding: .55rem; border-radius: var(--brand-radius-sm);
     border: 1px solid var(--brand-border);
     background: var(--brand-card-bg); color: var(--brand-fg); font-size: 1rem;
   }
-  form.search button {
+  form.filters button {
     padding: .55rem 1rem; font-weight: 600; border: 0; border-radius: var(--brand-radius-sm);
     cursor: pointer; background: var(--brand-accent); color: var(--brand-on-accent);
   }
+  form.filters .bar { display: flex; flex-wrap: wrap; gap: .5rem .9rem; align-items: flex-end; }
+  form.filters .bar label { display: flex; flex-direction: column; gap: .2rem; font-size: .8rem; color: var(--brand-muted); }
+  form.filters .bar select, form.filters .bar input[type=date] {
+    padding: .4rem; border-radius: var(--brand-radius-sm);
+    border: 1px solid var(--brand-border);
+    background: var(--brand-card-bg); color: var(--brand-fg); font-size: .9rem;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: .4rem; margin: .6rem 0 0; }
+  .chip {
+    display: inline-flex; gap: .4rem; align-items: center; padding: .15rem .55rem;
+    border: 1px solid var(--brand-border); border-radius: var(--brand-radius-sm);
+    background: var(--brand-subtle-bg); font-size: .85rem;
+  }
+  .chip a { text-decoration: none; font-weight: 600; color: var(--brand-muted); }
+  .chip a:hover { color: var(--brand-accent); }
+  .doc-duo { gap: 1rem; }
+  .pane-preview { position: sticky; top: 1rem; }
+  .pane-preview .preview { display: block; width: 100%; border: 1px solid var(--brand-border); }
+  .pane-preview h2 { font-size: 1.05rem; margin: 0 0 .5rem; word-break: break-word; }
+  a.preview-link { font-weight: 600; font-size: .85rem; text-decoration: none; margin-left: .75rem; }
   ul.docs { list-style: none; margin: 0; padding: 0; }
   li.doc {
     background: var(--brand-card-bg); border: 1px solid var(--brand-border);
@@ -40,10 +61,62 @@
   {% endif %}
 
   {% if nav != "inbox" %}
-  <form class="search" action="/documents" method="get" role="search">
-    <label class="note" for="q" hidden>{{ self.t("Search") }}</label>
-    <input id="q" type="text" name="q" value="{{ query }}" placeholder="{{ self.t("Search recognized text…") }}">
-    <button type="submit">{{ self.t("Search") }}</button>
+  <div class="a2-duo doc-duo">
+  <section class="pane pane-list">
+  <form class="filters" action="/documents" method="get" role="search">
+    <div class="search">
+      <label class="note" for="q" hidden>{{ self.t("Search") }}</label>
+      <input id="q" type="text" name="q" value="{{ query }}" placeholder="{{ self.t("Search recognized text…") }}">
+      <button type="submit">{{ self.t("Search") }}</button>
+    </div>
+    <div class="bar">
+      <label>{{ self.t("Correspondent") }}
+        <select name="correspondent">
+          <option value="">{{ self.t("any") }}</option>
+          {% for c in filters.correspondents %}<option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>{{ self.t("Document type") }}
+        <select name="document_type">
+          <option value="">{{ self.t("any") }}</option>
+          {% for c in filters.document_types %}<option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>{{ self.t("Tags") }}
+        <input type="hidden" name="tags" value="{{ filters.tags_value }}">
+        <select name="tag_add">
+          <option value="">{{ self.t("Add tag") }}</option>
+          {% for c in filters.tag_choices %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>{{ self.t("Added from") }}
+        <input type="date" name="added_from" value="{{ filters.added_from }}">
+      </label>
+      <label>{{ self.t("Added to") }}
+        <input type="date" name="added_to" value="{{ filters.added_to }}">
+      </label>
+      <label>{{ self.t("Sort") }}
+        <select name="sort">
+          {# The empty value is the automatic order: newest first while browsing,
+             relevance once a search is entered, so a first search is not
+             re-sorted by date. #}
+          <option value=""{% if filters.sort.is_empty() %} selected{% endif %}>{% if query.is_empty() %}{{ self.t("Newest first") }}{% else %}{{ self.t("Best match") }}{% endif %}</option>
+          {% if !query.is_empty() || filters.sort == "added_desc" %}<option value="added_desc"{% if filters.sort == "added_desc" %} selected{% endif %}>{{ self.t("Newest first") }}</option>{% endif %}
+          <option value="added_asc"{% if filters.sort == "added_asc" %} selected{% endif %}>{{ self.t("Oldest first") }}</option>
+          <option value="title_asc"{% if filters.sort == "title_asc" %} selected{% endif %}>{{ self.t("Title A–Z") }}</option>
+          <option value="title_desc"{% if filters.sort == "title_desc" %} selected{% endif %}>{{ self.t("Title Z–A") }}</option>
+          <option value="pages_desc"{% if filters.sort == "pages_desc" %} selected{% endif %}>{{ self.t("Most pages") }}</option>
+          <option value="confidence_asc"{% if filters.sort == "confidence_asc" %} selected{% endif %}>{{ self.t("Lowest confidence") }}</option>
+        </select>
+      </label>
+      <button type="submit">{{ self.t("Filter") }}</button>
+      {% if !filters.filter_query.is_empty() %}<a href="/documents">{{ self.t("Reset filters") }}</a>{% endif %}
+    </div>
+    {% if !filters.active_tags.is_empty() %}
+    <div class="chips">
+      {% for t in filters.active_tags %}<span class="chip">{{ t.name }} <a href="{{ t.remove_href }}" aria-label="{{ self.t("Remove tag") }}" title="{{ self.t("Remove tag") }}">&times;</a></span>{% endfor %}
+    </div>
+    {% endif %}
   </form>
   {% endif %}
 
@@ -52,6 +125,8 @@
   {% if documents.is_empty() %}
   {% if nav == "inbox" %}
   <p class="empty">{{ self.t("Nothing to review.") }}</p>
+  {% else if filters.filtered || !query.is_empty() %}
+  <p class="empty">{{ self.t("No documents match these filters.") }}</p>
   {% else %}
   <p class="empty">{{ self.t("No documents yet.") }} <a href="/">{{ self.t("Ingest one") }}</a>.</p>
   {% endif %}
@@ -60,6 +135,7 @@
     {% for d in documents %}
     <li class="doc">
       <a class="title" href="/documents/{{ d.hash_hex }}{% if nav == "inbox" %}?from=inbox{% endif %}">{{ d.filename }}</a>
+      {% if !d.preview_href.is_empty() %}<a class="preview-link" href="{{ d.preview_href }}">{{ self.t("Preview") }}</a>{% endif %}
       {% if let Some(html) = d.snippet_html %}
       <p class="preview">{{ html|safe }}</p>
       {% else %}
@@ -76,11 +152,24 @@
   {% endif %}
   {% if let Some(p) = pager %}
   {% if p.prev.is_some() || p.next.is_some() %}
-  <nav class="pager" aria-label="{{ self.t("Inbox pages") }}">
-    {% if let Some(n) = p.prev %}<a href="/inbox?page={{ n }}" rel="prev">&larr; {{ self.t("Newer") }}</a>{% endif %}
+  <nav class="pager" aria-label="{% if nav == "inbox" %}{{ self.t("Inbox pages") }}{% else %}{{ self.t("Pages") }}{% endif %}">
+    {% if let Some(href) = p.href_prev %}<a href="{{ href }}" rel="prev">&larr; {% if nav == "inbox" %}{{ self.t("Newer") }}{% else %}{{ self.t("Previous") }}{% endif %}</a>{% endif %}
     <span class="note">{{ self.t("Page") }} {{ p.page }}</span>
-    {% if let Some(n) = p.next %}<a href="/inbox?page={{ n }}" rel="next">{{ self.t("Older") }} &rarr;</a>{% endif %}
+    {% if let Some(href) = p.href_next %}<a href="{{ href }}" rel="next">{% if nav == "inbox" %}{{ self.t("Older") }}{% else %}{{ self.t("Next") }}{% endif %} &rarr;</a>{% endif %}
   </nav>
   {% endif %}
+  {% endif %}
+  {% if nav != "inbox" %}
+  </section>
+  <aside class="pane pane-preview">
+    {% if let Some(p) = filters.preview %}
+    <h2>{{ p.filename }}</h2>
+    <img class="preview" src="/documents/{{ p.hash_hex }}/preview" alt="{{ self.t("Preview of the original") }}">
+    <p class="meta"><a href="/documents/{{ p.hash_hex }}">{{ self.t("Open document") }}</a> &middot; <a href="/documents/{{ p.hash_hex }}/archive.pdf">{{ self.t("Open archive PDF") }}</a></p>
+    {% else %}
+    <p class="empty">{{ self.t("Select a document to preview it.") }}</p>
+    {% endif %}
+  </aside>
+  </div>
   {% endif %}
 {% endblock %}
