@@ -1190,32 +1190,50 @@ impl MetaStore {
 
     /// Write details rows back, under the caller's write lock (part of
     /// [`Self::import`]). A row whose document is not in `live_hashes` is
-    /// dropped; a row whose ASN another document already holds is stored
-    /// WITHOUT its ASN, so uniqueness survives a restore. Upserts, so importing
-    /// twice changes nothing.
+    /// dropped. ASNs stay unique: a document named in the snapshot gives up the
+    /// number it held, a number held by a document the snapshot does not name
+    /// is kept by that document, and the snapshot's rows then claim their
+    /// numbers in hash order, so the outcome does not depend on the order of
+    /// the rows or on a retried import. A row that loses its number keeps its
+    /// title and day; ASN `0` is never a number. A row left with nothing is
+    /// deleted, not stored empty. Upserts, so importing twice changes nothing.
     async fn import_details_locked(
         &self,
         rows: &[DetailsRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
+        let mut incoming: Vec<&DetailsRow> = rows
+            .iter()
+            .filter(|r| live_hashes.contains(&r.content_sha256_hex))
+            .collect();
+        incoming.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
+        incoming.dedup_by(|a, b| a.content_sha256_hex == b.content_sha256_hex);
+        let named: HashSet<&str> = incoming
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .collect();
         let mut held: std::collections::HashMap<u32, String> = self
             .all_details()
             .await?
             .into_iter()
+            .filter(|r| !named.contains(r.content_sha256_hex.as_str()))
             .filter_map(|r| r.asn.map(|n| (n, r.content_sha256_hex)))
             .collect();
-        for r in rows
-            .iter()
-            .filter(|r| live_hashes.contains(&r.content_sha256_hex))
-        {
+        for r in incoming {
             let mut row = r.clone();
+            row.asn = row.asn.filter(|&n| n > 0);
             if let Some(n) = row.asn {
-                match held.get(&n) {
-                    Some(h) if *h != row.content_sha256_hex => row.asn = None,
-                    _ => {
-                        held.insert(n, row.content_sha256_hex.clone());
+                match held.entry(n) {
+                    std::collections::hash_map::Entry::Occupied(_) => row.asn = None,
+                    std::collections::hash_map::Entry::Vacant(free) => {
+                        free.insert(row.content_sha256_hex.clone());
                     }
                 }
+            }
+            if row.title.is_none() && row.created_day.is_none() && row.asn.is_none() {
+                let predicate = format!("{} = '{}'", col::HASH, sql_quote(&row.content_sha256_hex));
+                self.details.delete(&predicate).await?;
+                continue;
             }
             upsert(
                 &self.details,
@@ -2311,6 +2329,43 @@ mod tests {
             None,
             "not live"
         );
+    }
+
+    /// A restore swaps two documents' numbers whatever the row order, never
+    /// keeps ASN 0, and stores no empty row. Disable: keep the documents named
+    /// in the snapshot in `held`, drop the zero filter, or upsert empty rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restore_moves_asns_independent_of_row_order() {
+        for reversed in [false, true] {
+            let (_d, s) = fresh().await;
+            s.set_details("a", None, None, Some(5), 1).await.expect("a");
+            let mut snapshot = s.export().await.expect("export");
+            let row = |hash: &str, asn: Option<u32>| DetailsRow {
+                content_sha256_hex: hash.into(),
+                title: None,
+                created_day: None,
+                asn,
+                updated_ms: 2,
+            };
+            snapshot.details = vec![row("a", Some(6)), row("b", Some(5)), row("c", Some(0))];
+            if reversed {
+                snapshot.details.reverse();
+            }
+            s.import(&snapshot, &set(&["a", "b", "c"]))
+                .await
+                .expect("import");
+            assert_eq!(
+                s.hash_for_asn(5).await.expect("5").as_deref(),
+                Some("b"),
+                "{reversed}"
+            );
+            assert_eq!(
+                s.hash_for_asn(6).await.expect("6").as_deref(),
+                Some("a"),
+                "{reversed}"
+            );
+            assert_eq!(s.details_of("c").await.expect("c"), None, "{reversed}");
+        }
     }
 
     /// The details table is opened, not recreated, on a reopen.

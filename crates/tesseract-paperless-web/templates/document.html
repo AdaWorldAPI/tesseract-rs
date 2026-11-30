@@ -87,7 +87,7 @@
     <form class="details" action="/documents/{{ hash_hex }}/details" method="post">
       {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
       <label>{{ self.t("Title") }}
-        <input name="title" maxlength="256" value="{{ title }}">
+        <input name="title" value="{{ title }}">
       </label>
       <label>{{ self.t("Created") }}
         <input name="created" type="date" value="{{ created_day }}">

@@ -110,11 +110,11 @@
         </select>
       </label>
       <button type="submit">{{ self.t("Filter") }}</button>
-      {% if !filters.filter_query.is_empty() %}<a href="/documents">{{ self.t("Reset filters") }}</a>{% endif %}
+      {% if filters.filtered %}<a href="{{ filters.reset_href }}">{{ self.t("Reset filters") }}</a>{% endif %}
     </div>
     {% if !filters.active_tags.is_empty() %}
     <div class="chips">
-      {% for t in filters.active_tags %}<span class="chip">{{ t.name }} <a href="{{ t.remove_href }}" aria-label="{{ self.t("Remove tag") }}" title="{{ self.t("Remove tag") }}">&times;</a></span>{% endfor %}
+      {% for t in filters.active_tags %}<span class="chip">{{ t.name }} <a href="{{ t.remove_href }}" aria-label="{{ self.t("Remove tag") }}: {{ t.name }}" title="{{ self.t("Remove tag") }}: {{ t.name }}">&times;</a></span>{% endfor %}
     </div>
     {% endif %}
   </form>
@@ -164,8 +164,13 @@
   <aside class="pane pane-preview">
     {% if let Some(p) = filters.preview %}
     <h2>{{ p.filename }}</h2>
+    {% if p.has_original %}
     <img class="preview" src="/documents/{{ p.hash_hex }}/preview" alt="{{ self.t("Preview of the original") }}">
     <p class="meta"><a href="/documents/{{ p.hash_hex }}">{{ self.t("Open document") }}</a> &middot; <a href="/documents/{{ p.hash_hex }}/archive.pdf">{{ self.t("Open archive PDF") }}</a></p>
+    {% else %}
+    <p class="note">{{ self.t("The original is not available: this document was stored before originals were kept. Upload the same file again to attach it.") }}</p>
+    <p class="meta"><a href="/documents/{{ p.hash_hex }}">{{ self.t("Open document") }}</a></p>
+    {% endif %}
     {% else %}
     <p class="empty">{{ self.t("Select a document to preview it.") }}</p>
     {% endif %}

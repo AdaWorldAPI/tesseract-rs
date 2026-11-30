@@ -614,6 +614,9 @@ struct ActiveTag {
 struct PreviewView {
     hash_hex: String,
     filename: String,
+    /// Whether the original is kept: without it there is no preview image and
+    /// no archive PDF, only the document page.
+    has_original: bool,
 }
 
 /// What the document list's filter bar and preview pane render: the options
@@ -637,6 +640,8 @@ struct FilterView {
     filter_query: String,
     /// Whether any filter (not the sort order, not the search) is set.
     filtered: bool,
+    /// The same search and order with every filter cleared.
+    reset_href: String,
     preview: Option<PreviewView>,
 }
 
@@ -1014,6 +1019,13 @@ impl FilterView {
             sort: f.sort.map_or("", SortOrder::as_str),
             filter_query: filter_query(query, f),
             filtered: f.is_active(),
+            reset_href: documents_href(
+                query,
+                &ListFilter {
+                    sort: f.sort,
+                    ..ListFilter::default()
+                },
+            ),
             preview: None,
         }
     }
@@ -1076,7 +1088,12 @@ async fn documents(
     caller: Option<Extension<Caller>>,
     Query(q): Query<DocumentsQuery>,
 ) -> Html<String> {
-    let query = q.q.clone().unwrap_or_default();
+    // Trimmed once: a whitespace-only search is no search, everywhere below.
+    let query =
+        q.q.as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
     let scope = scope_of(&state, caller.as_ref());
     let (filter, problems) = ListFilter::from_query(&q);
     let problem = (!problems.is_empty()).then(|| problems.join("; "));
@@ -1167,6 +1184,8 @@ async fn documents(
         .as_deref()
         .and_then(|h| selected.iter().find(|r| r.content_sha256_hex == h))
         .map(|r| PreviewView {
+            has_original: ContentSha256::from_hex(&r.content_sha256_hex)
+                .is_some_and(|k| state.blobs.contains(&k)),
             hash_hex: r.content_sha256_hex.clone(),
             filename: r
                 .filename
@@ -1710,7 +1729,11 @@ async fn load_original(
     let Some(key) = ContentSha256::from_hex(hash) else {
         return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
     };
-    require_visible(state, &scope_of(state, caller), hash).await?;
+    // Under the hash lock, so the row and original that are served belong to
+    // the document whose visibility was checked: a delete and re-upload of the
+    // same bytes for another customer cannot slip in between. The lock is
+    // released with this function, before any conversion or rendering.
+    let held = lock_visible(state, &scope_of(state, caller), hash).await?;
     let row = match state.store.get(hash).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "no document with this hash")),
@@ -1722,7 +1745,12 @@ async fn load_original(
         }
     };
     let st = state.clone();
-    let read = match tokio::task::spawn_blocking(move || st.blobs.get(&key)).await {
+    let read = match tokio::task::spawn_blocking(move || {
+        let _held = held;
+        st.blobs.get(&key)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             return Err(fail(
@@ -2465,7 +2493,7 @@ async fn asn_redirect(
     Path(n): Path<String>,
 ) -> Response {
     let not_found = || fail(StatusCode::NOT_FOUND, "no document with this hash");
-    let Ok(asn) = n.parse::<u32>() else {
+    let Some(asn) = n.parse::<u32>().ok().filter(|&n| n > 0) else {
         return not_found();
     };
     let hash = match state.store.meta().hash_for_asn(asn).await {
@@ -3538,6 +3566,35 @@ mod tests {
             None,
             "the new document inherited a customer it was not uploaded for"
         );
+    }
+
+    /// Details, assignments and a review flag left by a failed delete are not
+    /// inherited by a later upload of the same bytes, and the leftover ASN is
+    /// free again. Disable: drop the `forget_document` call in ingest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_upload_does_not_inherit_orphan_details() {
+        let h = harness().await;
+        let bytes = page_bytes();
+        let hash = format!("{:?}", ContentSha256::of(&bytes));
+        let meta = h.state.store.meta();
+        meta.set_details(&hash, Some("Alt"), Some("2020-01-01"), Some(77), 1)
+            .await
+            .expect("orphan details");
+        meta.mark_reviewed(&hash, 1).await.expect("orphan review");
+        assert!(
+            meta.details_of(&hash).await.expect("d").is_some(),
+            "the orphan must exist, or this test measures nothing"
+        );
+        let outcome = ingest(&h.state, bytes, None, "image/x-portable-graymap")
+            .await
+            .expect("ingest");
+        assert!(
+            matches!(outcome, IngestOutcome::Stored { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(meta.details_of(&hash).await.expect("d"), None);
+        assert_eq!(meta.hash_for_asn(77).await.expect("asn"), None, "ASN freed");
+        assert!(!meta.is_reviewed(&hash).await.expect("r"));
     }
 
     /// Slice B: an original survives a restart. A new `AppState` over the same
