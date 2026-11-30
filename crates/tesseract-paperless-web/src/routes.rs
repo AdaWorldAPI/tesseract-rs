@@ -860,22 +860,20 @@ fn filter_documents(
 /// on every request.
 fn sort_documents(rows: &mut [DocumentRow], order: SortOrder) {
     // A document without a filename comes last in both title orders.
-    let by_title = |a: &DocumentRow, b: &DocumentRow, descending: bool| match (
-        &a.filename,
-        &b.filename,
-    ) {
-        (None, None) => std::cmp::Ordering::Equal,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (Some(x), Some(y)) => {
-            let o = x.to_lowercase().cmp(&y.to_lowercase());
-            if descending {
-                o.reverse()
-            } else {
-                o
+    let by_title =
+        |a: &DocumentRow, b: &DocumentRow, descending: bool| match (&a.filename, &b.filename) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(x), Some(y)) => {
+                let o = x.to_lowercase().cmp(&y.to_lowercase());
+                if descending {
+                    o.reverse()
+                } else {
+                    o
+                }
             }
-        }
-    };
+        };
     rows.sort_by(|a, b| {
         let primary = match order {
             SortOrder::AddedDesc => b.ingested_at_unix_ms.cmp(&a.ingested_at_unix_ms),
@@ -969,9 +967,7 @@ impl FilterView {
         // the filter in force is never hidden from the person who set it.
         let choices = |kind: MetaKind, selected: Option<u32>| -> Vec<Choice> {
             defs.iter()
-                .filter(|d| {
-                    d.kind == kind && (!d.retired || Some(d.definition_id) == selected)
-                })
+                .filter(|d| d.kind == kind && (!d.retired || Some(d.definition_id) == selected))
                 .map(|d| Choice {
                     id: d.definition_id,
                     name: d.name.clone(),
@@ -998,9 +994,7 @@ impl FilterView {
             .collect();
         let tag_choices = defs
             .iter()
-            .filter(|d| {
-                d.kind == MetaKind::Tag && !d.retired && !f.tags.contains(&d.definition_id)
-            })
+            .filter(|d| d.kind == MetaKind::Tag && !d.retired && !f.tags.contains(&d.definition_id))
             .map(|d| Choice {
                 id: d.definition_id,
                 name: d.name.clone(),
@@ -1098,17 +1092,14 @@ async fn documents(
         // paging come after, so a hit they would keep is never cut before them.
         let st = state.clone();
         let q_for_search = query.clone();
-        let results = match tokio::task::spawn_blocking(move || {
-            st.search.search_every_match(&q_for_search)
-        })
-        .await
-        {
-            Ok(Ok(results)) => results,
-            Ok(Err(e)) => return documents_error(query, view, format!("search failed: {e}")),
-            Err(e) => {
-                return documents_error(query, view, format!("search task failed: {e}"))
-            }
-        };
+        let results =
+            match tokio::task::spawn_blocking(move || st.search.search_every_match(&q_for_search))
+                .await
+            {
+                Ok(Ok(results)) => results,
+                Ok(Err(e)) => return documents_error(query, view, format!("search failed: {e}")),
+                Err(e) => return documents_error(query, view, format!("search task failed: {e}")),
+            };
         // Each hit is joined back to its archive row for the metadata the
         // index does not carry. A hit with no row is another customer's
         // document (dropped by the scope above) or, for a caller who sees
@@ -4613,9 +4604,7 @@ mod tests {
     }
 
     fn hashes(rows: &[DocumentRow]) -> Vec<&str> {
-        rows.iter()
-            .map(|r| r.content_sha256_hex.as_str())
-            .collect()
+        rows.iter().map(|r| r.content_sha256_hex.as_str()).collect()
     }
 
     fn query_of(pairs: &[(&str, &str)]) -> DocumentsQuery {
@@ -4682,7 +4671,11 @@ mod tests {
         assert_eq!(pick(ListFilter::default()), ["a", "b", "c", "d"]);
         assert_eq!(pick(corr(1)), ["a", "b"]);
         assert_eq!(pick(tags(&[5])), ["a", "b", "c"]);
-        assert_eq!(pick(tags(&[5, 6])), ["a", "c"], "a document needs every tag");
+        assert_eq!(
+            pick(tags(&[5, 6])),
+            ["a", "c"],
+            "a document needs every tag"
+        );
         assert_eq!(
             pick(ListFilter {
                 correspondent: Some(1),
@@ -4701,7 +4694,10 @@ mod tests {
         );
         // Id 9 is a document type, not a correspondent: the kind counts.
         assert!(pick(corr(9)).is_empty());
-        assert!(pick(tags(&[7])).is_empty(), "a tag nobody holds keeps nothing");
+        assert!(
+            pick(tags(&[7])).is_empty(),
+            "a tag nobody holds keeps nothing"
+        );
     }
 
     /// Both date bounds are inclusive: the whole of each named day counts.
@@ -4957,10 +4953,15 @@ mod tests {
         .await;
         assert!(body.contains(&a));
         assert!(!body.contains(&b), "the other document is filtered out");
-        assert!(body.contains("1 Dokument</p>"), "the count is the match count");
+        assert!(
+            body.contains("1 Dokument</p>"),
+            "the count is the match count"
+        );
         // The select keeps the choice; the option is there and selected.
         assert!(
-            body.contains(&format!("<option value=\"{stadtwerke}\" selected>Stadtwerke")),
+            body.contains(&format!(
+                "<option value=\"{stadtwerke}\" selected>Stadtwerke"
+            )),
             "{body}"
         );
 
@@ -5017,11 +5018,7 @@ mod tests {
         }
 
         // Both active tags have a chip; removing one keeps the other.
-        let (_, _, body) = send(
-            &h,
-            get_req(&format!("/documents?tags={energie},{steuer}")),
-        )
-        .await;
+        let (_, _, body) = send(&h, get_req(&format!("/documents?tags={energie},{steuer}"))).await;
         assert!(
             body.contains(&format!("href=\"/documents?tags={steuer}\"")),
             "the chip of {energie} keeps {steuer}: {body}"
@@ -5052,7 +5049,9 @@ mod tests {
         assert_eq!(first.matches(list).count(), PAGE_SIZE);
         assert!(first.contains(&format!("{} Dokumente", PAGE_SIZE + 1)));
         assert!(
-            first.contains("href=\"/documents?added_from=1970-01-01&amp;sort=title_asc&amp;page=2\""),
+            first.contains(
+                "href=\"/documents?added_from=1970-01-01&amp;sort=title_asc&amp;page=2\""
+            ),
             "{first}"
         );
         assert!(!first.contains("rel=\"prev\""));
@@ -5064,7 +5063,9 @@ mod tests {
         .await;
         assert_eq!(second.matches(list).count(), 1, "the 51st document");
         assert!(
-            second.contains("href=\"/documents?added_from=1970-01-01&amp;sort=title_asc&amp;page=1\""),
+            second.contains(
+                "href=\"/documents?added_from=1970-01-01&amp;sort=title_asc&amp;page=1\""
+            ),
             "{second}"
         );
         assert!(!second.contains("rel=\"next\""));
@@ -5201,7 +5202,9 @@ mod tests {
             ),
         )
         .await;
-        assert!(body.contains(&format!("<img class=\"preview\" src=\"/documents/{k02}/preview\"")));
+        assert!(body.contains(&format!(
+            "<img class=\"preview\" src=\"/documents/{k02}/preview\""
+        )));
     }
 
     /// A form on a page opened from the inbox returns to it with the inbox
