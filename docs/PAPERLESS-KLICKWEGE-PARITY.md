@@ -65,7 +65,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 
 | paperless-ngx tab / action | Ours | Parity |
 |---|---|---|
-| Details (title, ASN, created date, correspondent, type, storage path, tags) | `POST …/details` (title, created day, ASN); assign / unassign per kind | ◐ title, created day (`YYYY-MM-DD`, a real calendar day), archive serial number (a positive integer, unique across the archive; a taken number is refused with a 409), correspondent, type and tags; the title replaces the filename in the list and its title sorts; no storage path. Not yet in the S3 metadata copy. |
+| Details (title, ASN, created date, correspondent, type, storage path, tags) | `POST …/details` (title, created day, ASN); assign / unassign per kind | ◐ title, created day (`YYYY-MM-DD`, a real calendar day), archive serial number (a positive integer, unique across the archive; a taken number is refused with a 409), correspondent, type and tags; the title replaces the filename in the list and its title sorts; no storage path. Details are part of the metadata snapshot and its S3 copy. |
 | AUTO suggestions | `POST …/accept` | ✅ matching algorithms transcribed (S-8), accept one suggestion |
 | Content | text and regions on the page | ✅ read only |
 | Metadata | MIME, source, pages, confidence, hash | ◐ no original/archive checksums or PDF metadata |
