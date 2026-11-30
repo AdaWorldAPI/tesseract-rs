@@ -367,13 +367,21 @@ enum UploadSource {
 }
 
 impl UploadSource {
-    /// The bytes, the filename and the MIME guess.
+    /// The bytes, the filename and the MIME guess. A file that starts with
+    /// the PDF signature is `application/pdf`; everything else keeps the
+    /// generic `application/octet-stream` (the image decoder sniffs the real
+    /// format itself).
     async fn into_bytes(self) -> Result<(Vec<u8>, Option<String>, String), String> {
-        let octets = "application/octet-stream".to_string();
-        match self {
-            Self::File { bytes, filename } => Ok((bytes, filename, octets)),
-            Self::Url(u) => Ok((fetch_image_url(&u).await?, None, octets)),
-        }
+        let (bytes, filename) = match self {
+            Self::File { bytes, filename } => (bytes, filename),
+            Self::Url(u) => (fetch_image_url(&u).await?, None),
+        };
+        let mime = if crate::ingest::is_pdf(&bytes) {
+            "application/pdf"
+        } else {
+            "application/octet-stream"
+        };
+        Ok((bytes, filename, mime.to_string()))
     }
 }
 
@@ -1492,6 +1500,9 @@ struct DocumentDetailTemplate {
     /// Whether the uploaded original is kept (false for documents stored
     /// before the original-file store).
     has_original: bool,
+    /// Whether the preview image can be shown: always when the original is
+    /// kept, except for a PDF whose first page has no image to show.
+    preview_available: bool,
     /// The customer the document is filed under.
     customer: Option<String>,
     /// The customers the caller may file it under; `None`: any code, or none.
@@ -1691,6 +1702,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         suggestions_note: None,
         from_inbox: false,
         has_original: false,
+        preview_available: false,
         customer: None,
         customer_choices: None,
         notes: Vec::new(),
@@ -1828,6 +1840,13 @@ async fn document_detail_page(
     let (suggestions, suggestions_note) = suggestions_for(state, &row, &assigns);
     let has_original =
         ContentSha256::from_hex(&row.content_sha256_hex).is_some_and(|k| state.blobs.contains(&k));
+    // A PDF is previewed from its first page's image, which a born-digital
+    // PDF does not have; every other original previews as before.
+    let preview_available = if has_original && row.mime == "application/pdf" {
+        pdf_first_page_has_image(state, &row.content_sha256_hex).await
+    } else {
+        has_original
+    };
 
     render(&DocumentDetailTemplate {
         groups: kind_groups(&defs, &assigns),
@@ -1862,6 +1881,7 @@ async fn document_detail_page(
         triples,
         from_inbox,
         has_original,
+        preview_available,
         customer,
         customer_choices: scope.choices(),
         notes,
@@ -1988,7 +2008,14 @@ async fn document_preview(
         Err(refused) => return refused,
     };
     let name = download_name(row.filename.as_deref(), &hash);
-    let converted = tokio::task::spawn_blocking(move || web_preview(bytes)).await;
+    let converted = tokio::task::spawn_blocking(move || {
+        if crate::ingest::is_pdf(&bytes) {
+            pdf_preview(&bytes)
+        } else {
+            web_preview(bytes)
+        }
+    })
+    .await;
     let (mime, bytes) = match converted {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
@@ -2021,6 +2048,50 @@ async fn document_preview(
         bytes,
     )
         .into_response()
+}
+
+/// The image of a PDF's first page, when it has one the preview can show.
+/// The preview route and the detail page both decide through this, so the
+/// page never links a preview the route would refuse.
+fn pdf_first_page_image(pdf: &[u8]) -> Option<tesseract_ocr_pdf::GreyImage> {
+    match tesseract_ocr_pdf::extract_page_image(pdf, 1) {
+        Ok(Some(img)) if img.w > 0 && img.h > 0 => Some(img),
+        _ => None,
+    }
+}
+
+/// Whether the stored PDF `hash_hex` has a first-page image to preview.
+/// Reads and decodes the original off the async runtime; any failure is "no".
+async fn pdf_first_page_has_image(state: &Arc<AppState>, hash_hex: &str) -> bool {
+    let Some(key) = ContentSha256::from_hex(hash_hex) else {
+        return false;
+    };
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || match st.blobs.get(&key) {
+        Ok(Some(bytes)) => pdf_first_page_image(&bytes).is_some(),
+        _ => false,
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The preview of a PDF original: its first page's image, encoded as PNG.
+/// There is no page rasterizer, so a page without an embedded image (a
+/// born-digital PDF) has no preview.
+fn pdf_preview(pdf: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let img = pdf_first_page_image(pdf)
+        .ok_or_else(|| "this PDF has no page image to preview".to_string())?;
+    let (w, h) = (
+        u32::try_from(img.w).map_err(|e| e.to_string())?,
+        u32::try_from(img.h).map_err(|e| e.to_string())?,
+    );
+    let grey = image::GrayImage::from_raw(w, h, img.data)
+        .ok_or_else(|| "the page image has an inconsistent size".to_string())?;
+    let mut png = Vec::new();
+    image::DynamicImage::ImageLuma8(grey)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(("image/png".to_string(), png))
 }
 
 /// The raster formats every browser renders in an `<img>`, with the type the
@@ -2146,6 +2217,74 @@ fn placed_words(
     out
 }
 
+/// Total grey bytes of page images [`archive_pdf_from_pdf`] holds at once
+/// (about 500 MB, roughly 60 scanned A4 pages at 300 dpi). A PDF whose images
+/// would exceed it keeps its original instead of being rebuilt.
+const ARCHIVE_PDF_PIXEL_BUDGET: usize = 500_000_000;
+
+/// The archive PDF of a PDF original.
+///
+/// When every page has an embedded image, the PDF is rebuilt from those
+/// images with the recognized words as an invisible text layer, one output
+/// page per input page. Otherwise (a born-digital or mixed PDF, a page image
+/// in an unsupported encoding, a stored page count that disagrees with the
+/// file, or images over [`ARCHIVE_PDF_PIXEL_BUDGET`]) the original already
+/// carries what it has, so it is returned as is with the document
+/// information applied.
+///
+/// # Errors
+/// A message when the file cannot be read, has more than
+/// [`crate::ingest::MAX_PDF_PAGES`] pages, or the output cannot be built.
+fn archive_pdf_from_pdf(
+    pdf: &[u8],
+    pages: &[ogar_doc_ir::DocPage],
+    info: &tesseract_ocr_pdf::PdfInfo,
+) -> Result<Vec<u8>, String> {
+    let count = tesseract_ocr_pdf::pdf_page_count(pdf).map_err(|e| e.to_string())?;
+    if count > crate::ingest::MAX_PDF_PAGES {
+        return Err(format!(
+            "this PDF has {count} pages; at most {} are supported",
+            crate::ingest::MAX_PDF_PAGES
+        ));
+    }
+    if let Some(rebuilt) = rebuild_from_page_images(pdf, pages, count)? {
+        return tesseract_ocr_pdf::with_document_info(&rebuilt, info).map_err(|e| e.to_string());
+    }
+    tesseract_ocr_pdf::with_document_info(pdf, info).map_err(|e| e.to_string())
+}
+
+/// The rebuilt searchable PDF, or `None` when the original must be kept (see
+/// [`archive_pdf_from_pdf`]).
+fn rebuild_from_page_images(
+    pdf: &[u8],
+    pages: &[ogar_doc_ir::DocPage],
+    count: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    if pages.len() != count {
+        return Ok(None);
+    }
+    let mut rebuilt = Vec::with_capacity(count);
+    let mut held_bytes = 0_usize;
+    for (index, doc_page) in pages.iter().enumerate() {
+        let Ok(number) = u32::try_from(index + 1) else {
+            return Ok(None);
+        };
+        let img = match tesseract_ocr_pdf::extract_page_image(pdf, number) {
+            Ok(Some(img)) if img.w > 0 && img.h > 0 => img,
+            _ => return Ok(None),
+        };
+        held_bytes = held_bytes.saturating_add(img.data.len());
+        if held_bytes > ARCHIVE_PDF_PIXEL_BUDGET {
+            return Ok(None);
+        }
+        let words = placed_words(doc_page, img.w as u32, img.h as u32);
+        rebuilt.push(tesseract_ocr_pdf::PageOcr { grey: img, words });
+    }
+    let (out, _report) =
+        tesseract_ocr_pdf::render_searchable_pdf(&rebuilt, 300).map_err(|e| e.to_string())?;
+    Ok(Some(out))
+}
+
 /// The archive version of a document: a searchable PDF built on request from
 /// the original and the stored recognition, never stored itself. It carries
 /// the deployment's name as author and creator in the PDF's document
@@ -2169,7 +2308,7 @@ async fn document_archive_pdf(
             )
         }
     };
-    let page = ir.pages.into_iter().next();
+    let pages = ir.pages;
     let name = download_name(row.filename.as_deref(), &hash);
     let stem = name
         .rsplit_once('.')
@@ -2187,6 +2326,10 @@ async fn document_archive_pdf(
     };
 
     let built = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        if crate::ingest::is_pdf(&bytes) {
+            return archive_pdf_from_pdf(&bytes, &pages, &info);
+        }
+        let page = pages.into_iter().next();
         let (data, w, h) = crate::decode::decode_grey(&bytes)?;
         let words = page
             .map(|p| placed_words(&p, w as u32, h as u32))
@@ -2236,10 +2379,13 @@ async fn document_archive_pdf(
         .into_response()
 }
 
-/// The stored MIME type when it is a plain raster image type, else
-/// `application/octet-stream`. The stored value comes from the upload request,
+/// The stored MIME type when it is a plain raster image type or exactly
+/// `application/pdf`, else `application/octet-stream`. The stored value comes from the upload request,
 /// so it is not trusted to name anything a browser would execute.
 fn download_mime(mime: &str) -> &str {
+    if mime == "application/pdf" {
+        return mime;
+    }
     let plain = mime.len() <= 64
         && mime.strip_prefix("image/").is_some_and(|sub| {
             !sub.is_empty()
@@ -3807,6 +3953,7 @@ mod tests {
     use crate::ingest::{ingest, IngestError};
     use axum::body::Body;
     use axum::http::{header, Request};
+    use lopdf::dictionary;
     use tesseract_paperless::archive_meta::MATCH_AUTO;
     use tesseract_paperless::kv::ContentSha256;
     use tower::ServiceExt as _;
@@ -4469,7 +4616,11 @@ mod tests {
             "image/",
             "image/png; charset=utf-8",
             "image/PNG",
-            "application/pdf",
+            // `application/pdf` used to be listed here. PDF uploads are now
+            // archived as PDFs and served exactly (always as an attachment
+            // with `nosniff`); `download_mime_passes_pdf_through_exactly`
+            // pins that and every near-miss spelling.
+            "application/x-pdf",
             "",
         ] {
             assert_eq!(download_mime(risky), "application/octet-stream", "{risky}");
@@ -8458,5 +8609,271 @@ mod tests {
             matches!(outcome, IngestOutcome::Duplicate { .. }),
             "{outcome:?}"
         );
+    }
+
+    // ---- PDF uploads --------------------------------------------------------
+
+    const PDF_IMAGE_W: i64 = 64;
+    const PDF_IMAGE_H: i64 = 48;
+
+    fn finish_pdf(
+        mut doc: lopdf::Document,
+        pages_id: lopdf::ObjectId,
+        kids: Vec<lopdf::Object>,
+    ) -> Vec<u8> {
+        let count = kids.len() as i64;
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => count,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save in-memory PDF");
+        bytes
+    }
+
+    /// A PDF whose every page is one unfiltered 64x48 `DeviceGray` image: a
+    /// white page with a black block, small enough to recognize quickly.
+    fn image_pdf(pages: usize) -> Vec<u8> {
+        let mut grey = vec![255u8; (PDF_IMAGE_W * PDF_IMAGE_H) as usize];
+        for y in 10..20 {
+            for x in 8..28 {
+                grey[(y * PDF_IMAGE_W + x) as usize] = 0;
+            }
+        }
+        let mut doc = lopdf::Document::new();
+        let pages_id = doc.new_object_id();
+        let mut kids = Vec::new();
+        for _ in 0..pages {
+            let image_id = doc.add_object(lopdf::Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => PDF_IMAGE_W,
+                    "Height" => PDF_IMAGE_H,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                },
+                grey.clone(),
+            ));
+            let resources_id = doc.add_object(dictionary! {
+                "XObject" => dictionary! { "Im0" => image_id },
+            });
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Resources" => resources_id,
+                "MediaBox" => vec![0.into(), 0.into(), PDF_IMAGE_W.into(), PDF_IMAGE_H.into()],
+            });
+            kids.push(page_id.into());
+        }
+        finish_pdf(doc, pages_id, kids)
+    }
+
+    /// A one-page born-digital PDF: `text` drawn with a standard font, no image.
+    fn text_pdf(text: &str) -> Vec<u8> {
+        use lopdf::content::{Content, Operation};
+        let mut doc = lopdf::Document::new();
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 24.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new("Tj", vec![lopdf::Object::string_literal(text)]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(lopdf::Stream::new(
+            dictionary! {},
+            content.encode().expect("encode content"),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        finish_pdf(doc, pages_id, vec![page_id.into()])
+    }
+
+    /// A PDF of `pages` empty pages.
+    fn blank_pdf(pages: usize) -> Vec<u8> {
+        let mut doc = lopdf::Document::new();
+        let pages_id = doc.new_object_id();
+        let kids = (0..pages)
+            .map(|_| {
+                doc.add_object(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                })
+                .into()
+            })
+            .collect();
+        finish_pdf(doc, pages_id, kids)
+    }
+
+    /// A two-page scanned PDF uploaded through the real route: stored with its
+    /// page count and `application/pdf`, served back byte for byte, previewed
+    /// from its first page's image, and rebuilt as a two-page archive PDF.
+    /// Disable: leave `into_bytes` on `application/octet-stream`, or build the
+    /// archive PDF from `ir.pages[0]` only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scanned_pdf_upload_is_stored_previewed_and_rebuilt_per_page() {
+        let h = harness().await;
+        let pdf = image_pdf(2);
+        let (status, location, body) = send(&h, upload_req(&pdf, None)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "upload refused: {body}");
+        let hash = location
+            .and_then(|l| l.strip_prefix("/documents/").map(str::to_string))
+            .expect("redirect to the new document");
+
+        let row = h.state.store.get(&hash).await.expect("get").expect("row");
+        assert_eq!(row.page_count, 2);
+        assert_eq!(row.mime, "application/pdf");
+
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(&format!("src=\"/documents/{hash}/preview\"")));
+
+        let (status, headers, body) =
+            send_raw(&h, get_req(&format!("/documents/{hash}/original"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/pdf");
+        assert!(body == pdf, "the original differs from the upload");
+
+        let (status, headers, body) =
+            send_raw(&h, get_req(&format!("/documents/{hash}/preview"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert!(body.starts_with(b"\x89PNG"), "the preview is not a PNG");
+
+        let (status, _, archive) =
+            send_raw(&h, get_req(&format!("/documents/{hash}/archive.pdf"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(archive.starts_with(b"%PDF-"));
+        let rebuilt = lopdf::Document::load_mem(&archive).expect("reload archive pdf");
+        assert_eq!(rebuilt.get_pages().len(), 2);
+        // Rebuilt at 300 dpi, a 64 px page is about 15 pt wide; the original
+        // page is 64 pt wide, so a pass-through would fail this.
+        let (width_pt, _) = tesseract_ocr_pdf::page_media_box_points(&archive, 1)
+            .expect("rebuilt page has a media box");
+        assert!(
+            width_pt < 30.0,
+            "a PDF whose pages all have images is rebuilt, not passed through ({width_pt} pt)"
+        );
+    }
+
+    /// A born-digital PDF keeps its text layer as the document text, has no
+    /// preview (the route says 422 and the page shows a note instead of a
+    /// broken image), and its archive PDF is the original with its text.
+    /// Disable: drop the `preview_available` branch in `document.html`, or
+    /// rebuild the archive PDF without checking that every page has an image.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_born_digital_pdf_uses_its_text_and_has_no_preview() {
+        let h = harness().await;
+        let pdf = text_pdf("Hello archive invoice 42");
+        let outcome = ingest(
+            &h.state,
+            pdf.clone(),
+            Some("digital.pdf".into()),
+            "application/pdf",
+        )
+        .await
+        .expect("ingest");
+        let IngestOutcome::Stored {
+            hash_hex: hash,
+            page_count,
+            ..
+        } = outcome
+        else {
+            panic!("must be stored, got {outcome:?}");
+        };
+        assert_eq!(page_count, 1);
+        let row = h.state.store.get(&hash).await.expect("get").expect("row");
+        let text = tesseract_paperless::render::plain_text(&row.doc_ir().expect("ir"));
+        assert!(text.contains("invoice"), "text layer lost: {text:?}");
+
+        let (status, _, _) = send_raw(&h, get_req(&format!("/documents/{hash}/preview"))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("preview-missing"), "no note on the page");
+        assert!(
+            !page.contains(&format!("src=\"/documents/{hash}/preview\"")),
+            "the page links a preview the route refuses"
+        );
+
+        let (status, _, archive) =
+            send_raw(&h, get_req(&format!("/documents/{hash}/archive.pdf"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(archive.starts_with(b"%PDF-"));
+        assert_eq!(
+            lopdf::Document::load_mem(&archive)
+                .expect("reload")
+                .get_pages()
+                .len(),
+            1
+        );
+        let layer = tesseract_ocr_pdf::extract_text_layer(&archive).expect("text layer");
+        assert!(
+            layer[0].as_deref().is_some_and(|t| t.contains("invoice")),
+            "the original's text did not survive: {layer:?}"
+        );
+    }
+
+    /// A PDF over the page limit is refused, with a message that names the
+    /// limit, before anything is stored.
+    /// Disable: remove the `MAX_PDF_PAGES` check in `recognize_pdf`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pdf_over_the_page_limit_is_refused_and_nothing_is_stored() {
+        let h = harness().await;
+        let pdf = blank_pdf(crate::ingest::MAX_PDF_PAGES + 1);
+        match ingest(&h.state, pdf.clone(), None, "application/pdf").await {
+            Err(IngestError::TooManyPages { pages, max }) => {
+                assert_eq!(pages, crate::ingest::MAX_PDF_PAGES + 1);
+                assert_eq!(max, crate::ingest::MAX_PDF_PAGES);
+            }
+            other => panic!("expected TooManyPages, got {other:?}"),
+        }
+        let (_, _, body) = send(&h, upload_req(&pdf, None)).await;
+        assert!(
+            body.contains(&format!("at most {} pages", crate::ingest::MAX_PDF_PAGES)),
+            "the upload page does not explain the refusal"
+        );
+        assert_eq!(h.state.store.count().await.expect("count"), 0);
+        assert_eq!(blob_files(&h), 0);
+    }
+
+    /// Only the exact `application/pdf` joins the plain image types.
+    #[test]
+    fn download_mime_passes_pdf_through_exactly() {
+        assert_eq!(download_mime("application/pdf"), "application/pdf");
+        for other in [
+            "application/pdf; x=y",
+            "Application/PDF",
+            "application/pdfx",
+        ] {
+            assert_eq!(download_mime(other), "application/octet-stream", "{other}");
+        }
     }
 }

@@ -300,7 +300,11 @@
   </section>
   <aside class="pane pane-preview">
   {% if has_original %}
+  {% if preview_available %}
   <p class="preview-box"><img src="/documents/{{ hash_hex }}/preview" alt="{{ self.t("Preview of the original") }}" class="preview" loading="lazy"></p>
+  {% else %}
+  <p class="note preview-missing">{{ self.t("This PDF has no page image to preview.") }}</p>
+  {% endif %}
   <p class="archive-pdf"><a href="/documents/{{ hash_hex }}/archive.pdf" target="_blank" rel="noopener">{{ self.t("Open archive PDF") }}</a> &middot; <a href="/documents/{{ hash_hex }}/archive.pdf?download=1">{{ self.t("Download archive PDF") }}</a></p>
   {% endif %}
   <p class="original">{% if has_original %}<a href="/documents/{{ hash_hex }}/original" download>{{ self.t("Download original") }}</a>{% else %}<span class="note">{{ self.t("The original is not available: this document was stored before originals were kept. Upload the same file again to attach it.") }}</span>{% endif %}</p>
