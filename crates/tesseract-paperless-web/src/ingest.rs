@@ -339,6 +339,16 @@ pub async fn ingest_for_customer(
         .await
         .map_err(|e| IngestError::Task(e.to_string()))?
         .map_err(IngestError::Blob)?;
+    // The hash has no document row, so any metadata still keyed by it is an
+    // orphan a failed delete or an earlier failed attempt left: assignments,
+    // review flag, details (title, created day, ASN). The new document must not
+    // inherit them, and a leftover ASN must not stay reserved.
+    state
+        .store
+        .meta()
+        .forget_document(&hex)
+        .await
+        .map_err(IngestError::Store)?;
     // Before the row: a failure here stores nothing visible, and a crash
     // between the two leaves an orphan customer row the next start removes.
     // Written even without a customer: `None` clears an orphan a failed

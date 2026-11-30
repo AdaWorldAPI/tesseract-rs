@@ -20,7 +20,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, MetaError, MetaKind, Source,
+    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, Source, MAX_TITLE_CHARS,
 };
 use tesseract_paperless::auto_match::Cue;
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
@@ -136,6 +136,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/accept", post(document_accept))
         .route("/documents/:hash/review", post(document_review))
         .route("/documents/:hash/customer", post(document_customer))
+        .route("/documents/:hash/details", post(document_details))
+        .route("/asn/:n", get(asn_redirect))
         .route(
             "/api/v1/customers/:code/documents",
             get(crate::api::customer_documents),
@@ -612,6 +614,9 @@ struct ActiveTag {
 struct PreviewView {
     hash_hex: String,
     filename: String,
+    /// Whether the original is kept: without it there is no preview image and
+    /// no archive PDF, only the document page.
+    has_original: bool,
 }
 
 /// What the document list's filter bar and preview pane render: the options
@@ -635,6 +640,8 @@ struct FilterView {
     filter_query: String,
     /// Whether any filter (not the sort order, not the search) is set.
     filtered: bool,
+    /// The same search and order with every filter cleared.
+    reset_href: String,
     preview: Option<PreviewView>,
 }
 
@@ -1012,6 +1019,13 @@ impl FilterView {
             sort: f.sort.map_or("", SortOrder::as_str),
             filter_query: filter_query(query, f),
             filtered: f.is_active(),
+            reset_href: documents_href(
+                query,
+                &ListFilter {
+                    sort: f.sort,
+                    ..ListFilter::default()
+                },
+            ),
             preview: None,
         }
     }
@@ -1030,6 +1044,29 @@ fn documents_error(query: String, filters: FilterView, message: String) -> Html<
         error: Some(message),
         filters,
     })
+}
+
+/// Show each document's title where the list shows its filename: the row's
+/// `filename` is replaced by the title when one is set. Done once per request
+/// on the rows the caller may see, before sorting, so the title orders and
+/// displays exactly as a filename does (the sort is by title-or-filename).
+fn overlay_titles(rows: &mut [DocumentRow], details: &[DetailsRow]) {
+    let titles: HashMap<&str, &str> = details
+        .iter()
+        .filter_map(|d| {
+            d.title
+                .as_deref()
+                .map(|t| (d.content_sha256_hex.as_str(), t))
+        })
+        .collect();
+    if titles.is_empty() {
+        return;
+    }
+    for r in rows.iter_mut() {
+        if let Some(t) = titles.get(r.content_sha256_hex.as_str()) {
+            r.filename = Some((*t).to_string());
+        }
+    }
 }
 
 /// Every archived document the scope may see, newest first.
@@ -1051,7 +1088,12 @@ async fn documents(
     caller: Option<Extension<Caller>>,
     Query(q): Query<DocumentsQuery>,
 ) -> Html<String> {
-    let query = q.q.clone().unwrap_or_default();
+    // Trimmed once: a whitespace-only search is no search, everywhere below.
+    let query =
+        q.q.as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
     let scope = scope_of(&state, caller.as_ref());
     let (filter, problems) = ListFilter::from_query(&q);
     let problem = (!problems.is_empty()).then(|| problems.join("; "));
@@ -1077,10 +1119,15 @@ async fn documents(
     };
     // The whole table is read and the scope applied before anything is cut, so
     // a scoped caller's list and count are exactly their own documents.
-    let rows = match visible_rows(&state, &scope).await {
+    let mut rows = match visible_rows(&state, &scope).await {
         Ok(r) => r,
         Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
     };
+    // One read of the details table for the whole page, never one per row.
+    match state.store.meta().all_details().await {
+        Ok(details) => overlay_titles(&mut rows, &details),
+        Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
+    }
 
     let mut hits = None;
     let selected = if query.trim().is_empty() {
@@ -1137,6 +1184,8 @@ async fn documents(
         .as_deref()
         .and_then(|h| selected.iter().find(|r| r.content_sha256_hex == h))
         .map(|r| PreviewView {
+            has_original: ContentSha256::from_hex(&r.content_sha256_hex)
+                .is_some_and(|k| state.blobs.contains(&k)),
             hash_hex: r.content_sha256_hex.clone(),
             filename: r
                 .filename
@@ -1283,6 +1332,14 @@ fn flatten_regions(ir: &DocIr, out: &mut Vec<RegionView>) {
 struct DocumentDetailTemplate {
     hash_hex: String,
     filename: String,
+    /// The title; empty when none is set (the heading then shows the filename).
+    title: String,
+    /// The created day, `YYYY-MM-DD`; empty when none is set.
+    created_day: String,
+    /// The archive serial number as text; empty when none is set.
+    asn: String,
+    /// The next free ASN, offered beside the field.
+    next_asn: Option<u32>,
     mime: String,
     source: String,
     page_count: u16,
@@ -1470,6 +1527,10 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
     DocumentDetailTemplate {
         hash_hex: hash_hex.to_string(),
         filename: String::new(),
+        title: String::new(),
+        created_day: String::new(),
+        asn: String::new(),
+        next_asn: None,
         mime: String::new(),
         source: String::new(),
         page_count: 0,
@@ -1572,6 +1633,15 @@ async fn document_detail_page(
             ))
         }
     };
+    let (details, next_asn) = match (meta.details_of(&hash).await, meta.next_asn().await) {
+        (Ok(d), Ok(n)) => (d, n),
+        (Err(e), _) | (_, Err(e)) => {
+            return render(&not_found_detail(
+                &hash,
+                format!("archive metadata read failed: {e}"),
+            ))
+        }
+    };
     let (suggestions, suggestions_note) = suggestions_for(state, &row, &assigns);
     let has_original =
         ContentSha256::from_hex(&row.content_sha256_hex).is_some_and(|k| state.blobs.contains(&k));
@@ -1583,6 +1653,20 @@ async fn document_detail_page(
         suggestions_note,
         hash_hex: row.content_sha256_hex,
         filename: row.filename.unwrap_or_else(|| "(untitled)".to_string()),
+        title: details
+            .as_ref()
+            .and_then(|d| d.title.clone())
+            .unwrap_or_default(),
+        created_day: details
+            .as_ref()
+            .and_then(|d| d.created_day.clone())
+            .unwrap_or_default(),
+        asn: details
+            .as_ref()
+            .and_then(|d| d.asn)
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        next_asn,
         mime: row.mime,
         source: row.source,
         page_count: row.page_count,
@@ -1645,7 +1729,11 @@ async fn load_original(
     let Some(key) = ContentSha256::from_hex(hash) else {
         return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
     };
-    require_visible(state, &scope_of(state, caller), hash).await?;
+    // Under the hash lock, so the row and original that are served belong to
+    // the document whose visibility was checked: a delete and re-upload of the
+    // same bytes for another customer cannot slip in between. The lock is
+    // released with this function, before any conversion or rendering.
+    let held = lock_visible(state, &scope_of(state, caller), hash).await?;
     let row = match state.store.get(hash).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "no document with this hash")),
@@ -1657,7 +1745,12 @@ async fn load_original(
         }
     };
     let st = state.clone();
-    let read = match tokio::task::spawn_blocking(move || st.blobs.get(&key)).await {
+    let read = match tokio::task::spawn_blocking(move || {
+        let _held = held;
+        st.blobs.get(&key)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             return Err(fail(
@@ -2106,9 +2199,9 @@ fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
 
 fn meta_fail(e: &MetaError) -> Response {
     let status = match e {
-        MetaError::NameTaken { .. } => StatusCode::CONFLICT,
+        MetaError::NameTaken { .. } | MetaError::AsnTaken { .. } => StatusCode::CONFLICT,
         MetaError::UnknownDefinition { .. } => StatusCode::NOT_FOUND,
-        MetaError::InvalidCustomer => StatusCode::BAD_REQUEST,
+        MetaError::InvalidCustomer | MetaError::InvalidDetails(_) => StatusCode::BAD_REQUEST,
         MetaError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     fail(status, e.to_string())
@@ -2326,6 +2419,99 @@ async fn document_customer(
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
 
+#[derive(serde::Deserialize)]
+struct DetailsForm {
+    /// The title; empty clears it.
+    #[serde(default)]
+    title: String,
+    /// The created day, `YYYY-MM-DD`; empty clears it.
+    #[serde(default)]
+    created: String,
+    /// The archive serial number; empty clears it.
+    #[serde(default)]
+    asn: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+/// Set a document's title, created day and archive serial number together (the
+/// paperless-ngx Details tab). The caller must see the document, checked under
+/// the hash lock before the input is looked at, so an out-of-scope document is
+/// the same 404 whatever the form says. An ASN another document holds is a 409
+/// that names the number and nothing else about the holder.
+async fn document_details(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+    Form(f): Form<DetailsForm>,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let title = f.title.trim();
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("a title is at most {MAX_TITLE_CHARS} characters"),
+        ));
+    }
+    let created = Some(f.created.trim()).filter(|c| !c.is_empty());
+    if let Some(c) = created {
+        if day_start_ms(c).is_none() {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!("{c:?} is not a date (use YYYY-MM-DD)"),
+            ));
+        }
+    }
+    let asn = match Some(f.asn.trim()).filter(|a| !a.is_empty()) {
+        None => None,
+        Some(a) => match a.parse::<u32>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "the archive serial number must be a positive whole number",
+                ))
+            }
+        },
+    };
+    state
+        .store
+        .meta()
+        .set_details(&hash, Some(title), created, asn, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+/// `/asn/:n`: the document holding that archive serial number. A number nobody
+/// holds, one that is not a number, and one held by a document the caller may
+/// not see are the same 404.
+async fn asn_redirect(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(n): Path<String>,
+) -> Response {
+    let not_found = || fail(StatusCode::NOT_FOUND, "no document with this hash");
+    let Some(asn) = n.parse::<u32>().ok().filter(|&n| n > 0) else {
+        return not_found();
+    };
+    let hash = match state.store.meta().hash_for_asn(asn).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return not_found(),
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("archive read failed: {e}"),
+            )
+        }
+    };
+    if let Err(refused) = require_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await {
+        return refused;
+    }
+    Redirect::to(&format!("/documents/{hash}")).into_response()
+}
+
 // ---- inbox and dashboard ---------------------------------------------------
 
 /// Every archived document not marked reviewed, newest first. Reads the whole
@@ -2405,7 +2591,12 @@ async fn inbox(
     Query(q): Query<InboxQuery>,
 ) -> Html<String> {
     match unreviewed_rows(&state, &scope_of(&state, caller.as_ref())).await {
-        Ok(rows) => {
+        Ok(mut rows) => {
+            // Display only: a failed read leaves the filenames in place.
+            match state.store.meta().all_details().await {
+                Ok(details) => overlay_titles(&mut rows, &details),
+                Err(e) => eprintln!("inbox: details read failed: {e} (filenames shown)"),
+            }
             let pager = Pager::for_total(rows.len(), q.page);
             let page = pager.page;
             render(&DocumentsTemplate {
@@ -3375,6 +3566,35 @@ mod tests {
             None,
             "the new document inherited a customer it was not uploaded for"
         );
+    }
+
+    /// Details, assignments and a review flag left by a failed delete are not
+    /// inherited by a later upload of the same bytes, and the leftover ASN is
+    /// free again. Disable: drop the `forget_document` call in ingest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_upload_does_not_inherit_orphan_details() {
+        let h = harness().await;
+        let bytes = page_bytes();
+        let hash = format!("{:?}", ContentSha256::of(&bytes));
+        let meta = h.state.store.meta();
+        meta.set_details(&hash, Some("Alt"), Some("2020-01-01"), Some(77), 1)
+            .await
+            .expect("orphan details");
+        meta.mark_reviewed(&hash, 1).await.expect("orphan review");
+        assert!(
+            meta.details_of(&hash).await.expect("d").is_some(),
+            "the orphan must exist, or this test measures nothing"
+        );
+        let outcome = ingest(&h.state, bytes, None, "image/x-portable-graymap")
+            .await
+            .expect("ingest");
+        assert!(
+            matches!(outcome, IngestOutcome::Stored { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(meta.details_of(&hash).await.expect("d"), None);
+        assert_eq!(meta.hash_for_asn(77).await.expect("asn"), None, "ASN freed");
+        assert!(!meta.is_reviewed(&hash).await.expect("r"));
     }
 
     /// Slice B: an original survives a restart. A new `AppState` over the same
@@ -5146,6 +5366,13 @@ mod tests {
         let h = harness().await;
         let a = seed(&h, b"duo-a").await;
         let b = seed(&h, b"duo-b").await;
+        // Both keep their original, so the pane can show a preview image.
+        for name in [&b"duo-a"[..], &b"duo-b"[..]] {
+            h.state
+                .blobs
+                .put(&ContentSha256::of(name), name)
+                .expect("original");
+        }
         let stadtwerke = h
             .state
             .store
@@ -5203,6 +5430,23 @@ mod tests {
         )));
     }
 
+    /// A listed document without a kept original gets a note in the preview
+    /// pane, not a broken image or a dead archive-PDF link, and keeps its link
+    /// to the document page. Disable: drop the `has_original` branch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_preview_pane_says_when_no_original_is_kept() {
+        let h = harness().await;
+        let hash = seed(&h, b"no original").await;
+        let (_, _, body) = send(&h, get_req(&format!("/documents?preview={hash}"))).await;
+        assert!(!body.contains("<img class=\"preview\""), "{body}");
+        assert!(!body.contains(&format!("/documents/{hash}/archive.pdf")));
+        assert!(body.contains(&format!("<a href=\"/documents/{hash}\">")));
+        assert!(
+            body.contains("Laden Sie dieselbe Datei erneut hoch"),
+            "{body}"
+        );
+    }
+
     /// Another customer's document opens no preview for a scoped caller, even
     /// by its hash; an unrestricted caller still gets it.
     /// Disable: look the preview hash up in the unscoped rows.
@@ -5210,6 +5454,10 @@ mod tests {
     async fn a_foreign_hash_opens_no_preview() {
         let h = harness_with(Some(POLICY)).await;
         let (k01, k02, _) = three_customers(&h).await;
+        h.state
+            .blobs
+            .put(&ContentSha256::of(b"k02 document"), b"k02 document")
+            .expect("original");
         let (_, _, body) = send(
             &h,
             as_role(
@@ -6465,5 +6713,249 @@ mod tests {
             page.contains("📁") || page.contains("📂"),
             "folders are shown as folders"
         );
+    }
+
+    // ---- details: title, created day, archive serial number ----------------
+
+    /// Saving the details shows them on the document page: the title is the
+    /// heading, the day and number fill their fields, and the next free number
+    /// is offered.
+    /// Disable: make `document_details` skip `set_details`, or drop the title
+    /// from the template's heading.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_details_are_shown_on_the_document_page() {
+        let h = harness().await;
+        let hash = seed(&h, b"details page").await;
+        let (status, loc, _) = send(
+            &h,
+            post_form(
+                &format!("/documents/{hash}/details"),
+                "title=Stromrechnung+2024&created=2024-02-29&asn=42",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(format!("/documents/{hash}").as_str()));
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("<h1>Stromrechnung 2024</h1>"), "{page}");
+        assert!(page.contains("name=\"created\" type=\"date\" value=\"2024-02-29\""));
+        assert!(page.contains("pattern=\"[0-9]*\" value=\"42\""));
+        assert!(page.contains("data-next-asn=\"43\""), "next free is 43");
+        // An untitled document keeps its filename as the heading.
+        let other = seed(&h, b"details page other").await;
+        let (_, _, page) = send(&h, get_req(&format!("/documents/{other}"))).await;
+        assert!(page.contains("<h1>doc.png</h1>"));
+        assert!(page.contains("data-next-asn=\"43\""));
+    }
+
+    /// The highest possible ASN leaves no next free number; every document
+    /// page still renders, without the hint. Disable: fail the page when
+    /// `next_asn` has no number.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_highest_asn_does_not_break_document_pages() {
+        let h = harness().await;
+        let top = seed(&h, b"asn top").await;
+        let other = seed(&h, b"asn other").await;
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/documents/{top}/details"),
+                &format!("asn={}", u32::MAX),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{other}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("name=\"asn\""), "the details form is there");
+        assert!(!page.contains("data-next-asn"), "no next free number");
+    }
+
+    /// An ASN another document holds is refused with a 409 that names the
+    /// number; the holder keeps it and the refused document stores nothing.
+    /// Disable: drop the holder check in `MetaStore::set_details`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_asn_conflict_is_refused_and_the_first_document_keeps_it() {
+        let h = harness().await;
+        let first = seed(&h, b"asn first").await;
+        let second = seed(&h, b"asn second").await;
+        let (status, _, _) = send(
+            &h,
+            post_form(&format!("/documents/{first}/details"), "title=A&asn=7"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, body) = send(
+            &h,
+            post_form(&format!("/documents/{second}/details"), "title=B&asn=7"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("serial number 7 is already taken"), "{body}");
+        assert!(!body.contains(&first), "the holder is not named");
+        let meta = h.state.store.meta();
+        assert_eq!(meta.details_of(&second).await.expect("of"), None);
+        assert_eq!(
+            meta.hash_for_asn(7).await.expect("asn").as_deref(),
+            Some(first.as_str())
+        );
+    }
+
+    /// Invalid input is a 400 and changes nothing: a day the calendar does not
+    /// have, a number that is not positive, a title over the limit. Blank
+    /// fields clear what was stored.
+    /// Disable: drop one of the three checks in `document_details`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_details_change_nothing_and_blank_fields_clear() {
+        let h = harness().await;
+        let hash = seed(&h, b"details invalid").await;
+        let uri = format!("/documents/{hash}/details");
+        let (status, _, _) = send(&h, post_form(&uri, "title=Keep&created=2024-01-31&asn=3")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let long = "x".repeat(MAX_TITLE_CHARS + 1);
+        for body in [
+            "title=T&created=2024-02-30".to_string(),
+            "title=T&created=29.02.2024".to_string(),
+            "title=T&asn=0".to_string(),
+            "title=T&asn=abc".to_string(),
+            "title=T&asn=-1".to_string(),
+            format!("title={long}"),
+        ] {
+            let (status, _, _) = send(&h, post_form(&uri, &body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let row = h
+            .state
+            .store
+            .meta()
+            .details_of(&hash)
+            .await
+            .expect("of")
+            .expect("row");
+        assert_eq!(
+            (row.title.as_deref(), row.created_day.as_deref(), row.asn),
+            (Some("Keep"), Some("2024-01-31"), Some(3)),
+            "a refused request changed the stored details"
+        );
+        let (status, _, _) = send(&h, post_form(&uri, "title=&created=&asn=")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            h.state.store.meta().details_of(&hash).await.expect("of"),
+            None
+        );
+    }
+
+    /// `/asn/N` redirects to the document holding the number; a number nobody
+    /// holds, zero and a non-number are 404.
+    /// Disable: look the number up in the wrong column, or redirect to a fixed
+    /// document.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn asn_redirects_to_the_right_document() {
+        let h = harness().await;
+        let a = seed(&h, b"asn a").await;
+        let b = seed(&h, b"asn b").await;
+        for (hash, n) in [(&a, 9), (&b, 10)] {
+            h.state
+                .store
+                .meta()
+                .set_details(hash, None, None, Some(n), 1)
+                .await
+                .expect("set");
+        }
+        for (n, want) in [("9", &a), ("10", &b)] {
+            let (status, loc, _) = send(&h, get_req(&format!("/asn/{n}"))).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{n}");
+            assert_eq!(
+                loc.as_deref(),
+                Some(format!("/documents/{want}").as_str()),
+                "{n}"
+            );
+        }
+        for n in ["11", "0", "abc", "-1"] {
+            let (status, _, _) = send(&h, get_req(&format!("/asn/{n}"))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{n}");
+        }
+    }
+
+    /// Under a customer policy another customer's ASN is the same 404 as one
+    /// nobody holds, and its details cannot be written; the caller's own and an
+    /// admin's lookups redirect.
+    /// Disable: skip `require_visible` in `asn_redirect`, or `lock_visible` in
+    /// `document_details`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_customers_asn_is_not_found() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, _) = three_customers(&h).await;
+        let meta = h.state.store.meta();
+        meta.set_details(&k01, None, None, Some(4), 1)
+            .await
+            .expect("k01");
+        meta.set_details(&k02, None, None, Some(5), 1)
+            .await
+            .expect("k02");
+        let (foreign, _, _) = send(&h, as_role(get_req("/asn/5"), "paperless.k01")).await;
+        let (unheld, _, _) = send(&h, as_role(get_req("/asn/99"), "paperless.k01")).await;
+        assert_eq!(foreign, StatusCode::NOT_FOUND);
+        assert_eq!(foreign, unheld, "a foreign number looks like an unheld one");
+        let (status, loc, _) = send(&h, as_role(get_req("/asn/4"), "paperless.k01")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(format!("/documents/{k01}").as_str()));
+        let (status, loc, _) = send(&h, as_role(get_req("/asn/5"), "paperless.admin")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(format!("/documents/{k02}").as_str()));
+        // Writing another customer's details is a 404 and changes nothing.
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(&format!("/documents/{k02}/details"), "title=Hijack&asn=6"),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let row = meta.details_of(&k02).await.expect("of").expect("row");
+        assert_eq!((row.title, row.asn), (None, Some(5)));
+    }
+
+    /// The list shows a title where it showed the filename, and the title
+    /// sorts: "title_asc" orders by title-or-filename, case-insensitively.
+    /// Disable: drop `overlay_titles` from `documents` (the filename shows and
+    /// sorts), or sort by the stored filename only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_shows_and_sorts_by_title() {
+        let h = harness().await;
+        let zulu = seed(&h, b"list zulu").await;
+        let alpha = seed(&h, b"list alpha").await;
+        // A document with no title, named by its filename.
+        let plain = ContentSha256::of(b"list plain");
+        h.state
+            .store
+            .put(&plain, Some("Mike.png"), 90, false, &sample_ir(), 1, None)
+            .await
+            .expect("put");
+        for (hash, title) in [(&zulu, "Zulu invoice"), (&alpha, "alpha letter")] {
+            h.state
+                .store
+                .meta()
+                .set_details(hash, Some(title), None, None, 1)
+                .await
+                .expect("set");
+        }
+        let (_, _, body) = send(&h, get_req("/documents?sort=title_asc")).await;
+        assert!(!body.contains("doc.png"), "a title replaces the filename");
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
+        assert!(at("alpha letter") < at("Mike.png"), "{body}");
+        assert!(at("Mike.png") < at("Zulu invoice"));
+        let (_, _, body) = send(&h, get_req("/documents?sort=title_desc")).await;
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
+        assert!(at("Zulu invoice") < at("Mike.png"));
+        assert!(at("Mike.png") < at("alpha letter"));
     }
 }

@@ -9,6 +9,17 @@
 //! | [`ASSIGNMENTS_TABLE`] | `(document, kind, definition_id)` | content_sha256_hex, kind, definition_id, source, assigned_at_unix_ms |
 //! | [`REVIEWS_TABLE`] | reviewed document | content_sha256_hex, reviewed_at_unix_ms |
 //! | [`CUSTOMERS_TABLE`] | document with a customer | content_sha256_hex, customer_code, assigned_at_unix_ms |
+//! | [`DETAILS_TABLE`] | document with a title, created day or ASN | content_sha256_hex, title, created_day, asn, updated_ms |
+//!
+//! # Details: title, created day, archive serial number
+//!
+//! The paperless-ngx "Details" fields that are not filing definitions. All
+//! three are optional; a document whose three are all empty has no row. The
+//! created day is the date printed on the document, stored as text
+//! `YYYY-MM-DD` (a calendar day has no time zone, and the text sorts as the
+//! date does). The archive serial number (ASN) is a positive integer that is
+//! **unique across the archive**: [`MetaStore::set_details`] refuses an ASN
+//! another document holds and writes nothing ([`MetaError::AsnTaken`]).
 //!
 //! # The customer is an access fact, not a filing definition
 //!
@@ -93,6 +104,12 @@ pub const REVIEWS_TABLE: &str = "reviews";
 /// Customers table name: one row per document that has a customer.
 pub const CUSTOMERS_TABLE: &str = "customers";
 
+/// Details table name: one row per document with a title, created day or ASN.
+pub const DETAILS_TABLE: &str = "details";
+
+/// Longest title accepted, in characters (after trimming).
+pub const MAX_TITLE_CHARS: usize = 256;
+
 /// Longest customer code accepted.
 pub const MAX_CUSTOMER_CODE: usize = 32;
 
@@ -128,6 +145,10 @@ mod col {
     pub const ASSIGNED_AT: &str = "assigned_at_unix_ms";
     pub const REVIEWED_AT: &str = "reviewed_at_unix_ms";
     pub const CUSTOMER: &str = "customer_code";
+    pub const TITLE: &str = "title";
+    pub const CREATED_DAY: &str = "created_day";
+    pub const ASN: &str = "asn";
+    pub const UPDATED_AT: &str = "updated_ms";
 }
 
 /// What a definition files documents under.
@@ -250,6 +271,21 @@ pub struct ReviewRow {
     pub reviewed_at_unix_ms: i64,
 }
 
+/// One document's details, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailsRow {
+    /// Hex `content_sha256` of the document.
+    pub content_sha256_hex: String,
+    /// The title, trimmed, at most [`MAX_TITLE_CHARS`] characters.
+    pub title: Option<String>,
+    /// The day printed on the document, `YYYY-MM-DD`.
+    pub created_day: Option<String>,
+    /// The archive serial number, a positive integer unique in the archive.
+    pub asn: Option<u32>,
+    /// When the details were last written, milliseconds since the Unix epoch.
+    pub updated_ms: i64,
+}
+
 /// Every metadata row at one moment: what the S3 copy keeps and a restore
 /// writes back ([`MetaStore::export`], [`MetaStore::import`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -263,6 +299,9 @@ pub struct MetaSnapshot {
     /// Every document's customer, as `(hash, customer code)`, sorted by hash.
     /// A snapshot taken before customers existed has none.
     pub customers: Vec<(String, String)>,
+    /// Every document's title, created day and ASN, sorted by hash. A
+    /// snapshot taken before details existed has none.
+    pub details: Vec<DetailsRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -274,6 +313,8 @@ pub struct MetaReconcileReport {
     pub reviews_removed: usize,
     /// Customer rows removed.
     pub customers_removed: usize,
+    /// Details rows removed.
+    pub details_removed: usize,
 }
 
 /// Why a metadata operation failed.
@@ -297,6 +338,14 @@ pub enum MetaError {
     },
     /// A customer code [`valid_customer_code`] refuses.
     InvalidCustomer,
+    /// Another document already holds this archive serial number.
+    AsnTaken {
+        /// The contested number.
+        asn: u32,
+    },
+    /// A title, created day or ASN [`MetaStore::set_details`] refuses; the
+    /// text names the field.
+    InvalidDetails(&'static str),
 }
 
 impl core::fmt::Display for MetaError {
@@ -318,6 +367,10 @@ impl core::fmt::Display for MetaError {
                 f,
                 "a customer code is 1 to {MAX_CUSTOMER_CODE} letters, digits, '-' or '_'"
             ),
+            Self::AsnTaken { asn } => {
+                write!(f, "the archive serial number {asn} is already taken")
+            }
+            Self::InvalidDetails(what) => write!(f, "invalid {what}"),
         }
     }
 }
@@ -371,6 +424,16 @@ fn customers_schema() -> SchemaRef {
         Field::new(col::HASH, DataType::Utf8, false),
         Field::new(col::CUSTOMER, DataType::Utf8, false),
         Field::new(col::ASSIGNED_AT, DataType::Int64, false),
+    ]))
+}
+
+fn details_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(col::HASH, DataType::Utf8, false),
+        Field::new(col::TITLE, DataType::Utf8, true),
+        Field::new(col::CREATED_DAY, DataType::Utf8, true),
+        Field::new(col::ASN, DataType::UInt32, true),
+        Field::new(col::UPDATED_AT, DataType::Int64, false),
     ]))
 }
 
@@ -529,6 +592,56 @@ fn reviews_from_batches(batches: &[RecordBatch]) -> Result<Vec<ReviewRow>, Store
     Ok(out)
 }
 
+fn details_batch(d: &DetailsRow) -> Result<RecordBatch, StoreError> {
+    RecordBatch::try_new(
+        details_schema(),
+        vec![
+            Arc::new(StringArray::from(vec![d.content_sha256_hex.as_str()])),
+            Arc::new(StringArray::from(vec![d.title.as_deref()])),
+            Arc::new(StringArray::from(vec![d.created_day.as_deref()])),
+            Arc::new(UInt32Array::from(vec![d.asn])),
+            Arc::new(Int64Array::from(vec![d.updated_ms])),
+        ],
+    )
+    .map_err(|_| StoreError::Malformed("details batch assembly"))
+}
+
+fn details_from_batches(batches: &[RecordBatch]) -> Result<Vec<DetailsRow>, StoreError> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let hash = typed::<StringArray>(batch, col::HASH)?;
+        let title = typed::<StringArray>(batch, col::TITLE)?;
+        let day = typed::<StringArray>(batch, col::CREATED_DAY)?;
+        let asn = typed::<UInt32Array>(batch, col::ASN)?;
+        let at = typed::<Int64Array>(batch, col::UPDATED_AT)?;
+        for i in 0..batch.num_rows() {
+            out.push(DetailsRow {
+                content_sha256_hex: hash.value(i).to_string(),
+                title: (!title.is_null(i)).then(|| title.value(i).to_string()),
+                created_day: (!day.is_null(i)).then(|| day.value(i).to_string()),
+                asn: (!asn.is_null(i)).then(|| asn.value(i)),
+                updated_ms: at.value(i),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// `true` for the shape `YYYY-MM-DD` (digits and two dashes). Whether the day
+/// exists on the calendar is the caller's check; this only keeps a stored value
+/// from being free text.
+fn day_shape_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
 fn hashes_from_batches(batches: &[RecordBatch]) -> Result<Vec<String>, StoreError> {
     let mut out = Vec::new();
     for batch in batches {
@@ -538,12 +651,13 @@ fn hashes_from_batches(batches: &[RecordBatch]) -> Result<Vec<String>, StoreErro
     Ok(out)
 }
 
-/// Handles to the three metadata tables.
+/// Handles to the metadata tables.
 pub struct MetaStore {
     taxonomy: Table,
     assignments: Table,
     reviews: Table,
     customers: Table,
+    details: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -559,11 +673,13 @@ impl MetaStore {
         let assignments = open_or_create(db, ASSIGNMENTS_TABLE, assignments_schema()).await?;
         let reviews = open_or_create(db, REVIEWS_TABLE, reviews_schema()).await?;
         let customers = open_or_create(db, CUSTOMERS_TABLE, customers_schema()).await?;
+        let details = open_or_create(db, DETAILS_TABLE, details_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
             reviews,
             customers,
+            details,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -955,7 +1071,182 @@ impl MetaStore {
         Ok(customers_from_batches(&batches)?.into_iter().collect())
     }
 
-    /// Delete a document's assignments AND its review row. Called by
+    /// Set a document's title, created day and ASN together; each `None`
+    /// clears that field. The title is trimmed (blank clears it). When all
+    /// three end up empty the document's row is deleted rather than stored
+    /// empty. Replaces whatever was stored (`merge_insert` on the hash).
+    ///
+    /// The ASN check and the write happen under the store's write lock, so two
+    /// concurrent requests for one number cannot both succeed. Setting the ASN
+    /// a document already holds is fine.
+    ///
+    /// # Errors
+    /// [`MetaError::InvalidDetails`] for a title over [`MAX_TITLE_CHARS`], a
+    /// created day that is not shaped `YYYY-MM-DD`, or an ASN of 0;
+    /// [`MetaError::AsnTaken`] when another document holds the ASN. Nothing is
+    /// written on either. [`MetaError::Store`] on a store failure.
+    pub async fn set_details(
+        &self,
+        hash: &str,
+        title: Option<&str>,
+        created_day: Option<&str>,
+        asn: Option<u32>,
+        now_ms: i64,
+    ) -> Result<(), MetaError> {
+        let title = title.map(str::trim).filter(|t| !t.is_empty());
+        if title.is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {
+            return Err(MetaError::InvalidDetails("title"));
+        }
+        if created_day.is_some_and(|d| !day_shape_ok(d)) {
+            return Err(MetaError::InvalidDetails("created day"));
+        }
+        if asn == Some(0) {
+            return Err(MetaError::InvalidDetails("archive serial number"));
+        }
+        let _write = self.writes.lock().await;
+        if let Some(n) = asn {
+            let holder = self.hash_for_asn(n).await?;
+            if holder.is_some_and(|h| h != hash) {
+                return Err(MetaError::AsnTaken { asn: n });
+            }
+        }
+        if title.is_none() && created_day.is_none() && asn.is_none() {
+            let predicate = format!("{} = '{}'", col::HASH, sql_quote(hash));
+            self.details.delete(&predicate).await?;
+            return Ok(());
+        }
+        let row = DetailsRow {
+            content_sha256_hex: hash.to_string(),
+            title: title.map(str::to_string),
+            created_day: created_day.map(str::to_string),
+            asn,
+            updated_ms: now_ms,
+        };
+        upsert(
+            &self.details,
+            &[col::HASH],
+            details_batch(&row)?,
+            details_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A document's details, if it has any.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn details_of(&self, hash: &str) -> Result<Option<DetailsRow>, StoreError> {
+        let predicate = format!("{} = '{}'", col::HASH, sql_quote(hash));
+        let batches = collect(&self.details, Some(predicate)).await?;
+        Ok(details_from_batches(&batches)?.into_iter().next())
+    }
+
+    /// Every document's details, sorted by hash. One read, for a list page.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn all_details(&self) -> Result<Vec<DetailsRow>, StoreError> {
+        let batches = collect(&self.details, None).await?;
+        let mut rows = details_from_batches(&batches)?;
+        rows.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
+        Ok(rows)
+    }
+
+    /// The hash of the document holding this ASN, if any.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn hash_for_asn(&self, asn: u32) -> Result<Option<String>, StoreError> {
+        let predicate = format!("{} = {asn}", col::ASN);
+        let batches = collect(&self.details, Some(predicate)).await?;
+        Ok(details_from_batches(&batches)?
+            .into_iter()
+            .find(|r| r.asn == Some(asn))
+            .map(|r| r.content_sha256_hex))
+    }
+
+    /// The next free ASN to offer: the highest held plus one, or 1 for an empty
+    /// archive. A suggestion only; [`Self::set_details`] is what enforces
+    /// uniqueness.
+    ///
+    /// `None` when the highest ASN is `u32::MAX`: there is no number above it,
+    /// and a missing suggestion must not make the document page fail.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn next_asn(&self) -> Result<Option<u32>, StoreError> {
+        let max = self
+            .all_details()
+            .await?
+            .into_iter()
+            .filter_map(|r| r.asn)
+            .max();
+        Ok(match max {
+            None => Some(1),
+            Some(m) => m.checked_add(1),
+        })
+    }
+
+    /// Write details rows back, under the caller's write lock (part of
+    /// [`Self::import`]). A row whose document is not in `live_hashes` is
+    /// dropped. ASNs stay unique: a document named in the snapshot gives up the
+    /// number it held, a number held by a document the snapshot does not name
+    /// is kept by that document, and the snapshot's rows then claim their
+    /// numbers in hash order, so the outcome does not depend on the order of
+    /// the rows or on a retried import. A row that loses its number keeps its
+    /// title and day; ASN `0` is never a number. A row left with nothing is
+    /// deleted, not stored empty. Upserts, so importing twice changes nothing.
+    async fn import_details_locked(
+        &self,
+        rows: &[DetailsRow],
+        live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        let mut incoming: Vec<&DetailsRow> = rows
+            .iter()
+            .filter(|r| live_hashes.contains(&r.content_sha256_hex))
+            .collect();
+        incoming.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
+        incoming.dedup_by(|a, b| a.content_sha256_hex == b.content_sha256_hex);
+        let named: HashSet<&str> = incoming
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .collect();
+        let mut held: std::collections::HashMap<u32, String> = self
+            .all_details()
+            .await?
+            .into_iter()
+            .filter(|r| !named.contains(r.content_sha256_hex.as_str()))
+            .filter_map(|r| r.asn.map(|n| (n, r.content_sha256_hex)))
+            .collect();
+        for r in incoming {
+            let mut row = r.clone();
+            row.asn = row.asn.filter(|&n| n > 0);
+            if let Some(n) = row.asn {
+                match held.entry(n) {
+                    std::collections::hash_map::Entry::Occupied(_) => row.asn = None,
+                    std::collections::hash_map::Entry::Vacant(free) => {
+                        free.insert(row.content_sha256_hex.clone());
+                    }
+                }
+            }
+            if row.title.is_none() && row.created_day.is_none() && row.asn.is_none() {
+                let predicate = format!("{} = '{}'", col::HASH, sql_quote(&row.content_sha256_hex));
+                self.details.delete(&predicate).await?;
+                continue;
+            }
+            upsert(
+                &self.details,
+                &[col::HASH],
+                details_batch(&row)?,
+                details_schema(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete a document's assignments, review row, customer and details. Called by
     /// `LanceStore::delete` AFTER the document row is gone (spec R2a), so the
     /// worst case is an orphan, never a document with its metadata missing.
     ///
@@ -967,6 +1258,7 @@ impl MetaStore {
         self.assignments.delete(&predicate).await?;
         self.reviews.delete(&predicate).await?;
         self.customers.delete(&predicate).await?;
+        self.details.delete(&predicate).await?;
         Ok(())
     }
 
@@ -1013,11 +1305,21 @@ impl MetaStore {
 
         delete_hashes(&self.assignments, &dead_assigned).await?;
         delete_hashes(&self.reviews, &dead_reviewed).await?;
+        let detail_rows = self.all_details().await?;
+        let dead_details: HashSet<&str> = detail_rows
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        let details_removed = dead_details.len();
+
         delete_hashes(&self.customers, &dead_customers).await?;
+        delete_hashes(&self.details, &dead_details).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
             customers_removed,
+            details_removed,
         })
     }
 }
@@ -1035,11 +1337,13 @@ impl MetaStore {
         let reviews = reviews_from_batches(&collect(&self.reviews, None).await?)?;
         let mut customers = customers_from_batches(&collect(&self.customers, None).await?)?;
         customers.sort();
+        let details = self.all_details().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
             reviews,
             customers,
+            details,
         })
     }
 
@@ -1117,7 +1421,8 @@ impl MetaStore {
             .map_err(|_| StoreError::Malformed("customers batch assembly"))?;
             upsert(&self.customers, &[col::HASH], batch, customers_schema()).await?;
         }
-        Ok(())
+        self.import_details_locked(&snapshot.details, live_hashes)
+            .await
     }
 }
 
@@ -1573,7 +1878,8 @@ mod tests {
             MetaReconcileReport {
                 assignments_removed: 0,
                 reviews_removed: 0,
-                customers_removed: 0
+                customers_removed: 0,
+                details_removed: 0
             }
         );
         assert_eq!(s.all_assignments().await.expect("all").len(), 4);
@@ -1584,7 +1890,8 @@ mod tests {
             MetaReconcileReport {
                 assignments_removed: 2,
                 reviews_removed: 2,
-                customers_removed: 0
+                customers_removed: 0,
+                details_removed: 0
             }
         );
         assert!(
@@ -1820,5 +2127,267 @@ mod tests {
             None,
             "invalid code"
         );
+    }
+
+    /// Details round-trip: the title is stored trimmed, a blank title clears
+    /// it, and a set with all three empty deletes the row.
+    /// Disable: skip the trim/blank filter in `set_details`, or store the
+    /// empty row instead of deleting it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn details_round_trip_and_an_empty_set_removes_the_row() {
+        let (_d, s) = fresh().await;
+        s.set_details(
+            "h",
+            Some("  Stromrechnung  "),
+            Some("2024-02-29"),
+            Some(7),
+            5,
+        )
+        .await
+        .expect("set");
+        let row = s.details_of("h").await.expect("of").expect("row");
+        assert_eq!(
+            row,
+            DetailsRow {
+                content_sha256_hex: "h".into(),
+                title: Some("Stromrechnung".into()),
+                created_day: Some("2024-02-29".into()),
+                asn: Some(7),
+                updated_ms: 5,
+            }
+        );
+        assert_eq!(s.details_of("other").await.expect("of"), None);
+        // A blank title and no day or number: only the ASN is left.
+        s.set_details("h", Some("   "), None, Some(7), 6)
+            .await
+            .expect("blank title");
+        let row = s.details_of("h").await.expect("of").expect("row");
+        assert_eq!((row.title, row.created_day, row.asn), (None, None, Some(7)));
+        assert_eq!(
+            s.all_details().await.expect("all").len(),
+            1,
+            "no second row"
+        );
+        s.set_details("h", None, None, None, 7)
+            .await
+            .expect("clear");
+        assert_eq!(s.details_of("h").await.expect("of"), None);
+        assert_eq!(s.all_details().await.expect("all"), Vec::new());
+    }
+
+    /// An ASN another document holds is refused and nothing is written; the
+    /// holder keeps it, and setting your own ASN again is fine.
+    /// Disable: drop the holder check in `set_details`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_asn_is_unique_and_a_refused_set_writes_nothing() {
+        let (_d, s) = fresh().await;
+        assert_eq!(s.next_asn().await.expect("next"), Some(1), "empty archive");
+        s.set_details("a", Some("A"), None, Some(5), 1)
+            .await
+            .expect("a");
+        let refused = s.set_details("b", Some("B"), None, Some(5), 2).await;
+        assert!(
+            matches!(refused, Err(MetaError::AsnTaken { asn: 5 })),
+            "got {refused:?}"
+        );
+        assert_eq!(s.details_of("b").await.expect("b"), None, "nothing written");
+        assert_eq!(s.hash_for_asn(5).await.expect("asn").as_deref(), Some("a"));
+        s.set_details("a", Some("A again"), None, Some(5), 3)
+            .await
+            .expect("own asn again");
+        s.set_details("b", None, None, Some(6), 4)
+            .await
+            .expect("b 6");
+        assert_eq!(s.hash_for_asn(6).await.expect("asn").as_deref(), Some("b"));
+        assert_eq!(s.hash_for_asn(9).await.expect("asn"), None);
+        assert_eq!(s.next_asn().await.expect("next"), Some(7));
+        // A freed number can be taken by another document.
+        s.set_details("a", Some("A"), None, None, 5)
+            .await
+            .expect("free");
+        s.set_details("c", None, None, Some(5), 6)
+            .await
+            .expect("c 5");
+    }
+
+    /// A title over the limit, a malformed day and an ASN of 0 are refused
+    /// before anything is written. The limit is counted in characters.
+    /// Disable: drop one of the three checks at the top of `set_details`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_details_are_refused_before_anything_is_written() {
+        let (_d, s) = fresh().await;
+        let long = "ä".repeat(MAX_TITLE_CHARS + 1);
+        for (title, day, asn) in [
+            (Some(long.as_str()), None, None),
+            (None, Some("2024-2-29"), None),
+            (None, Some("29.02.2024"), None),
+            (None, Some("2024-02-29'"), None),
+            (None, None, Some(0)),
+        ] {
+            let r = s.set_details("h", title, day, asn, 1).await;
+            assert!(
+                matches!(r, Err(MetaError::InvalidDetails(_))),
+                "{title:?} {day:?} {asn:?}: {r:?}"
+            );
+        }
+        assert_eq!(s.all_details().await.expect("all"), Vec::new());
+        let fits = "ä".repeat(MAX_TITLE_CHARS);
+        s.set_details("h", Some(&fits), None, None, 1)
+            .await
+            .expect("exactly the limit is fine");
+    }
+
+    /// Forgetting a document removes its details, and only its details.
+    /// Disable: drop the details delete from `forget_document`, or its hash
+    /// predicate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_document_removes_its_details_only() {
+        let (_d, s) = fresh().await;
+        s.set_details("gone", Some("G"), None, Some(1), 1)
+            .await
+            .expect("gone");
+        s.set_details("kept", Some("K"), None, Some(2), 1)
+            .await
+            .expect("kept");
+        s.forget_document("gone").await.expect("forget");
+        assert_eq!(s.details_of("gone").await.expect("of"), None);
+        assert_eq!(s.hash_for_asn(1).await.expect("asn"), None, "ASN freed");
+        assert!(s.details_of("kept").await.expect("of").is_some());
+    }
+
+    /// Reconcile sweeps details of dead documents and counts them; with every
+    /// document live it removes nothing.
+    /// Disable: drop the details sweep from `reconcile`, or sweep live hashes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_removes_orphan_details() {
+        let (_d, s) = fresh().await;
+        for (h, n) in [("live", 1), ("dead", 2)] {
+            s.set_details(h, Some("T"), None, Some(n), 1)
+                .await
+                .expect("set");
+        }
+        let none = s
+            .reconcile(&set(&["live", "dead"]))
+            .await
+            .expect("all live");
+        assert_eq!(none.details_removed, 0);
+        assert_eq!(s.all_details().await.expect("all").len(), 2);
+        let report = s.reconcile(&set(&["live"])).await.expect("reconcile");
+        assert_eq!(report.details_removed, 1);
+        assert_eq!(s.details_of("dead").await.expect("of"), None);
+        assert!(s.details_of("live").await.expect("of").is_some());
+    }
+
+    /// A restore brings details back for live documents, drops dead ones, and
+    /// never lets a restore put one ASN on two documents (the later row keeps
+    /// its title and day but loses the number).
+    /// Disable: drop the live filter or the ASN-conflict clearing in
+    /// `import_details_locked`, or its call from `import`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn details_survive_export_and_import_with_asns_unique() {
+        let (_a, src) = fresh().await;
+        src.set_details("h1", Some("One"), Some("2024-01-02"), Some(10), 1)
+            .await
+            .expect("h1");
+        src.set_details("h2", Some("Two"), None, Some(11), 1)
+            .await
+            .expect("h2");
+        src.set_details("gone", Some("Gone"), None, None, 1)
+            .await
+            .expect("gone");
+        let mut snapshot = src.export().await.expect("export");
+        assert_eq!(snapshot.details.len(), 3);
+        // A hand-edited snapshot that gives h3 the number h1 holds.
+        snapshot.details.push(DetailsRow {
+            content_sha256_hex: "h3".into(),
+            title: Some("Three".into()),
+            created_day: None,
+            asn: Some(10),
+            updated_ms: 2,
+        });
+        let (_b, dst) = fresh().await;
+        let live = set(&["h1", "h2", "h3"]);
+        dst.import(&snapshot, &live).await.expect("import");
+        dst.import(&snapshot, &live).await.expect("again");
+        assert_eq!(dst.all_details().await.expect("all").len(), 3, "idempotent");
+        assert_eq!(
+            dst.details_of("h1")
+                .await
+                .expect("h1")
+                .expect("row")
+                .created_day,
+            Some("2024-01-02".to_string())
+        );
+        assert_eq!(
+            dst.hash_for_asn(10).await.expect("asn").as_deref(),
+            Some("h1")
+        );
+        let h3 = dst.details_of("h3").await.expect("h3").expect("row");
+        assert_eq!((h3.title.as_deref(), h3.asn), (Some("Three"), None));
+        assert_eq!(
+            dst.details_of("gone").await.expect("gone"),
+            None,
+            "not live"
+        );
+    }
+
+    /// A restore swaps two documents' numbers whatever the row order, never
+    /// keeps ASN 0, and stores no empty row. Disable: keep the documents named
+    /// in the snapshot in `held`, drop the zero filter, or upsert empty rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restore_moves_asns_independent_of_row_order() {
+        for reversed in [false, true] {
+            let (_d, s) = fresh().await;
+            s.set_details("a", None, None, Some(5), 1).await.expect("a");
+            let mut snapshot = s.export().await.expect("export");
+            let row = |hash: &str, asn: Option<u32>| DetailsRow {
+                content_sha256_hex: hash.into(),
+                title: None,
+                created_day: None,
+                asn,
+                updated_ms: 2,
+            };
+            snapshot.details = vec![row("a", Some(6)), row("b", Some(5)), row("c", Some(0))];
+            if reversed {
+                snapshot.details.reverse();
+            }
+            s.import(&snapshot, &set(&["a", "b", "c"]))
+                .await
+                .expect("import");
+            assert_eq!(
+                s.hash_for_asn(5).await.expect("5").as_deref(),
+                Some("b"),
+                "{reversed}"
+            );
+            assert_eq!(
+                s.hash_for_asn(6).await.expect("6").as_deref(),
+                Some("a"),
+                "{reversed}"
+            );
+            assert_eq!(s.details_of("c").await.expect("c"), None, "{reversed}");
+        }
+    }
+
+    /// The details table is opened, not recreated, on a reopen.
+    /// Disable: `CreateTableMode::Overwrite` or skip the open-first branch for
+    /// the details table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn details_persist_across_a_reopen() {
+        let (_dir, uri) = tmp_uri();
+        {
+            let db = lancedb::connect(&uri).execute().await.expect("connect");
+            let s = MetaStore::open(&db).await.expect("open");
+            s.set_details("h", Some("T"), Some("2024-03-04"), Some(3), 1)
+                .await
+                .expect("set");
+        }
+        let db = lancedb::connect(&uri).execute().await.expect("connect");
+        let s = MetaStore::open(&db).await.expect("reopen");
+        let row = s.details_of("h").await.expect("of").expect("row");
+        assert_eq!(
+            (row.title.as_deref(), row.created_day.as_deref(), row.asn),
+            (Some("T"), Some("2024-03-04"), Some(3))
+        );
+        assert_eq!(s.next_asn().await.expect("next"), Some(4));
     }
 }
