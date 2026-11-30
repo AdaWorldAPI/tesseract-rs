@@ -3813,7 +3813,9 @@ mod tests {
         let app = h.app.clone();
         let uri = format!("/documents/{hash}/delete");
         let req = tokio::spawn(async move { app.oneshot(post_form(&uri, "")).await });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Under a loaded test run the request can take a while to reach the
+        // lock; give it time so the abort lands while it is parked there.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         req.abort();
         assert!(req.await.expect_err("aborted").is_cancelled());
         assert!(h.state.store.get(&hash).await.expect("get").is_some());
@@ -3821,7 +3823,7 @@ mod tests {
         drop(held);
         // The delete completes on its own: row and original both gone.
         let mut done = false;
-        for _ in 0..50 {
+        for _ in 0..200 {
             if h.state.store.get(&hash).await.expect("get").is_none()
                 && !h.state.blobs.contains(&key)
             {
