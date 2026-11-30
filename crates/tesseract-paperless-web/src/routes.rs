@@ -4616,7 +4616,11 @@ mod tests {
             "image/",
             "image/png; charset=utf-8",
             "image/PNG",
-            "application/pdf",
+            // `application/pdf` used to be listed here. PDF uploads are now
+            // archived as PDFs and served exactly (always as an attachment
+            // with `nosniff`); `download_mime_passes_pdf_through_exactly`
+            // pins that and every near-miss spelling.
+            "application/x-pdf",
             "",
         ] {
             assert_eq!(download_mime(risky), "application/octet-stream", "{risky}");
