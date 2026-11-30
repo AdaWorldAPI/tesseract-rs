@@ -53,7 +53,10 @@ use tesseract_core::{ids_to_text, CharSet, DictLite, WordResult};
 use tesseract_ocr::{LstmRecognizer, RecognizerError};
 
 mod image_extract;
-pub use image_extract::{extract_page_image, GreyImage};
+pub use image_extract::{
+    extract_page_image, page_media_box_points, pdf_page_count, GreyImage, MAX_PAGE_DIM,
+    MAX_PAGE_PIXELS,
+};
 
 mod info;
 pub use info::{with_document_info, PdfInfo, PdfInfoError};
@@ -132,6 +135,16 @@ pub enum PdfError {
     /// A decoded JPEG's output colour space is neither `Luma` nor `RGB`
     /// (e.g. `CMYK`/`YCCK`), which this module does not convert to grey.
     UnsupportedJpegColorspace(String),
+    /// An image XObject declares dimensions above [`MAX_PAGE_DIM`] or
+    /// [`MAX_PAGE_PIXELS`]. The check runs before any pixel data is
+    /// decompressed or decoded, so a hostile dictionary cannot trigger a
+    /// large allocation.
+    ImageTooLarge {
+        /// Declared width in pixels.
+        w: usize,
+        /// Declared height in pixels.
+        h: usize,
+    },
 }
 
 impl std::fmt::Display for PdfError {
@@ -161,6 +174,10 @@ impl std::fmt::Display for PdfError {
             Self::UnsupportedJpegColorspace(cs) => {
                 write!(f, "unsupported JPEG output colour space: {cs}")
             }
+            Self::ImageTooLarge { w, h } => write!(
+                f,
+                "image XObject {w}x{h} exceeds the size limit ({MAX_PAGE_DIM} px per side, {MAX_PAGE_PIXELS} px total)"
+            ),
         }
     }
 }
@@ -178,7 +195,8 @@ impl std::error::Error for PdfError {
             | Self::UnsupportedDecodeArray(_)
             | Self::TruncatedImageData { .. }
             | Self::JpegDimensionMismatch { .. }
-            | Self::UnsupportedJpegColorspace(_) => None,
+            | Self::UnsupportedJpegColorspace(_)
+            | Self::ImageTooLarge { .. } => None,
         }
     }
 }

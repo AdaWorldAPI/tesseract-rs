@@ -19,9 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogar_doc_ir::DocIr;
 use serde_json::Value;
-use tesseract_ogar::reasoning::SentenceBelief;
+use tesseract_ocr_pdf::{extract_page_image, extract_text_layer, page_media_box_points, pdf_page_count};
+use tesseract_ogar::reasoning::{SentenceBelief, SentenceReasoner};
 use tesseract_ogar::sentences::assemble_sentences;
-use tesseract_ogar::{BinarizeMode, OcrExecError, OcrRequest, OcrResponse};
+use tesseract_ogar::{BinarizeMode, OcrExecError, OcrExecutor, OcrRequest, OcrResponse};
 use tesseract_paperless::blobs::{BlobError, PutOutcome};
 use tesseract_paperless::kv::{mint_document_root, preflight, MatchedOn, Verdict};
 use tesseract_paperless::search::SearchError;
@@ -30,6 +31,27 @@ use tesseract_paperless::store::StoreError;
 use crate::customers::Scope;
 use crate::decode::decode_grey;
 use crate::state::{AppState, OcrLang};
+
+/// Most pages one PDF upload may have. A policy pin that bounds the
+/// recognition time and memory a single upload can cost; a longer PDF is
+/// refused with [`IngestError::TooManyPages`] before any page is recognized.
+pub const MAX_PDF_PAGES: usize = 50;
+
+/// Smallest page-image side, in pixels, the recognizer's line path accepts
+/// (the same floor `decode_grey` applies to image uploads). A smaller image
+/// embedded in a PDF page is not recognized; the page falls back to its text
+/// layer.
+const MIN_PAGE_IMAGE_DIM: usize = 3;
+
+/// Resolution, in dots per inch, at which a page with no image gets its pixel
+/// size from its `/MediaBox` (the same 300 dpi the archive PDF is rebuilt at).
+const TEXT_PAGE_DPI: f64 = 300.0;
+
+/// Whether `bytes` start with the PDF signature `%PDF-`.
+#[must_use]
+pub fn is_pdf(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF-")
+}
 
 /// What ingesting one upload produced — the S-2 gate's two outcomes, each
 /// carrying what a caller needs to redirect to the document's detail page.
@@ -87,8 +109,15 @@ impl IngestOutcome {
 /// Why ingestion failed.
 #[derive(Debug)]
 pub enum IngestError {
-    /// The uploaded bytes did not decode to an image.
+    /// The uploaded bytes did not decode to an image, or are an unreadable PDF.
     Decode(String),
+    /// A PDF with more pages than [`MAX_PDF_PAGES`].
+    TooManyPages {
+        /// Pages the PDF has.
+        pages: usize,
+        /// The limit, [`MAX_PDF_PAGES`].
+        max: usize,
+    },
     /// The `spawn_blocking` recognition task itself panicked or the server
     /// is shutting down (permit acquisition failed).
     Task(String),
@@ -118,6 +147,10 @@ impl std::fmt::Display for IngestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Decode(e) => write!(f, "decode: {e}"),
+            Self::TooManyPages { pages, max } => write!(
+                f,
+                "this PDF has {pages} pages; at most {max} pages are accepted per upload"
+            ),
             Self::Task(e) => write!(f, "recognition task: {e}"),
             Self::Recognize(e) => write!(f, "recognition: {e:?}"),
             Self::Convert(e) => write!(f, "doc.v1 conversion: {e:?}"),
@@ -257,61 +290,25 @@ pub async fn ingest_for_customer(
     let st = state.clone();
     let (bytes, doc_json, spo_json, triple_count) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let (grey, w, h) = decode_grey(&bytes).map_err(IngestError::Decode)?;
         let executor = st.executor_for(lang).0;
-        let doc_json = match executor.execute(OcrRequest::RecognizeDocument {
-            grey: &grey,
-            width: w,
-            height: h,
-            with_dict: true,
-            harvest_profile: None,
-            binarize: BinarizeMode::default(),
-        }) {
-            Ok(OcrResponse::DocumentOut { doc_json, .. }) => doc_json,
-            Ok(_) => unreachable!("RecognizeDocument always returns DocumentOut"),
-            Err(e) => return Err(IngestError::Recognize(e)),
-        };
-
-        // Reasoning layer — sentence assembly + deepnsm SPO/`NarsTruth`
-        // extraction, run over the SAME already-decoded `grey` buffer as a
-        // second recognition pass (`RecognizePageWords`, the typed
-        // `LineWords` surface `reasoning.rs`/`sentences.rs` need — distinct
-        // from `RecognizeDocument`'s serialized `doc.v1` string above).
-        // Mirrors `tesseract-ogar/examples/ocr_demo.rs`'s own step 6.
-        // `None` reasoner (no deepnsm vocabulary loaded) means this whole
-        // block is skipped, not a failed ingest.
         // The deepnsm vocabulary is the English COCA list and its parser reads
         // English word order, so facts are extracted from English documents
         // only. A German document is archived without them, not with English
-        // misreadings of German sentences.
+        // misreadings of German sentences. `None` (no deepnsm vocabulary
+        // loaded, or a German document) skips extraction; it is not a failed
+        // ingest.
         let reasoner = st.reasoner.as_ref().filter(|_| lang == OcrLang::Eng);
-        let (spo_json, triple_count) = match reasoner {
-            Some(reasoner) => {
-                let words = match executor.execute(OcrRequest::RecognizePageWords {
-                    grey: &grey,
-                    width: w,
-                    height: h,
-                    with_dict: true,
-                }) {
-                    Ok(OcrResponse::LineWordsOut(lines)) => lines,
-                    Ok(_) => unreachable!("RecognizePageWords always returns LineWordsOut"),
-                    Err(e) => return Err(IngestError::Recognize(e)),
-                };
-                let page = tesseract_ogar::DocPage::from_line_words(
-                    &words,
-                    executor.charset(),
-                    w as u32,
-                    h as u32,
-                );
-                let sentences = assemble_sentences(&page);
-                let beliefs = reasoner.analyze(sentences);
-                let triple_count = beliefs.iter().map(|b| b.triples.len()).sum();
-                (Some(spo_beliefs_to_json(&beliefs)), triple_count)
-            }
-            None => (None, 0),
+        let recognized = if is_pdf(&bytes) {
+            recognize_pdf(executor, reasoner, &bytes)?
+        } else {
+            recognize_image(executor, reasoner, &bytes)?
         };
-
-        Ok((bytes, doc_json, spo_json, triple_count))
+        Ok::<_, IngestError>((
+            bytes,
+            recognized.doc_json,
+            recognized.spo_json,
+            recognized.triple_count,
+        ))
     })
     .await
     .map_err(|e| IngestError::Task(e.to_string()))??;
@@ -471,6 +468,279 @@ pub async fn ingest(
     .await
 }
 
+/// What recognizing one upload produced, before it is converted and stored.
+struct Recognized {
+    /// The `doc.v1` JSON: exactly one page for an image, one per PDF page for
+    /// a PDF.
+    doc_json: String,
+    /// Per-sentence facts as stored in `spo_json`; `None` when extraction did
+    /// not run.
+    spo_json: Option<String>,
+    /// SPO triples found across all sentences.
+    triple_count: usize,
+}
+
+/// Recognize one image upload: decode, recognize, and (when `reasoner` is
+/// given) extract facts.
+fn recognize_image(
+    executor: &OcrExecutor,
+    reasoner: Option<&SentenceReasoner>,
+    bytes: &[u8],
+) -> Result<Recognized, IngestError> {
+    let (grey, w, h) = decode_grey(bytes).map_err(IngestError::Decode)?;
+    let doc_json = recognize_raster(executor, &grey, w, h)?;
+    let (spo_json, triple_count) = match reasoner {
+        Some(reasoner) => {
+            let beliefs = raster_beliefs(executor, reasoner, &grey, w, h)?;
+            let triple_count = beliefs.iter().map(|b| b.triples.len()).sum();
+            (Some(spo_beliefs_to_json(&beliefs)), triple_count)
+        }
+        None => (None, 0),
+    };
+    Ok(Recognized {
+        doc_json,
+        spo_json,
+        triple_count,
+    })
+}
+
+/// One `RecognizeDocument` call over a grey raster, returning its `doc.v1`
+/// JSON (always a single page).
+fn recognize_raster(
+    executor: &OcrExecutor,
+    grey: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<String, IngestError> {
+    match executor.execute(OcrRequest::RecognizeDocument {
+        grey,
+        width: w,
+        height: h,
+        with_dict: true,
+        harvest_profile: None,
+        binarize: BinarizeMode::default(),
+    }) {
+        Ok(OcrResponse::DocumentOut { doc_json, .. }) => Ok(doc_json),
+        Ok(_) => unreachable!("RecognizeDocument always returns DocumentOut"),
+        Err(e) => Err(IngestError::Recognize(e)),
+    }
+}
+
+/// Reasoning layer over one grey raster: sentence assembly plus deepnsm
+/// SPO/`NarsTruth` extraction. It runs a second recognition pass
+/// (`RecognizePageWords`, the typed `LineWords` surface `sentences.rs` needs,
+/// distinct from `RecognizeDocument`'s serialized `doc.v1` string).
+/// Mirrors `tesseract-ogar/examples/ocr_demo.rs`'s own step 6.
+fn raster_beliefs(
+    executor: &OcrExecutor,
+    reasoner: &SentenceReasoner,
+    grey: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<Vec<SentenceBelief>, IngestError> {
+    let words = match executor.execute(OcrRequest::RecognizePageWords {
+        grey,
+        width: w,
+        height: h,
+        with_dict: true,
+    }) {
+        Ok(OcrResponse::LineWordsOut(lines)) => lines,
+        Ok(_) => unreachable!("RecognizePageWords always returns LineWordsOut"),
+        Err(e) => return Err(IngestError::Recognize(e)),
+    };
+    let page =
+        tesseract_ogar::DocPage::from_line_words(&words, executor.charset(), w as u32, h as u32);
+    Ok(reasoner.analyze(assemble_sentences(&page)))
+}
+
+/// Recognize a PDF upload page by page into one combined `doc.v1` document.
+///
+/// Each page is handled by the best source it has:
+/// - a page with a usable embedded image is recognized from its largest image
+///   (a scan); the fact-extraction pass runs on that raster too;
+/// - otherwise a page with a text layer takes that text, with no word
+///   positions (see [`text_layer_page`]); the fact extractor skips these
+///   pages because it needs recognized word boxes;
+/// - otherwise the page is empty.
+///
+/// A page whose image uses an unsupported encoding (CCITT, JBIG2, an
+/// unsupported colour space, ...) falls back to its text layer and is logged;
+/// it never fails the upload. There is no rasterizer, so a page drawn only
+/// with vector graphics and no text layer is empty.
+///
+/// # Errors
+/// [`IngestError::Decode`] when the bytes are not a readable PDF,
+/// [`IngestError::TooManyPages`] above [`MAX_PDF_PAGES`], and
+/// [`IngestError::Recognize`] if the recognizer fails on a page image.
+fn recognize_pdf(
+    executor: &OcrExecutor,
+    reasoner: Option<&SentenceReasoner>,
+    bytes: &[u8],
+) -> Result<Recognized, IngestError> {
+    let page_total = pdf_page_count(bytes)
+        .map_err(|e| IngestError::Decode(format!("could not read the PDF: {e}")))?;
+    if page_total == 0 {
+        return Err(IngestError::Decode("the PDF has no pages".to_string()));
+    }
+    if page_total > MAX_PDF_PAGES {
+        return Err(IngestError::TooManyPages {
+            pages: page_total,
+            max: MAX_PDF_PAGES,
+        });
+    }
+    // One entry per page. A failure to read the text layer only removes the
+    // fallback, it does not fail the upload.
+    let texts = extract_text_layer(bytes).unwrap_or_else(|e| {
+        eprintln!("tesseract-paperless-web: PDF text layer unreadable: {e}");
+        Vec::new()
+    });
+
+    let mut pages: Vec<Value> = Vec::with_capacity(page_total);
+    let mut first_ocr_doc: Option<Value> = None;
+    let mut beliefs: Vec<SentenceBelief> = Vec::new();
+    for index in 0..page_total {
+        let number = index + 1;
+        let text = texts.get(index).and_then(|t| t.as_deref());
+        let raster = match u32::try_from(number)
+            .map_err(|_| "page number out of range".to_string())
+            .and_then(|n| extract_page_image(bytes, n).map_err(|e| e.to_string()))
+        {
+            Ok(Some(img)) if img.w >= MIN_PAGE_IMAGE_DIM && img.h >= MIN_PAGE_IMAGE_DIM => {
+                Some(img)
+            }
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!(
+                    "tesseract-paperless-web: PDF page {number}: image not usable ({e}); \
+                     using the text layer"
+                );
+                None
+            }
+        };
+        match raster {
+            Some(img) => {
+                let doc_json = recognize_raster(executor, &img.data, img.w, img.h)?;
+                let mut doc: Value = serde_json::from_str(&doc_json).map_err(|e| {
+                    IngestError::Task(format!("page {number}: recognizer output is not JSON: {e}"))
+                })?;
+                let mut page = doc
+                    .get_mut("pages")
+                    .and_then(|p| p.get_mut(0))
+                    .map(Value::take)
+                    .filter(Value::is_object)
+                    .ok_or_else(|| {
+                        IngestError::Task(format!("page {number}: recognizer output has no page"))
+                    })?;
+                page["page"] = Value::from(number);
+                pages.push(page);
+                first_ocr_doc.get_or_insert(doc);
+                if let Some(reasoner) = reasoner {
+                    beliefs.extend(raster_beliefs(executor, reasoner, &img.data, img.w, img.h)?);
+                }
+            }
+            None => {
+                let media_box = u32::try_from(number)
+                    .ok()
+                    .and_then(|n| page_media_box_points(bytes, n));
+                pages.push(text_layer_page(number, text, media_box));
+            }
+        }
+    }
+
+    let (spo_json, triple_count) = match reasoner {
+        Some(_) => (
+            Some(spo_beliefs_to_json(&beliefs)),
+            beliefs.iter().map(|b| b.triples.len()).sum(),
+        ),
+        None => (None, 0),
+    };
+    Ok(Recognized {
+        doc_json: combine_pages(first_ocr_doc, pages),
+        spo_json,
+        triple_count,
+    })
+}
+
+/// One `doc.v1` page for a PDF page that was not recognized from an image.
+///
+/// With `text`, the page holds one `text` region whose lines are the text's
+/// non-blank lines and whose words are its whitespace-separated tokens
+/// (confidence 100: the text is exact, not recognized). The text layer has no
+/// positions, so the region, every line and every word carry the whole-page
+/// box. Without `text` the page has no regions. The page is `media_box`
+/// points at [`TEXT_PAGE_DPI`] (1x1 when unknown), and `number` is 1-based.
+fn text_layer_page(number: usize, text: Option<&str>, media_box: Option<(f64, f64)>) -> Value {
+    // Bound against a hostile /MediaBox; far above any real page at 300 dpi.
+    const MAX_SIDE_PX: f64 = 100_000.0;
+    let to_px = |points: f64| (points * TEXT_PAGE_DPI / 72.0).round().clamp(1.0, MAX_SIDE_PX) as u32;
+    let (width, height) = media_box.map_or((1, 1), |(w, h)| (to_px(w), to_px(h)));
+    let bbox = [0, 0, width, height];
+
+    let token_lines: Vec<Vec<&str>> = text
+        .unwrap_or("")
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|tokens| !tokens.is_empty())
+        .collect();
+    let lines: Vec<Value> = token_lines
+        .iter()
+        .map(|tokens| {
+            let words: Vec<Value> = tokens
+                .iter()
+                .enumerate()
+                .map(|(i, token)| {
+                    serde_json::json!({
+                        "text": token,
+                        "bbox": bbox,
+                        "conf": 100.0,
+                        "leading_space": i > 0,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "bbox": bbox, "words": words })
+        })
+        .collect();
+    // The same shape `render_doc` emits: every non-empty line, then "\n".
+    let plain_text: String = token_lines
+        .iter()
+        .map(|tokens| format!("{}\n", tokens.join(" ")))
+        .collect();
+    let (regions, quality) = if lines.is_empty() {
+        (
+            Vec::new(),
+            serde_json::json!({ "mean_conf": null, "low_confidence": false }),
+        )
+    } else {
+        (
+            vec![serde_json::json!({ "type": "text", "bbox": bbox, "lines": lines })],
+            serde_json::json!({ "mean_conf": 100.0, "low_confidence": false }),
+        )
+    };
+    serde_json::json!({
+        "page": number,
+        "width": width,
+        "height": height,
+        "quality": quality,
+        "plain_text": plain_text,
+        "regions": regions,
+        "fields": [],
+    })
+}
+
+/// Joins per-page `doc.v1` page objects, in order, into one document.
+///
+/// Top-level keys other than `pages` come from `first_doc` (the first
+/// recognized page's own document), so the schema marker and any additive
+/// keys survive. Without one, only the schema marker is written.
+fn combine_pages(first_doc: Option<Value>, pages: Vec<Value>) -> String {
+    let mut doc = match first_doc {
+        Some(Value::Object(map)) => Value::Object(map),
+        _ => serde_json::json!({ "schema": "tesseract-rs/doc.v1" }),
+    };
+    doc["pages"] = Value::Array(pages);
+    doc.to_string()
+}
+
 /// Whether `scope` covers the document's current customer. A failed read
 /// answers no: an upload is refused rather than let through unchecked.
 async fn may_see(state: &AppState, scope: &Scope, hex: &str) -> bool {
@@ -560,29 +830,45 @@ fn spo_beliefs_to_json(beliefs: &[SentenceBelief]) -> String {
     serde_json::to_string(&sentences).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Pull `pages[0].quality.{mean_conf,low_confidence}` out of the RAW
-/// `doc.v1` JSON.
+/// Aggregate the per-page `quality` objects of the RAW `doc.v1` JSON into
+/// `(mean_confidence, low_confidence)`.
 ///
 /// `ogar_from_docv1::from_doc_v1`'s conversion into [`DocIr`] drops the
 /// quality object entirely — the IR carries no confidence field at all — so
 /// this crate's own archive columns for it can only come from the source
-/// JSON, read directly rather than through the typed IR. `recognize_document`
-/// always emits exactly one page (`tesseract_ocr::structured::render_doc`
-/// hardcodes `"page":1` and never loops), so `pages[0]` is safe; a
-/// missing/malformed quality object degrades to `(0, false)` rather than
-/// failing the whole ingest over a display-only signal.
+/// JSON, read directly rather than through the typed IR.
+///
+/// An image upload's document has exactly one page
+/// (`tesseract_ocr::structured::render_doc` always emits `"page":1`); a PDF
+/// upload's combined document has one per PDF page. The mean is the plain
+/// mean of the pages' `mean_conf` values, skipping pages without a numeric
+/// one, and the result is low-confidence when any page is. Malformed JSON or
+/// no usable quality object degrades to `(0, false)` rather than failing the
+/// whole ingest over a display-only signal.
 fn quality_from_doc_json(doc_json: &str) -> (u32, bool) {
     let v: Value = match serde_json::from_str(doc_json) {
         Ok(v) => v,
         Err(_) => return (0, false),
     };
-    let quality = &v["pages"][0]["quality"];
-    let mean = quality["mean_conf"]
-        .as_f64()
-        .unwrap_or(0.0)
-        .round()
-        .clamp(0.0, 100.0) as u32;
-    let low = quality["low_confidence"].as_bool().unwrap_or(false);
+    let Some(pages) = v["pages"].as_array() else {
+        return (0, false);
+    };
+    let mut sum = 0.0_f64;
+    let mut counted = 0_u32;
+    let mut low = false;
+    for page in pages {
+        let quality = &page["quality"];
+        if let Some(mean) = quality["mean_conf"].as_f64() {
+            sum += mean;
+            counted += 1;
+        }
+        low |= quality["low_confidence"].as_bool().unwrap_or(false);
+    }
+    let mean = if counted == 0 {
+        0
+    } else {
+        (sum / f64::from(counted)).round().clamp(0.0, 100.0) as u32
+    };
     (mean, low)
 }
 
@@ -620,6 +906,86 @@ mod tests {
     fn quality_defaults_on_malformed_json() {
         assert_eq!(quality_from_doc_json("not json"), (0, false));
         assert_eq!(quality_from_doc_json("{}"), (0, false));
+    }
+
+    /// A combined PDF document averages the pages that report a confidence
+    /// and is low when any page is. The page without a number (a blank page)
+    /// must not drag the mean down.
+    #[test]
+    fn quality_aggregates_over_all_pages() {
+        let json = r#"{"pages":[
+            {"quality":{"mean_conf":90.0,"low_confidence":false}},
+            {"quality":{"mean_conf":null,"low_confidence":false}},
+            {"quality":{"mean_conf":60.0,"low_confidence":true}}
+        ]}"#;
+        assert_eq!(quality_from_doc_json(json), (75, true));
+
+        let clean = r#"{"pages":[
+            {"quality":{"mean_conf":100.0,"low_confidence":false}},
+            {"quality":{"mean_conf":80.0,"low_confidence":false}}
+        ]}"#;
+        assert_eq!(quality_from_doc_json(clean), (90, false));
+    }
+
+    /// The page shape `ogar_from_docv1` accepts, with the text split into
+    /// lines and words and the page sized from its media box at 300 dpi.
+    #[test]
+    fn text_layer_page_round_trips_through_from_doc_v1() {
+        let page = text_layer_page(2, Some("Hello archive\n\n  invoice 42 \n"), Some((72.0, 144.0)));
+        assert_eq!(page["width"], 300);
+        assert_eq!(page["height"], 600);
+        assert_eq!(page["page"], 2);
+        assert_eq!(page["plain_text"], "Hello archive\ninvoice 42\n");
+        let lines = page["regions"][0]["lines"].as_array().expect("lines");
+        assert_eq!(lines.len(), 2, "the blank line is skipped");
+        assert_eq!(lines[1]["words"][1]["text"], "42");
+        assert_eq!(lines[1]["words"][0]["leading_space"], false);
+        assert_eq!(lines[1]["words"][1]["leading_space"], true);
+
+        let combined = combine_pages(None, vec![page]);
+        let ir = ogar_from_docv1::from_doc_v1(&combined, [0u8; 32], "application/pdf")
+            .expect("from_doc_v1 accepts the page");
+        assert_eq!(ir.pages.len(), 1);
+        let text = tesseract_paperless::render::plain_text(&ir);
+        assert!(text.contains("invoice 42"), "{text:?}");
+    }
+
+    /// No text and no media box: an empty page that still converts.
+    #[test]
+    fn empty_text_layer_page_has_no_regions_and_converts() {
+        let page = text_layer_page(1, None, None);
+        assert_eq!(page["width"], 1);
+        assert_eq!(page["height"], 1);
+        assert!(page["regions"].as_array().expect("regions").is_empty());
+        assert!(page["quality"]["mean_conf"].is_null());
+        let combined = combine_pages(None, vec![page]);
+        let ir = ogar_from_docv1::from_doc_v1(&combined, [0u8; 32], "application/pdf")
+            .expect("converts");
+        assert_eq!(ir.pages.len(), 1);
+    }
+
+    /// Pages keep their order, and top-level keys of the first document
+    /// other than `pages` are kept.
+    #[test]
+    fn combine_pages_keeps_order_and_top_level_keys() {
+        let first = serde_json::json!({"schema": "tesseract-rs/doc.v1", "extra": 1, "pages": [{"page": 1}]});
+        let out = combine_pages(
+            Some(first),
+            vec![serde_json::json!({"page": 1}), serde_json::json!({"page": 2})],
+        );
+        let v: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v["schema"], "tesseract-rs/doc.v1");
+        assert_eq!(v["extra"], 1);
+        assert_eq!(v["pages"].as_array().expect("pages").len(), 2);
+        assert_eq!(v["pages"][1]["page"], 2);
+    }
+
+    #[test]
+    fn pdf_is_recognized_by_its_signature_only() {
+        assert!(is_pdf(b"%PDF-1.7\n..."));
+        assert!(!is_pdf(b" %PDF-1.7"));
+        assert!(!is_pdf(b"\x89PNG"));
+        assert!(!is_pdf(b""));
     }
 
     use tesseract_ogar::reasoning::{NarsTruth, ResolvedTriple};

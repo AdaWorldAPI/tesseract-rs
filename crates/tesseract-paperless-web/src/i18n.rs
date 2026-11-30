@@ -226,6 +226,9 @@ pub fn de(en: &str) -> Option<&'static str> {
         "ingested" => "erfasst",
         "Download original" => "Original herunterladen",
         "Preview of the original" => "Vorschau des Originals",
+        "This PDF has no page image to preview." => {
+            "Dieses PDF hat kein Seitenbild, das als Vorschau gezeigt werden kann."
+        }
         "Open archive PDF" => "Archiv-PDF öffnen",
         "Download archive PDF" => "Archiv-PDF herunterladen",
         "The original is not available: this document was stored before originals were kept. Upload the same file again to attach it." => {
