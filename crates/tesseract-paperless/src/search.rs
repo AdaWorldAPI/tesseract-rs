@@ -208,7 +208,7 @@ impl SearchResults {
                 best = Some((count, snippet));
             }
         }
-        best.map(|(_, s)| s.to_html()).unwrap_or_default()
+        best.map_or_default(|(_, s)| s.to_html())
     }
 }
 
