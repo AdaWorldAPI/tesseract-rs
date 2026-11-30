@@ -3953,6 +3953,7 @@ mod tests {
     use crate::ingest::{ingest, IngestError};
     use axum::body::Body;
     use axum::http::{header, Request};
+    use lopdf::dictionary;
     use tesseract_paperless::archive_meta::MATCH_AUTO;
     use tesseract_paperless::kv::ContentSha256;
     use tower::ServiceExt as _;
@@ -8611,17 +8612,21 @@ mod tests {
     const PDF_IMAGE_W: i64 = 64;
     const PDF_IMAGE_H: i64 = 48;
 
-    fn finish_pdf(mut doc: lopdf::Document, pages_id: lopdf::ObjectId, kids: Vec<lopdf::Object>) -> Vec<u8> {
+    fn finish_pdf(
+        mut doc: lopdf::Document,
+        pages_id: lopdf::ObjectId,
+        kids: Vec<lopdf::Object>,
+    ) -> Vec<u8> {
         let count = kids.len() as i64;
         doc.objects.insert(
             pages_id,
-            lopdf::Object::Dictionary(lopdf::dictionary! {
+            lopdf::Object::Dictionary(dictionary! {
                 "Type" => "Pages",
                 "Kids" => kids,
                 "Count" => count,
             }),
         );
-        let catalog_id = doc.add_object(lopdf::dictionary! {
+        let catalog_id = doc.add_object(dictionary! {
             "Type" => "Catalog",
             "Pages" => pages_id,
         });
@@ -8645,7 +8650,7 @@ mod tests {
         let mut kids = Vec::new();
         for _ in 0..pages {
             let image_id = doc.add_object(lopdf::Stream::new(
-                lopdf::dictionary! {
+                dictionary! {
                     "Type" => "XObject",
                     "Subtype" => "Image",
                     "Width" => PDF_IMAGE_W,
@@ -8655,10 +8660,10 @@ mod tests {
                 },
                 grey.clone(),
             ));
-            let resources_id = doc.add_object(lopdf::dictionary! {
-                "XObject" => lopdf::dictionary! { "Im0" => image_id },
+            let resources_id = doc.add_object(dictionary! {
+                "XObject" => dictionary! { "Im0" => image_id },
             });
-            let page_id = doc.add_object(lopdf::dictionary! {
+            let page_id = doc.add_object(dictionary! {
                 "Type" => "Page",
                 "Parent" => pages_id,
                 "Resources" => resources_id,
@@ -8674,14 +8679,14 @@ mod tests {
         use lopdf::content::{Content, Operation};
         let mut doc = lopdf::Document::new();
         let pages_id = doc.new_object_id();
-        let font_id = doc.add_object(lopdf::dictionary! {
+        let font_id = doc.add_object(dictionary! {
             "Type" => "Font",
             "Subtype" => "Type1",
             "BaseFont" => "Helvetica",
             "Encoding" => "WinAnsiEncoding",
         });
-        let resources_id = doc.add_object(lopdf::dictionary! {
-            "Font" => lopdf::dictionary! { "F1" => font_id },
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
         });
         let content = Content {
             operations: vec![
@@ -8693,10 +8698,10 @@ mod tests {
             ],
         };
         let content_id = doc.add_object(lopdf::Stream::new(
-            lopdf::dictionary! {},
+            dictionary! {},
             content.encode().expect("encode content"),
         ));
-        let page_id = doc.add_object(lopdf::dictionary! {
+        let page_id = doc.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
             "Contents" => content_id,
@@ -8712,7 +8717,7 @@ mod tests {
         let pages_id = doc.new_object_id();
         let kids = (0..pages)
             .map(|_| {
-                doc.add_object(lopdf::dictionary! {
+                doc.add_object(dictionary! {
                     "Type" => "Page",
                     "Parent" => pages_id,
                     "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
@@ -8783,9 +8788,14 @@ mod tests {
     async fn a_born_digital_pdf_uses_its_text_and_has_no_preview() {
         let h = harness().await;
         let pdf = text_pdf("Hello archive invoice 42");
-        let outcome = ingest(&h.state, pdf.clone(), Some("digital.pdf".into()), "application/pdf")
-            .await
-            .expect("ingest");
+        let outcome = ingest(
+            &h.state,
+            pdf.clone(),
+            Some("digital.pdf".into()),
+            "application/pdf",
+        )
+        .await
+        .expect("ingest");
         let IngestOutcome::Stored {
             hash_hex: hash,
             page_count,
@@ -8854,7 +8864,11 @@ mod tests {
     #[test]
     fn download_mime_passes_pdf_through_exactly() {
         assert_eq!(download_mime("application/pdf"), "application/pdf");
-        for other in ["application/pdf; x=y", "Application/PDF", "application/pdfx"] {
+        for other in [
+            "application/pdf; x=y",
+            "Application/PDF",
+            "application/pdfx",
+        ] {
             assert_eq!(download_mime(other), "application/octet-stream", "{other}");
         }
     }

@@ -19,7 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogar_doc_ir::DocIr;
 use serde_json::Value;
-use tesseract_ocr_pdf::{extract_page_image, extract_text_layer, page_media_box_points, pdf_page_count};
+use tesseract_ocr_pdf::{
+    extract_page_image, extract_text_layer, page_media_box_points, pdf_page_count,
+};
 use tesseract_ogar::reasoning::{SentenceBelief, SentenceReasoner};
 use tesseract_ogar::sentences::assemble_sentences;
 use tesseract_ogar::{BinarizeMode, OcrExecError, OcrExecutor, OcrRequest, OcrResponse};
@@ -672,7 +674,11 @@ fn recognize_pdf(
 fn text_layer_page(number: usize, text: Option<&str>, media_box: Option<(f64, f64)>) -> Value {
     // Bound against a hostile /MediaBox; far above any real page at 300 dpi.
     const MAX_SIDE_PX: f64 = 100_000.0;
-    let to_px = |points: f64| (points * TEXT_PAGE_DPI / 72.0).round().clamp(1.0, MAX_SIDE_PX) as u32;
+    let to_px = |points: f64| {
+        (points * TEXT_PAGE_DPI / 72.0)
+            .round()
+            .clamp(1.0, MAX_SIDE_PX) as u32
+    };
     let (width, height) = media_box.map_or((1, 1), |(w, h)| (to_px(w), to_px(h)));
     let bbox = [0, 0, width, height];
 
@@ -931,7 +937,11 @@ mod tests {
     /// lines and words and the page sized from its media box at 300 dpi.
     #[test]
     fn text_layer_page_round_trips_through_from_doc_v1() {
-        let page = text_layer_page(2, Some("Hello archive\n\n  invoice 42 \n"), Some((72.0, 144.0)));
+        let page = text_layer_page(
+            2,
+            Some("Hello archive\n\n  invoice 42 \n"),
+            Some((72.0, 144.0)),
+        );
         assert_eq!(page["width"], 300);
         assert_eq!(page["height"], 600);
         assert_eq!(page["page"], 2);
@@ -971,7 +981,10 @@ mod tests {
         let first = serde_json::json!({"schema": "tesseract-rs/doc.v1", "extra": 1, "pages": [{"page": 1}]});
         let out = combine_pages(
             Some(first),
-            vec![serde_json::json!({"page": 1}), serde_json::json!({"page": 2})],
+            vec![
+                serde_json::json!({"page": 1}),
+                serde_json::json!({"page": 2}),
+            ],
         );
         let v: Value = serde_json::from_str(&out).expect("json");
         assert_eq!(v["schema"], "tesseract-rs/doc.v1");

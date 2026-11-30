@@ -614,7 +614,7 @@ mod tests {
     fn total_pixel_cap_applies_even_when_each_side_is_allowed() {
         // 10_000 x 10_000 = 100M pixels, above MAX_PAGE_PIXELS, with both
         // sides below MAX_PAGE_DIM.
-        assert!(10_000 <= MAX_PAGE_DIM);
+        const _: () = assert!(10_000 <= MAX_PAGE_DIM);
         let bytes = image_pdf(gray_dict(10_000, 10_000), vec![1, 2, 3]);
         assert!(matches!(
             extract_page_image(&bytes, 1),
