@@ -77,7 +77,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | Download | `GET …/original`, `GET …/archive.pdf?download=1` | ✅ original and archive version. Both need the kept original: for a document stored before originals were kept, both routes return 404 and the detail page hides the links; uploading the same file again attaches it |
 | Delete | `POST …/delete` | ◐ no trash, no undo |
 | Mark reviewed (inbox) | `POST …/review` | ✅ ("next" goes to the next unreviewed document) |
-| Previous / next document | — | ✗ |
+| Previous / next document | "Newer document" / "Older document" links above the heading | ◐ archive order (newest first; same-millisecond ties by hash) over the documents the caller may see; paperless-ngx follows the current list view and its filters, ours does not |
 | Print, email, share link, more like this | — | ✗ |
 | Edit PDF, rotate, split, merge, remove password, reprocess | — | ✗ |
 
