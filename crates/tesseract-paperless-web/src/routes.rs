@@ -7329,8 +7329,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn same_millisecond_documents_are_ordered_by_hash() {
         let h = harness().await;
+        // Seed in descending hash order, so the store's own order differs
+        // from the hash order and only the tie-break can produce it.
+        let mut names: Vec<&[u8]> = vec![b"tie a", b"tie b", b"tie c", b"tie d"];
+        names.sort_by_key(|n| std::cmp::Reverse(format!("{:?}", ContentSha256::of(n))));
         let mut hashes = Vec::new();
-        for name in [&b"tie a"[..], b"tie b", b"tie c", b"tie d"] {
+        for name in names {
             hashes.push(seed_at(&h, name, 5_000).await);
         }
         hashes.sort();
