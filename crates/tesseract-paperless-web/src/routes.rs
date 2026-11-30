@@ -1180,9 +1180,11 @@ async fn documents(
         Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
     };
     // One read of the details table for the whole page, never one per row.
+    // Display only, as in the inbox: a failed read leaves the filenames in
+    // place rather than failing the list.
     match state.store.meta().all_details().await {
         Ok(details) => overlay_titles(&mut rows, &details),
-        Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
+        Err(e) => eprintln!("documents: details read failed: {e} (filenames shown)"),
     }
 
     let mut hits = None;
@@ -1641,10 +1643,15 @@ async fn document_detail(
     Query(dq): Query<DetailQuery>,
 ) -> Response {
     let scope = scope_of(&state, caller.as_ref());
-    if let Err(refused) = require_visible(&state, &scope, &hash).await {
-        return refused;
-    }
-    document_detail_page(&state, &scope, hash, dq)
+    // The hash lock is taken with the visibility check and held by the page
+    // while it reads this document's customer, assignments, details and notes:
+    // a refile to another customer cannot land between the check and those
+    // reads, so the page never shows a document's metadata after it left scope.
+    let held = match lock_visible(&state, &scope, &hash).await {
+        Ok(held) => held,
+        Err(refused) => return refused,
+    };
+    document_detail_page(&state, &scope, hash, dq, held)
         .await
         .into_response()
 }
@@ -1654,6 +1661,7 @@ async fn document_detail_page(
     scope: &Scope,
     hash: String,
     dq: DetailQuery,
+    held: tokio::sync::OwnedMutexGuard<()>,
 ) -> Html<String> {
     let from_inbox = dq.from.as_deref() == Some("inbox");
     let row = match state.store.get(&hash).await {
@@ -1735,13 +1743,16 @@ async fn document_detail_page(
             ))
         }
     };
+    // Every per-document metadata read is done: release the lock before the
+    // archive-wide neighbour scan and the render, which need not hold it.
+    drop(held);
+    // Display only: without the neighbour scan the page renders without its
+    // newer/older links.
     let (newer, older) = match visible_rows(state, scope).await {
         Ok(rows) => archive_neighbours(&rows, &hash),
         Err(e) => {
-            return render(&not_found_detail(
-                &hash,
-                format!("archive read failed: {e}"),
-            ))
+            eprintln!("document detail: neighbour lookup failed: {e} (no newer/older links)");
+            (None, None)
         }
     };
     let (suggestions, suggestions_note) = suggestions_for(state, &row, &assigns);
@@ -4008,12 +4019,16 @@ mod tests {
         // cancel the request.
         let lock = h.state.hash_lock(&key);
         let held = lock.lock().await;
+        let reached = crate::state::lock_probe::expect(&hash);
         let app = h.app.clone();
         let uri = format!("/documents/{hash}/delete");
         let req = tokio::spawn(async move { app.oneshot(post_form(&uri, "")).await });
-        // Under a loaded test run the request can take a while to reach the
-        // lock; give it time so the abort lands while it is parked there.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Abort only once the delete has reached the lock (it signals just
+        // before taking it), so the abort lands while it is parked there.
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached)
+            .await
+            .expect("the delete never reached the document's lock")
+            .expect("probe dropped");
         req.abort();
         assert!(req.await.expect_err("aborted").is_cancelled());
         assert!(h.state.store.get(&hash).await.expect("get").is_some());
@@ -4031,8 +4046,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(done, "the cancelled delete did not finish");
-        // And it released the lock when it was done.
-        assert!(lock.try_lock().is_ok());
+        // And it released the lock when it was done: the guard is dropped just
+        // after the original goes, so wait for it rather than sampling once.
+        let reacquired = tokio::time::timeout(std::time::Duration::from_secs(5), lock.lock()).await;
+        assert!(reacquired.is_ok(), "the delete never released the lock");
     }
 
     /// Slice B: the duplicate check runs before the lock, so a document can be
@@ -7261,9 +7278,9 @@ mod tests {
     // ---- notes ---------------------------------------------------------------
 
     /// A note shows on the document page with its author (an em dash when the
-    /// note has none) and time, newest first, and its text is escaped.
-    /// Disable: make `note_add` skip `add_note`, drop the `.rev()` in
-    /// `document_detail_page`, or print the text with `|safe`.
+    /// note has none), and its text is escaped. The order is pinned separately
+    /// (`notes_render_newest_first_by_time_then_id`), with fixed times.
+    /// Disable: make `note_add` skip `add_note`, or print the text with `|safe`.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_added_note_is_shown_with_its_author_newest_first() {
         let h = harness().await;
@@ -7276,8 +7293,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(loc.as_deref(), Some(format!("/documents/{hash}").as_str()));
-        // Written second, by nobody signed in, with markup in it. Two notes in
-        // one millisecond still order by id.
+        // Written second, by nobody signed in, with markup in it.
         let (status, _, _) = send(&h, post_form(&uri, "text=%3Cb%3Ezweite+Notiz%3C%2Fb%3E")).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
@@ -7296,13 +7312,48 @@ mod tests {
             "the text is escaped"
         );
         assert!(!page.contains("<b>zweite Notiz</b>"));
-        let at = |needle: &str| page.find(needle).expect("note on the page");
-        assert!(at("&lt;b&gt;zweite") < at("erste Notiz"), "newest first");
         let rows = h.state.store.meta().notes_for(&hash).await.expect("notes");
         assert_eq!(
             rows.iter().map(|n| n.author.as_deref()).collect::<Vec<_>>(),
             vec![Some("oidc:t"), None]
         );
+    }
+
+    /// The page lists notes newest first by creation time, and notes with the
+    /// same time by id, highest first. The times are fixed, not the clock.
+    /// Disable: drop the `.rev()` in `document_detail_page`, or change the
+    /// order in `MetaStore::notes_for`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notes_render_newest_first_by_time_then_id() {
+        let h = harness().await;
+        let hash = seed(&h, b"notes order").await;
+        let meta = h.state.store.meta();
+        // Ids are `max(largest + 1, created ms)`: 500, 1000, 1001 (the same
+        // time as the one before it, so only the id separates them), 2000.
+        meta.add_note(&hash, "note-oldest", None, 500)
+            .await
+            .expect("oldest");
+        meta.add_note(&hash, "note-tie-a", None, 1000)
+            .await
+            .expect("tie a");
+        meta.add_note(&hash, "note-tie-b", None, 1000)
+            .await
+            .expect("tie b");
+        meta.add_note(&hash, "note-newest", None, 2000)
+            .await
+            .expect("newest");
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let at = |needle: &str| {
+            page.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
+        assert!(at("note-newest") < at("note-tie-b"), "newest time first");
+        assert!(
+            at("note-tie-b") < at("note-tie-a"),
+            "same time: higher id first"
+        );
+        assert!(at("note-tie-a") < at("note-oldest"), "oldest last");
     }
 
     /// A blank note and one over the limit are a 400 and add nothing; exactly
