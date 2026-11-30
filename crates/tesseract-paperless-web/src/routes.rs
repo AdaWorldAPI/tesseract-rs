@@ -7078,18 +7078,23 @@ mod tests {
         assert_eq!(loc.as_deref(), Some(format!("/documents/{hash}").as_str()));
         // Written second, by nobody signed in, with markup in it. Two notes in
         // one millisecond still order by id.
-        let (status, _, _) = send(
-            &h,
-            post_form(&uri, "text=%3Cb%3Ezweite+Notiz%3C%2Fb%3E"),
-        )
-        .await;
+        let (status, _, _) = send(&h, post_form(&uri, "text=%3Cb%3Ezweite+Notiz%3C%2Fb%3E")).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("erste Notiz"), "{page}");
-        assert!(page.contains("oidc:t"), "the author is the caller's subject");
-        assert!(page.contains("\u{2014}"), "a note without an author shows a dash");
-        assert!(page.contains("&lt;b&gt;zweite Notiz"), "the text is escaped");
+        assert!(
+            page.contains("oidc:t"),
+            "the author is the caller's subject"
+        );
+        assert!(
+            page.contains("\u{2014}"),
+            "a note without an author shows a dash"
+        );
+        assert!(
+            page.contains("&lt;b&gt;zweite Notiz"),
+            "the text is escaped"
+        );
         assert!(!page.contains("<b>zweite Notiz</b>"));
         let at = |needle: &str| page.find(needle).expect("note on the page");
         assert!(at("&lt;b&gt;zweite") < at("erste Notiz"), "newest first");
@@ -7108,14 +7113,20 @@ mod tests {
         let h = harness().await;
         let hash = seed(&h, b"notes invalid").await;
         let uri = format!("/documents/{hash}/notes");
-        let too_long = format!("text={}", "x".repeat(tesseract_paperless::archive_meta::MAX_NOTE_CHARS + 1));
+        let too_long = format!(
+            "text={}",
+            "x".repeat(tesseract_paperless::archive_meta::MAX_NOTE_CHARS + 1)
+        );
         for body in ["text=".to_string(), "text=+%0A+".to_string(), too_long] {
             let (status, _, _) = send(&h, post_form(&uri, &body)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body:.20}");
         }
         let meta = h.state.store.meta();
         assert_eq!(meta.notes_for(&hash).await.expect("notes"), Vec::new());
-        let fits = format!("text={}", "x".repeat(tesseract_paperless::archive_meta::MAX_NOTE_CHARS));
+        let fits = format!(
+            "text={}",
+            "x".repeat(tesseract_paperless::archive_meta::MAX_NOTE_CHARS)
+        );
         let (status, _, _) = send(&h, post_form(&uri, &fits)).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(meta.notes_for(&hash).await.expect("notes").len(), 1);
@@ -7152,7 +7163,11 @@ mod tests {
         let theirs = seed(&h, b"notes theirs").await;
         let meta = h.state.store.meta();
         let note = meta.add_note(&theirs, "keep", None, 1).await.expect("note");
-        for id in [note.note_id.to_string(), "999".to_string(), "abc".to_string()] {
+        for id in [
+            note.note_id.to_string(),
+            "999".to_string(),
+            "abc".to_string(),
+        ] {
             let (status, _, _) = send(
                 &h,
                 post_form(&format!("/documents/{mine}/notes/{id}/delete"), ""),
@@ -7173,7 +7188,10 @@ mod tests {
         let h = harness_with(Some(POLICY)).await;
         let (k01, k02, _) = three_customers(&h).await;
         let meta = h.state.store.meta();
-        let foreign = meta.add_note(&k02, "k02 only", None, 1).await.expect("note");
+        let foreign = meta
+            .add_note(&k02, "k02 only", None, 1)
+            .await
+            .expect("note");
         let (status, _, _) = send(
             &h,
             as_role(

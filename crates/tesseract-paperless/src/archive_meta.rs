@@ -1379,7 +1379,13 @@ impl MetaStore {
             author: author.map(str::to_string),
             created_ms: now_ms,
         };
-        upsert(&self.notes, &[col::NOTE_ID], note_batch(&row)?, notes_schema()).await?;
+        upsert(
+            &self.notes,
+            &[col::NOTE_ID],
+            note_batch(&row)?,
+            notes_schema(),
+        )
+        .await?;
         Ok(row)
     }
 
@@ -2751,7 +2757,9 @@ mod tests {
         {
             let db = lancedb::connect(&uri).execute().await.expect("connect");
             let s = MetaStore::open(&db).await.expect("open");
-            s.add_note("h", "bleibt", Some("anna"), 1).await.expect("add");
+            s.add_note("h", "bleibt", Some("anna"), 1)
+                .await
+                .expect("add");
         }
         let db = lancedb::connect(&uri).execute().await.expect("connect");
         let s = MetaStore::open(&db).await.expect("reopen");
