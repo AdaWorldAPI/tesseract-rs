@@ -56,11 +56,10 @@ jobs:
     # required alongside it, or the build fails with "File not found".
     - name: Install protoc (for lance-encoding)
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
-    # Workspace sweep pin (lance-graph / ndarray 1.98.1 line): 1.98.1, matching the
-    # repo's rust-toolchain.toml. ndarray's rust-version = 1.95 floor is
+    # Workspace sweep pin, matching the repo's rust-toolchain.toml. ndarray's rust-version = 1.95 floor is
     # satisfied a fortiori.
-    - name: Rust 1.99.0 toolchain
-      run: rustup toolchain install 1.99.0 --profile minimal --component clippy --component rustfmt && rustup default 1.99.0
+    - name: Rust 1.100.1 toolchain
+      run: rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt && rustup default 1.100.1
     - name: Build (core)
       working-directory: tesseract-rs
       run: cargo build -p tesseract-core --verbose
@@ -313,13 +312,12 @@ jobs:
       with:
         repository: AdaWorldAPI/OGAR
         path: OGAR
-    # Workspace sweep pin (lance-graph / ndarray 1.98.1 line): 1.98.1, matching the
-    # repo's rust-toolchain.toml.
-    - name: Rust 1.99.0 toolchain
-      run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
+    # Workspace sweep pin, matching the repo's rust-toolchain.toml.
+    - name: Rust 1.100.1 toolchain
+      run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
     - name: Quality (resolution ladder, ocr)
       working-directory: tesseract-rs
-      run: cargo +1.99.0 test -p tesseract-ocr --test quality_resolution_grid --verbose
+      run: cargo +1.100.1 test -p tesseract-ocr --test quality_resolution_grid --verbose
     - name: Quality (typography overlay, ocr-pdf)
       working-directory: tesseract-rs
-      run: cargo +1.99.0 test -p tesseract-ocr-pdf --test typography_overlay --verbose
+      run: cargo +1.100.1 test -p tesseract-ocr-pdf --test typography_overlay --verbose

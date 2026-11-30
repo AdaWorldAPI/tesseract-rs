@@ -821,9 +821,11 @@ impl<'a> RecodeBeamSearch<'a> {
                 }
             }
             total_beam = 0;
-            for index in 0..K_NUM_BEAMS {
+            // `self.beams[t]` is a `[MinHeap; K_NUM_BEAMS]`, so enumerating it
+            // visits exactly indices `0..K_NUM_BEAMS` in order.
+            for (index, heap) in self.beams[t].iter().enumerate() {
                 if cont_from_index(index) == NC_ANYTHING {
-                    total_beam += self.beams[t][index].len();
+                    total_beam += heap.len();
                 }
             }
             g += 1;
