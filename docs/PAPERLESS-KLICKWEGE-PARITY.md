@@ -12,7 +12,7 @@ Codegraph pipeline (lance-graph PR #2000) could prove about our side.
   - Detail tabs: `DocumentDetailNavIDs`.
   - Actions: the `(click)` handlers of the document list, the bulk editor and the detail page.
 - **tesseract-paperless-web:** this branch. `routes::router()` is the complete list of entry
-  points, with 27 routes. It was read in full, so "missing" below means no route exists.
+  points, with 27 routes at the time of the Codegraph run below (29 since the details and ASN routes). It was read in full, so "missing" below means no route exists.
 - **Codegraph:**
   - Charon `c69e231` (the commit the PR #2000 probe used) → `ruff_charon import` →
     `cg_query` (lance-graph `ba04c26`).
@@ -40,7 +40,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | `/view/:id` (saved view) | — | ✗ no saved views. The desktop folders are the nearest thing (one fixed view per definition). | — |
 | `/documents/:id` | `/documents/:hash` | ◐ see "Document detail" | H, body? |
 | `/documents/:id/:section` | — | ✗ one page, no tabs | — |
-| `/asn/:id` | — | ✗ no archive serial number | — |
+| `/asn/:id` | `/asn/:n` | ✅ redirects to the document holding that archive serial number; a number nobody holds, a non-number and a number held by a document the caller may not see are the same 404 | not in the Codegraph run (added after it) |
 | `/attributes/tags` | `/definitions?kind=tag` | ◐ create, rename, matching rule, retire; no colour, no inbox tag | H, body? |
 | `/attributes/correspondents` | `/definitions?kind=correspondent` | ◐ as tags | H, body? |
 | `/attributes/documenttypes` | `/definitions?kind=document_type` | ◐ as tags | H, body? |
@@ -65,7 +65,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 
 | paperless-ngx tab / action | Ours | Parity |
 |---|---|---|
-| Details (title, ASN, created date, correspondent, type, storage path, tags) | assign / unassign per kind | ◐ correspondent, type and tags only; no title edit, no ASN, no storage path |
+| Details (title, ASN, created date, correspondent, type, storage path, tags) | `POST …/details` (title, created day, ASN); assign / unassign per kind | ◐ title, created day (`YYYY-MM-DD`, a real calendar day), archive serial number (a positive integer, unique across the archive; a taken number is refused with a 409), correspondent, type and tags; the title replaces the filename in the list and its title sorts; no storage path. Not yet in the S3 metadata copy. |
 | AUTO suggestions | `POST …/accept` | ✅ matching algorithms transcribed (S-8), accept one suggestion |
 | Content | text and regions on the page | ✅ read only |
 | Metadata | MIME, source, pages, confidence, hash | ◐ no original/archive checksums or PDF metadata |

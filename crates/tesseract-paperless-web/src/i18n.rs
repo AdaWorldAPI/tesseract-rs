@@ -232,6 +232,12 @@ pub fn de(en: &str) -> Option<&'static str> {
             "Das Original fehlt: Dieses Dokument wurde gespeichert, bevor Originale aufbewahrt wurden. Laden Sie dieselbe Datei erneut hoch, um es anzuhängen."
         }
         "Metadata" => "Metadaten",
+        "Details" => "Details",
+        "Title" => "Titel",
+        "Created" => "Erstellt am",
+        "Archive serial number" => "Archivnummer (ASN)",
+        "Next free" => "Nächste freie",
+        "Save details" => "Details speichern",
         "not filed under a customer" => "keinem Kunden zugeordnet",
         "Customer code" => "Kundencode",
         "e.g. K01, empty to clear" => "z. B. K01, leer zum Entfernen",

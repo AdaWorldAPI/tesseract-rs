@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{{ filename }} — {{ self.brand().name }}{% endblock %}
+{% block title %}{% if title.is_empty() %}{{ filename }}{% else %}{{ title }}{% endif %} — {{ self.brand().name }}{% endblock %}
 {% block style %}
   .back { margin: 0 0 1rem; }
   .back a { text-decoration: none; font-weight: 600; }
@@ -50,6 +50,13 @@
     padding: .3rem .8rem; font-weight: 600; border-radius: var(--brand-radius-sm); cursor: pointer;
     background: transparent; color: inherit; border: 1px solid var(--brand-border);
   }
+  form.details label { display: flex; flex-direction: column; gap: .2rem; margin-bottom: .6rem; font-size: .85rem; color: var(--brand-muted); }
+  form.details input {
+    padding: .3rem; border-radius: var(--brand-radius-sm); border: 1px solid var(--brand-border);
+    background: var(--brand-card-bg); color: var(--brand-fg); font-size: .95rem;
+  }
+  form.details .asn-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+  form.details .asn-row input { flex: 1 1 8rem; }
   form.delete { margin-top: .5rem; }
   button.danger {
     padding: .55rem 1rem; font-weight: 600; border: 0; border-radius: var(--brand-radius-sm); cursor: pointer;
@@ -63,8 +70,9 @@
   {% if let Some(msg) = error %}
   <div class="error" role="alert">{{ msg }}</div>
   {% else %}
-  <h1>{{ filename }}</h1>
+  <h1>{% if title.is_empty() %}{{ filename }}{% else %}{{ title }}{% endif %}</h1>
   <div class="meta">
+    {% if !title.is_empty() %}<span>{{ filename }}</span>{% endif %}
     <span>{{ mime }}</span>
     <span>{{ source }}</span>
     <span>{{ page_count }} {% if page_count == 1 %}{{ self.t("page") }}{% else %}{{ self.t("pages") }}{% endif %}</span>
@@ -74,6 +82,26 @@
   </div>
   <div class="a2-duo doc-duo">
   <section class="pane pane-folders">
+  <div class="card">
+    <h2>{{ self.t("Details") }}</h2>
+    <form class="details" action="/documents/{{ hash_hex }}/details" method="post">
+      {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
+      <label>{{ self.t("Title") }}
+        <input name="title" maxlength="256" value="{{ title }}">
+      </label>
+      <label>{{ self.t("Created") }}
+        <input name="created" type="date" value="{{ created_day }}">
+      </label>
+      <label>{{ self.t("Archive serial number") }}
+        <span class="asn-row">
+          <input name="asn" inputmode="numeric" pattern="[0-9]*" value="{{ asn }}">
+          <button type="button" class="secondary" data-next-asn="{{ next_asn }}" onclick="this.form.asn.value = this.dataset.nextAsn">{{ self.t("Next free") }}: {{ next_asn }}</button>
+        </span>
+      </label>
+      <button type="submit" class="act">{{ self.t("Save details") }}</button>
+    </form>
+  </div>
+
   <div class="card">
     <h2>{{ self.t("Metadata") }}</h2>
     <div class="customer">
