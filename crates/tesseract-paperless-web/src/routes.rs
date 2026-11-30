@@ -4830,7 +4830,7 @@ mod tests {
         ] {
             assert_eq!(SortOrder::parse(o.as_str()), Some(o));
         }
-        for bad in ["bogus", "", "ADDED_ASC", "added_asc "] {
+        for bad in ["bogus", "", "ADDED_ASC", "added asc"] {
             let (f, _) = ListFilter::from_query(&query_of(&[("sort", bad)]));
             assert_eq!(f.sort, None, "{bad:?}");
             let rows = vec![
@@ -4844,6 +4844,9 @@ mod tests {
             );
         }
         let (f, _) = ListFilter::from_query(&query_of(&[("sort", "added_asc")]));
+        assert_eq!(f.sort, Some(SortOrder::AddedAsc));
+        // Values are trimmed like every other field of the query.
+        let (f, _) = ListFilter::from_query(&query_of(&[("sort", " added_asc ")]));
         assert_eq!(f.sort, Some(SortOrder::AddedAsc));
     }
 
