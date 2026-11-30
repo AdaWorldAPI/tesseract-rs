@@ -1866,6 +1866,31 @@ impl MetaStore {
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
+        self.import_inner(snapshot, live_hashes, true).await
+    }
+
+    /// [`Self::import`] for a retry of held documents (a restore over a live
+    /// archive): the same, except that saved views are not imported. Saved
+    /// views belong to no document, so the live-hash filter cannot keep a
+    /// retry from writing them; the retry imports the old snapshot again, and
+    /// a view deleted locally since the first restore would come back.
+    ///
+    /// # Errors
+    /// As [`Self::import`].
+    pub async fn import_held(
+        &self,
+        snapshot: &MetaSnapshot,
+        live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        self.import_inner(snapshot, live_hashes, false).await
+    }
+
+    async fn import_inner(
+        &self,
+        snapshot: &MetaSnapshot,
+        live_hashes: &HashSet<String>,
+        saved_views: bool,
+    ) -> Result<(), StoreError> {
         let _write = self.writes.lock().await;
         for d in &snapshot.definitions {
             self.upsert_definition(d).await?;
@@ -1932,7 +1957,11 @@ impl MetaStore {
             .await?;
         self.import_notes_locked(&snapshot.notes, live_hashes)
             .await?;
-        self.import_saved_views_locked(&snapshot.saved_views).await
+        if saved_views {
+            self.import_saved_views_locked(&snapshot.saved_views)
+                .await?;
+        }
+        Ok(())
     }
 }
 

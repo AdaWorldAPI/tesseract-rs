@@ -965,7 +965,18 @@ pub async fn restore(
             } else {
                 local_now.intersection(&held).cloned().collect()
             };
-            store.meta().import(&snapshot, &live).await.map_err(local)?;
+            // A retry imports only the held documents' rows, and no saved
+            // views: those belong to no document, and a view deleted locally
+            // since the first restore must not come back.
+            if fresh {
+                store.meta().import(&snapshot, &live).await.map_err(local)?;
+            } else {
+                store
+                    .meta()
+                    .import_held(&snapshot, &live)
+                    .await
+                    .map_err(local)?;
+            }
             report.metadata = true;
         }
         Err(ReplicaError::Object(e)) if e.is_not_found() => {}
@@ -1424,6 +1435,10 @@ mod tests {
             .await
             .expect("assign");
         meta.mark_reviewed(&b, 3).await.expect("review b");
+        let view = meta
+            .add_saved_view(None, "Inbox", "q=inbox", 4)
+            .await
+            .expect("view");
         r.replicate(&src.store, &src.blobs, &no_lock)
             .await
             .expect("replicate");
@@ -1452,6 +1467,23 @@ mod tests {
             .mark_reviewed(&a, 9)
             .await
             .expect("review a locally");
+        // The first restore brought the saved view back; deleting it while
+        // held must survive the retry too.
+        assert_eq!(
+            dst.store
+                .meta()
+                .saved_views_for(None)
+                .await
+                .expect("views")
+                .len(),
+            1
+        );
+        assert!(dst
+            .store
+            .meta()
+            .delete_saved_view(None, view.view_id)
+            .await
+            .expect("delete view"));
 
         // Repair, then the retry a start performs.
         bucket
@@ -1472,6 +1504,10 @@ mod tests {
             .reviews
             .iter()
             .any(|v| v.content_sha256_hex == a && v.reviewed_at_unix_ms == 9));
+        assert!(
+            snap.saved_views.is_empty(),
+            "a deleted saved view came back"
+        );
 
         // The hold is gone, so the next pass uploads a snapshot with all of it.
         r.replicate(&dst.store, &dst.blobs, &no_lock)
