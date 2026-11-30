@@ -1354,7 +1354,21 @@ fn placed_words(
 ) -> Vec<tesseract_ocr_pdf::PlacedWord> {
     fn has_text(region: &ogar_doc_ir::Region) -> bool {
         region.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+            || region.cells.iter().any(|c| !c.text.trim().is_empty())
             || region.children.iter().any(has_text)
+    }
+    fn place(
+        text: &str,
+        bbox: &ogar_doc_ir::BBoxRail,
+        (img_w, img_h): (u32, u32),
+        out: &mut Vec<tesseract_ocr_pdf::PlacedWord>,
+    ) {
+        let (left, right) = rail_span(bbox.tl.x, bbox.br.x, img_w);
+        let (top, bottom) = rail_span(bbox.tl.y, bbox.br.y, img_h);
+        out.push(tesseract_ocr_pdf::PlacedWord {
+            text: text.to_string(),
+            box_: (left, top, right, bottom),
+        });
     }
     fn walk(
         region: &ogar_doc_ir::Region,
@@ -1367,6 +1381,19 @@ fn placed_words(
             }
             return;
         }
+        // A table's text lives in its cells, each read at its own place on
+        // the page; the region's own text (if any) would only repeat it.
+        if region.cells.iter().any(|c| !c.text.trim().is_empty()) {
+            let mut cells: Vec<&ogar_doc_ir::TableCell> = region.cells.iter().collect();
+            cells.sort_by_key(|c| (c.row, c.col));
+            for cell in cells {
+                let text = cell.text.trim();
+                if !text.is_empty() {
+                    place(text, &cell.bbox, (img_w, img_h), out);
+                }
+            }
+            return;
+        }
         let Some(text) = region
             .text
             .as_deref()
@@ -1375,12 +1402,7 @@ fn placed_words(
         else {
             return;
         };
-        let (left, right) = rail_span(region.bbox.tl.x, region.bbox.br.x, img_w);
-        let (top, bottom) = rail_span(region.bbox.tl.y, region.bbox.br.y, img_h);
-        out.push(tesseract_ocr_pdf::PlacedWord {
-            text: text.to_string(),
-            box_: (left, top, right, bottom),
-        });
+        place(text, &region.bbox, (img_w, img_h), out);
     }
 
     // The rails are fractions of the page, so the page's own pixel size does
@@ -5043,6 +5065,35 @@ mod tests {
         // constant): rails 10..20 of 255 on a 255-px image.
         let partial = page_of(vec![region(Some("p"), (10, 20), (30, 40), Vec::new())]);
         assert_eq!(placed_words(&partial, 255, 255)[0].box_, (10, 20, 31, 41));
+    }
+
+    /// A table's text is its cells, each placed at its own box, in row then
+    /// column order, so table values are searchable in the archive PDF.
+    /// Disable: drop the cell branch in `placed_words`.
+    #[test]
+    fn placed_words_include_table_cells() {
+        let cell =
+            |row: u8, col: u8, text: &str, tl: (u8, u8), br: (u8, u8)| ogar_doc_ir::TableCell {
+                row,
+                col,
+                text: text.to_string(),
+                bbox: ogar_doc_ir::BBoxRail {
+                    tl: ogar_doc_ir::Rail { x: tl.0, y: tl.1 },
+                    br: ogar_doc_ir::Rail { x: br.0, y: br.1 },
+                },
+                confidence: 90,
+            };
+        let mut table = region(None, (0, 0), (255, 255), Vec::new());
+        table.kind = RegionKind::Table;
+        table.cells = vec![
+            cell(1, 0, "b", (0, 128), (127, 255)),
+            cell(0, 0, "a", (0, 0), (127, 127)),
+            cell(0, 1, " ", (128, 0), (255, 127)),
+        ];
+        let words = placed_words(&page_of(vec![table]), 255, 255);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["a", "b"]);
+        assert_eq!(words[0].box_, (0, 0, 128, 128));
     }
 
     /// A container with text-bearing children contributes only the children,
