@@ -634,6 +634,25 @@ mod tests {
     }
 
     #[test]
+    fn inflate_bounded_stops_reading_at_the_cap() {
+        // The end-to-end test above cannot see the bound: later steps cut the
+        // samples to `need` anyway, so it passes even when the whole 1 MiB is
+        // inflated. This test reads `inflate_bounded` directly.
+        let stream = lopdf::Stream::new(gray_dict(4, 4), zlib(&vec![7u8; 1 << 20]));
+        let inflated = inflate_bounded(&stream, 16, 4).expect("inflate_bounded");
+        // Exactly the image size comes back.
+        assert_eq!(inflated, vec![7u8; 16]);
+        // `truncate` keeps the allocation, so the capacity shows how much the
+        // decompressor actually produced: without the cap it is the full
+        // 1 MiB.
+        assert!(
+            inflated.capacity() < 64 * 1024,
+            "inflated {} bytes for a 16-byte image",
+            inflated.capacity()
+        );
+    }
+
+    #[test]
     fn short_flate_stream_is_still_a_truncation_error() {
         let bytes = image_pdf(gray_dict(4, 4), zlib(&[1u8; 5]));
         assert!(matches!(
