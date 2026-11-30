@@ -299,6 +299,9 @@ pub struct MetaSnapshot {
     /// Every document's customer, as `(hash, customer code)`, sorted by hash.
     /// A snapshot taken before customers existed has none.
     pub customers: Vec<(String, String)>,
+    /// Every document's title, created day and ASN, sorted by hash. A
+    /// snapshot taken before details existed has none.
+    pub details: Vec<DetailsRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -630,9 +633,13 @@ fn details_from_batches(batches: &[RecordBatch]) -> Result<Vec<DetailsRow>, Stor
 fn day_shape_ok(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
 }
 
 fn hashes_from_batches(batches: &[RecordBatch]) -> Result<Vec<String>, StoreError> {
@@ -1181,31 +1188,16 @@ impl MetaStore {
         }
     }
 
-    /// Every details row, read under the write lock, sorted by hash. The
-    /// snapshot of the details table for the S3 copy; kept apart from
-    /// [`MetaSnapshot`] so that struct's literal construction elsewhere is
-    /// unchanged.
-    ///
-    /// # Errors
-    /// As [`Self::definitions`].
-    pub async fn export_details(&self) -> Result<Vec<DetailsRow>, StoreError> {
-        let _write = self.writes.lock().await;
-        self.all_details().await
-    }
-
-    /// Write details rows back. A row whose document is not in `live_hashes` is
+    /// Write details rows back, under the caller's write lock (part of
+    /// [`Self::import`]). A row whose document is not in `live_hashes` is
     /// dropped; a row whose ASN another document already holds is stored
     /// WITHOUT its ASN, so uniqueness survives a restore. Upserts, so importing
     /// twice changes nothing.
-    ///
-    /// # Errors
-    /// [`StoreError::Db`] on a write failure.
-    pub async fn import_details(
+    async fn import_details_locked(
         &self,
         rows: &[DetailsRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
-        let _write = self.writes.lock().await;
         let mut held: std::collections::HashMap<u32, String> = self
             .all_details()
             .await?
@@ -1327,11 +1319,13 @@ impl MetaStore {
         let reviews = reviews_from_batches(&collect(&self.reviews, None).await?)?;
         let mut customers = customers_from_batches(&collect(&self.customers, None).await?)?;
         customers.sort();
+        let details = self.all_details().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
             reviews,
             customers,
+            details,
         })
     }
 
@@ -1409,7 +1403,8 @@ impl MetaStore {
             .map_err(|_| StoreError::Malformed("customers batch assembly"))?;
             upsert(&self.customers, &[col::HASH], batch, customers_schema()).await?;
         }
-        Ok(())
+        self.import_details_locked(&snapshot.details, live_hashes)
+            .await
     }
 }
 
@@ -2123,9 +2118,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn details_round_trip_and_an_empty_set_removes_the_row() {
         let (_d, s) = fresh().await;
-        s.set_details("h", Some("  Stromrechnung  "), Some("2024-02-29"), Some(7), 5)
-            .await
-            .expect("set");
+        s.set_details(
+            "h",
+            Some("  Stromrechnung  "),
+            Some("2024-02-29"),
+            Some(7),
+            5,
+        )
+        .await
+        .expect("set");
         let row = s.details_of("h").await.expect("of").expect("row");
         assert_eq!(
             row,
@@ -2144,10 +2145,16 @@ mod tests {
             .expect("blank title");
         let row = s.details_of("h").await.expect("of").expect("row");
         assert_eq!((row.title, row.created_day, row.asn), (None, None, Some(7)));
-        assert_eq!(s.all_details().await.expect("all").len(), 1, "no second row");
-        s.set_details("h", None, None, None, 7).await.expect("clear");
+        assert_eq!(
+            s.all_details().await.expect("all").len(),
+            1,
+            "no second row"
+        );
+        s.set_details("h", None, None, None, 7)
+            .await
+            .expect("clear");
         assert_eq!(s.details_of("h").await.expect("of"), None);
-        assert!(s.all_details().await.expect("all").is_empty());
+        assert_eq!(s.all_details().await.expect("all"), Vec::new());
     }
 
     /// An ASN another document holds is refused and nothing is written; the
@@ -2170,13 +2177,19 @@ mod tests {
         s.set_details("a", Some("A again"), None, Some(5), 3)
             .await
             .expect("own asn again");
-        s.set_details("b", None, None, Some(6), 4).await.expect("b 6");
+        s.set_details("b", None, None, Some(6), 4)
+            .await
+            .expect("b 6");
         assert_eq!(s.hash_for_asn(6).await.expect("asn").as_deref(), Some("b"));
         assert_eq!(s.hash_for_asn(9).await.expect("asn"), None);
         assert_eq!(s.next_asn().await.expect("next"), 7);
         // A freed number can be taken by another document.
-        s.set_details("a", Some("A"), None, None, 5).await.expect("free");
-        s.set_details("c", None, None, Some(5), 6).await.expect("c 5");
+        s.set_details("a", Some("A"), None, None, 5)
+            .await
+            .expect("free");
+        s.set_details("c", None, None, Some(5), 6)
+            .await
+            .expect("c 5");
     }
 
     /// A title over the limit, a malformed day and an ASN of 0 are refused
@@ -2199,7 +2212,7 @@ mod tests {
                 "{title:?} {day:?} {asn:?}: {r:?}"
             );
         }
-        assert!(s.all_details().await.expect("all").is_empty());
+        assert_eq!(s.all_details().await.expect("all"), Vec::new());
         let fits = "ä".repeat(MAX_TITLE_CHARS);
         s.set_details("h", Some(&fits), None, None, 1)
             .await
@@ -2251,7 +2264,7 @@ mod tests {
     /// never lets a restore put one ASN on two documents (the later row keeps
     /// its title and day but loses the number).
     /// Disable: drop the live filter or the ASN-conflict clearing in
-    /// `import_details`.
+    /// `import_details_locked`, or its call from `import`.
     #[tokio::test(flavor = "multi_thread")]
     async fn details_survive_export_and_import_with_asns_unique() {
         let (_a, src) = fresh().await;
@@ -2264,10 +2277,10 @@ mod tests {
         src.set_details("gone", Some("Gone"), None, None, 1)
             .await
             .expect("gone");
-        let mut rows = src.export_details().await.expect("export");
-        assert_eq!(rows.len(), 3);
+        let mut snapshot = src.export().await.expect("export");
+        assert_eq!(snapshot.details.len(), 3);
         // A hand-edited snapshot that gives h3 the number h1 holds.
-        rows.push(DetailsRow {
+        snapshot.details.push(DetailsRow {
             content_sha256_hex: "h3".into(),
             title: Some("Three".into()),
             created_day: None,
@@ -2276,17 +2289,28 @@ mod tests {
         });
         let (_b, dst) = fresh().await;
         let live = set(&["h1", "h2", "h3"]);
-        dst.import_details(&rows, &live).await.expect("import");
-        dst.import_details(&rows, &live).await.expect("again");
+        dst.import(&snapshot, &live).await.expect("import");
+        dst.import(&snapshot, &live).await.expect("again");
         assert_eq!(dst.all_details().await.expect("all").len(), 3, "idempotent");
         assert_eq!(
-            dst.details_of("h1").await.expect("h1").expect("row").created_day,
+            dst.details_of("h1")
+                .await
+                .expect("h1")
+                .expect("row")
+                .created_day,
             Some("2024-01-02".to_string())
         );
-        assert_eq!(dst.hash_for_asn(10).await.expect("asn").as_deref(), Some("h1"));
+        assert_eq!(
+            dst.hash_for_asn(10).await.expect("asn").as_deref(),
+            Some("h1")
+        );
         let h3 = dst.details_of("h3").await.expect("h3").expect("row");
         assert_eq!((h3.title.as_deref(), h3.asn), (Some("Three"), None));
-        assert_eq!(dst.details_of("gone").await.expect("gone"), None, "not live");
+        assert_eq!(
+            dst.details_of("gone").await.expect("gone"),
+            None,
+            "not live"
+        );
     }
 
     /// The details table is opened, not recreated, on a reopen.

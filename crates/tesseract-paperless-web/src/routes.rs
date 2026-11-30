@@ -2478,8 +2478,7 @@ async fn asn_redirect(
             )
         }
     };
-    if let Err(refused) = require_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await
-    {
+    if let Err(refused) = require_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await {
         return refused;
     }
     Redirect::to(&format!("/documents/{hash}")).into_response()
@@ -6733,7 +6732,10 @@ mod tests {
         );
         let (status, _, _) = send(&h, post_form(&uri, "title=&created=&asn=")).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(h.state.store.meta().details_of(&hash).await.expect("of"), None);
+        assert_eq!(
+            h.state.store.meta().details_of(&hash).await.expect("of"),
+            None
+        );
     }
 
     /// `/asn/N` redirects to the document holding the number; a number nobody
@@ -6756,7 +6758,11 @@ mod tests {
         for (n, want) in [("9", &a), ("10", &b)] {
             let (status, loc, _) = send(&h, get_req(&format!("/asn/{n}"))).await;
             assert_eq!(status, StatusCode::SEE_OTHER, "{n}");
-            assert_eq!(loc.as_deref(), Some(format!("/documents/{want}").as_str()), "{n}");
+            assert_eq!(
+                loc.as_deref(),
+                Some(format!("/documents/{want}").as_str()),
+                "{n}"
+            );
         }
         for n in ["11", "0", "abc", "-1"] {
             let (status, _, _) = send(&h, get_req(&format!("/asn/{n}"))).await;
@@ -6774,8 +6780,12 @@ mod tests {
         let h = harness_with(Some(POLICY)).await;
         let (k01, k02, _) = three_customers(&h).await;
         let meta = h.state.store.meta();
-        meta.set_details(&k01, None, None, Some(4), 1).await.expect("k01");
-        meta.set_details(&k02, None, None, Some(5), 1).await.expect("k02");
+        meta.set_details(&k01, None, None, Some(4), 1)
+            .await
+            .expect("k01");
+        meta.set_details(&k02, None, None, Some(5), 1)
+            .await
+            .expect("k02");
         let (foreign, _, _) = send(&h, as_role(get_req("/asn/5"), "paperless.k01")).await;
         let (unheld, _, _) = send(&h, as_role(get_req("/asn/99"), "paperless.k01")).await;
         assert_eq!(foreign, StatusCode::NOT_FOUND);
@@ -6826,11 +6836,17 @@ mod tests {
         }
         let (_, _, body) = send(&h, get_req("/documents?sort=title_asc")).await;
         assert!(!body.contains("doc.png"), "a title replaces the filename");
-        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle} missing"));
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
         assert!(at("alpha letter") < at("Mike.png"), "{body}");
         assert!(at("Mike.png") < at("Zulu invoice"));
         let (_, _, body) = send(&h, get_req("/documents?sort=title_desc")).await;
-        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle} missing"));
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
         assert!(at("Zulu invoice") < at("Mike.png"));
         assert!(at("Mike.png") < at("alpha letter"));
     }

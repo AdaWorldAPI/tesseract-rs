@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, MetaKind, MetaSnapshot, ReviewRow, Source,
+    AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, ReviewRow, Source,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -169,6 +169,19 @@ pub struct SnapshotFile {
     /// customers existed, which then restores with none.
     #[serde(default)]
     customers: Vec<CustomerJson>,
+    /// Each document's title, created day and ASN. Absent in a snapshot
+    /// written before details existed, which then restores with none.
+    #[serde(default)]
+    details: Vec<DetailsJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DetailsJson {
+    content_sha256_hex: String,
+    title: Option<String>,
+    created_day: Option<String>,
+    asn: Option<u32>,
+    updated_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +234,17 @@ impl SnapshotFile {
                 .map(|(h, c)| CustomerJson {
                     content_sha256_hex: h.clone(),
                     customer: c.clone(),
+                })
+                .collect(),
+            details: s
+                .details
+                .iter()
+                .map(|d| DetailsJson {
+                    content_sha256_hex: d.content_sha256_hex.clone(),
+                    title: d.title.clone(),
+                    created_day: d.created_day.clone(),
+                    asn: d.asn,
+                    updated_ms: d.updated_ms,
                 })
                 .collect(),
         }
@@ -278,6 +302,17 @@ impl SnapshotFile {
                 .customers
                 .iter()
                 .map(|c| (c.content_sha256_hex.clone(), c.customer.clone()))
+                .collect(),
+            details: self
+                .details
+                .iter()
+                .map(|d| DetailsRow {
+                    content_sha256_hex: d.content_sha256_hex.clone(),
+                    title: d.title.clone(),
+                    created_day: d.created_day.clone(),
+                    asn: d.asn,
+                    updated_ms: d.updated_ms,
+                })
                 .collect(),
         })
     }
@@ -1624,5 +1659,33 @@ mod tests {
         restore(&r, &dst.store, &dst.blobs).await.expect("restore");
         let key = ContentSha256::of(bytes);
         assert_eq!(dst.blobs.get(&key).expect("get").as_deref(), Some(bytes));
+    }
+
+    /// Details travel through the S3 snapshot JSON, and a snapshot written
+    /// before details existed still loads, with none. Disable: drop `details`
+    /// from `from_snapshot` or `to_snapshot`, or the `serde(default)`.
+    #[test]
+    fn details_survive_the_snapshot_json_and_old_snapshots_still_load() {
+        let snapshot = MetaSnapshot {
+            details: vec![DetailsRow {
+                content_sha256_hex: "h1".into(),
+                title: Some("Rechnung".into()),
+                created_day: Some("2026-01-31".into()),
+                asn: Some(7),
+                updated_ms: 5,
+            }],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").details,
+            snapshot.details
+        );
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("details");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old.to_snapshot().expect("snapshot").details.is_empty());
     }
 }
