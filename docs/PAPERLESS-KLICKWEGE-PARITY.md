@@ -12,7 +12,7 @@ Codegraph pipeline (lance-graph PR #2000) could prove about our side.
   - Detail tabs: `DocumentDetailNavIDs`.
   - Actions: the `(click)` handlers of the document list, the bulk editor and the detail page.
 - **tesseract-paperless-web:** this branch. `routes::router()` is the complete list of entry
-  points, with 27 routes at the time of the Codegraph run below (29 since the details and ASN routes). It was read in full, so "missing" below means no route exists.
+  points, with 27 routes at the time of the Codegraph run below (29 since the details and ASN routes, 31 since the notes routes). It was read in full, so "missing" below means no route exists.
 - **Codegraph:**
   - Charon `c69e231` (the commit the PR #2000 probe used) → `ruff_charon import` →
     `cg_query` (lance-graph `ba04c26`).
@@ -70,11 +70,11 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | Content | text and regions on the page | ✅ read only |
 | Metadata | MIME, source, pages, confidence, hash | ◐ no original/archive checksums or PDF metadata |
 | Preview (PDF viewer, zoom) | `GET …/preview`, `GET …/archive.pdf` | ◐ the original beside the details (dual page: folders left, preview right) and a searchable archive PDF built on request from the original and its recognized text, branded in its document information; no zoom control of our own (the browser's PDF viewer zooms). Both need the kept original: for a document stored before originals were kept, the page shows a note instead and the routes return 404; uploading the same file again attaches it |
-| Notes | — | ✗ |
+| Notes | `POST …/notes` (text), `POST …/notes/:id/delete` | ◐ add and delete short notes (1 to 2000 characters, trimmed), listed newest first with the author (the signed-in subject; none without sign-in) and the time; a note id of another document is refused with a 404; no edit. Notes are part of the metadata snapshot and its S3 copy. |
 | Permissions | — | ◐ customer field (`POST …/customer`), no per-user permissions |
 | History | — | ✗ |
 | Duplicates | — | ◐ the S-2 gate stops an exact duplicate at upload (same SHA-256) and opens the existing document; no near-duplicate tab |
-| Download | `GET …/original`, `GET …/archive.pdf?download=1` | ✅ original and archive version |
+| Download | `GET …/original`, `GET …/archive.pdf?download=1` | ✅ original and archive version. Both need the kept original: for a document stored before originals were kept, both routes return 404 and the detail page hides the links; uploading the same file again attaches it |
 | Delete | `POST …/delete` | ◐ no trash, no undo |
 | Mark reviewed (inbox) | `POST …/review` | ✅ ("next" goes to the next unreviewed document) |
 | Previous / next document | — | ✗ |

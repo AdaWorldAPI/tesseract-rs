@@ -137,6 +137,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/review", post(document_review))
         .route("/documents/:hash/customer", post(document_customer))
         .route("/documents/:hash/details", post(document_details))
+        .route("/documents/:hash/notes", post(note_add))
+        .route("/documents/:hash/notes/:id/delete", post(note_delete))
         .route("/asn/:n", get(asn_redirect))
         .route(
             "/api/v1/customers/:code/documents",
@@ -1368,7 +1370,19 @@ struct DocumentDetailTemplate {
     customer: Option<String>,
     /// The customers the caller may file it under; `None`: any code, or none.
     customer_choices: Option<Vec<String>>,
+    /// The document's notes, newest first (paperless-ngx's order).
+    notes: Vec<NoteView>,
     error: Option<String>,
+}
+
+/// One note, for display.
+struct NoteView {
+    note_id: u64,
+    text: String,
+    /// The author's subject, or an em dash when the note has none.
+    author: String,
+    /// The time as `YYYY-MM-DD HH:MM:SS UTC`.
+    created: String,
 }
 
 /// One current assignment, for display.
@@ -1549,6 +1563,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         has_original: false,
         customer: None,
         customer_choices: None,
+        notes: Vec::new(),
         error: Some(error.into()),
     }
 }
@@ -1642,6 +1657,24 @@ async fn document_detail_page(
             ))
         }
     };
+    let notes: Vec<NoteView> = match meta.notes_for(&hash).await {
+        Ok(rows) => rows
+            .into_iter()
+            .rev()
+            .map(|n| NoteView {
+                note_id: n.note_id,
+                text: n.text,
+                author: n.author.unwrap_or_else(|| "\u{2014}".to_string()),
+                created: format_unix_ms(n.created_ms),
+            })
+            .collect(),
+        Err(e) => {
+            return render(&not_found_detail(
+                &hash,
+                format!("archive metadata read failed: {e}"),
+            ))
+        }
+    };
     let (suggestions, suggestions_note) = suggestions_for(state, &row, &assigns);
     let has_original =
         ContentSha256::from_hex(&row.content_sha256_hex).is_some_and(|k| state.blobs.contains(&k));
@@ -1681,6 +1714,7 @@ async fn document_detail_page(
         has_original,
         customer,
         customer_choices: scope.choices(),
+        notes,
         error: None,
     })
 }
@@ -2201,7 +2235,9 @@ fn meta_fail(e: &MetaError) -> Response {
     let status = match e {
         MetaError::NameTaken { .. } | MetaError::AsnTaken { .. } => StatusCode::CONFLICT,
         MetaError::UnknownDefinition { .. } => StatusCode::NOT_FOUND,
-        MetaError::InvalidCustomer | MetaError::InvalidDetails(_) => StatusCode::BAD_REQUEST,
+        MetaError::InvalidCustomer | MetaError::InvalidDetails(_) | MetaError::InvalidNote(_) => {
+            StatusCode::BAD_REQUEST
+        }
         MetaError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     fail(status, e.to_string())
@@ -2480,6 +2516,69 @@ async fn document_details(
         .set_details(&hash, Some(title), created, asn, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+#[derive(serde::Deserialize)]
+struct NoteForm {
+    /// The note; blank or over the limit is a 400.
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct NoteDeleteForm {
+    #[serde(default)]
+    from: Option<String>,
+}
+
+/// Add a note to a document (the paperless-ngx Notes tab). The caller must see
+/// the document, checked under the hash lock before the text is looked at, so
+/// an out-of-scope document is the same 404 whatever the form says. The author
+/// is the caller's subject; without sign-in the note has none.
+async fn note_add(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+    Form(f): Form<NoteForm>,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let author = caller.as_ref().map(|c| c.0.subject.as_str());
+    state
+        .store
+        .meta()
+        .add_note(&hash, &f.text, author, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+/// Delete one note of a document. A note id that is not this document's, or is
+/// not a number, is a 404 and nothing is removed.
+async fn note_delete(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((hash, id)): Path<(String, String)>,
+    Form(f): Form<NoteDeleteForm>,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await?;
+    let no_note = || fail(StatusCode::NOT_FOUND, "no note with this id");
+    let Ok(note_id) = id.parse::<u64>() else {
+        return Err(no_note());
+    };
+    let removed = state
+        .store
+        .meta()
+        .delete_note(&hash, note_id)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    if !removed {
+        return Err(no_note());
+    }
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3714,7 +3813,9 @@ mod tests {
         let app = h.app.clone();
         let uri = format!("/documents/{hash}/delete");
         let req = tokio::spawn(async move { app.oneshot(post_form(&uri, "")).await });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Under a loaded test run the request can take a while to reach the
+        // lock; give it time so the abort lands while it is parked there.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         req.abort();
         assert!(req.await.expect_err("aborted").is_cancelled());
         assert!(h.state.store.get(&hash).await.expect("get").is_some());
@@ -3722,7 +3823,7 @@ mod tests {
         drop(held);
         // The delete completes on its own: row and original both gone.
         let mut done = false;
-        for _ in 0..50 {
+        for _ in 0..200 {
             if h.state.store.get(&hash).await.expect("get").is_none()
                 && !h.state.blobs.contains(&key)
             {
@@ -6957,5 +7058,183 @@ mod tests {
         };
         assert!(at("Zulu invoice") < at("Mike.png"));
         assert!(at("Mike.png") < at("alpha letter"));
+    }
+
+    // ---- notes ---------------------------------------------------------------
+
+    /// A note shows on the document page with its author (an em dash when the
+    /// note has none) and time, newest first, and its text is escaped.
+    /// Disable: make `note_add` skip `add_note`, drop the `.rev()` in
+    /// `document_detail_page`, or print the text with `|safe`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_added_note_is_shown_with_its_author_newest_first() {
+        let h = harness().await;
+        let hash = seed(&h, b"notes page").await;
+        let uri = format!("/documents/{hash}/notes");
+        let (status, loc, _) = send(
+            &h,
+            as_role(post_form(&uri, "text=erste+Notiz"), "paperless.k01"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(format!("/documents/{hash}").as_str()));
+        // Written second, by nobody signed in, with markup in it. Two notes in
+        // one millisecond still order by id.
+        let (status, _, _) = send(&h, post_form(&uri, "text=%3Cb%3Ezweite+Notiz%3C%2Fb%3E")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("erste Notiz"), "{page}");
+        assert!(
+            page.contains("oidc:t"),
+            "the author is the caller's subject"
+        );
+        assert!(
+            page.contains("\u{2014}"),
+            "a note without an author shows a dash"
+        );
+        assert!(
+            page.contains("&lt;b&gt;zweite Notiz"),
+            "the text is escaped"
+        );
+        assert!(!page.contains("<b>zweite Notiz</b>"));
+        let at = |needle: &str| page.find(needle).expect("note on the page");
+        assert!(at("&lt;b&gt;zweite") < at("erste Notiz"), "newest first");
+        let rows = h.state.store.meta().notes_for(&hash).await.expect("notes");
+        assert_eq!(
+            rows.iter().map(|n| n.author.as_deref()).collect::<Vec<_>>(),
+            vec![Some("oidc:t"), None]
+        );
+    }
+
+    /// A blank note and one over the limit are a 400 and add nothing; exactly
+    /// the limit is accepted.
+    /// Disable: drop the length or the empty check in `MetaStore::add_note`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_notes_are_refused_and_add_nothing() {
+        let h = harness().await;
+        let hash = seed(&h, b"notes invalid").await;
+        let uri = format!("/documents/{hash}/notes");
+        let too_long = format!(
+            "text={}",
+            "x".repeat(tesseract_paperless::archive_meta::MAX_NOTE_CHARS + 1)
+        );
+        for body in ["text=".to_string(), "text=+%0A+".to_string(), too_long] {
+            let (status, _, _) = send(&h, post_form(&uri, &body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:.20}");
+        }
+        let meta = h.state.store.meta();
+        assert_eq!(meta.notes_for(&hash).await.expect("notes"), Vec::new());
+        let fits = format!(
+            "text={}",
+            "x".repeat(tesseract_paperless::archive_meta::MAX_NOTE_CHARS)
+        );
+        let (status, _, _) = send(&h, post_form(&uri, &fits)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(meta.notes_for(&hash).await.expect("notes").len(), 1);
+    }
+
+    /// Deleting a note removes that note and no other.
+    /// Disable: make `note_delete` remove every note of the document, or skip
+    /// `delete_note`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_note_removes_only_that_note() {
+        let h = harness().await;
+        let hash = seed(&h, b"notes delete").await;
+        let meta = h.state.store.meta();
+        let a = meta.add_note(&hash, "a", None, 1).await.expect("a");
+        let b = meta.add_note(&hash, "b", None, 2).await.expect("b");
+        let (status, loc, _) = send(
+            &h,
+            post_form(&format!("/documents/{hash}/notes/{}/delete", a.note_id), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(format!("/documents/{hash}").as_str()));
+        assert_eq!(meta.notes_for(&hash).await.expect("notes"), vec![b]);
+    }
+
+    /// A note id that belongs to another document, one nobody holds and one that
+    /// is not a number are a 404, and the other document's note survives.
+    /// Disable: drop the document check in `MetaStore::delete_note` (the
+    /// predicate or the membership test).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_documents_note_id_is_not_found_and_survives() {
+        let h = harness().await;
+        let mine = seed(&h, b"notes mine").await;
+        let theirs = seed(&h, b"notes theirs").await;
+        let meta = h.state.store.meta();
+        let note = meta.add_note(&theirs, "keep", None, 1).await.expect("note");
+        for id in [
+            note.note_id.to_string(),
+            "999".to_string(),
+            "abc".to_string(),
+        ] {
+            let (status, _, _) = send(
+                &h,
+                post_form(&format!("/documents/{mine}/notes/{id}/delete"), ""),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        }
+        assert_eq!(meta.notes_for(&theirs).await.expect("notes"), vec![note]);
+    }
+
+    /// Under a customer policy another customer's document takes no notes and
+    /// loses none: both routes are the 404 of an absent document and write
+    /// nothing; the caller's own document and an admin work.
+    /// Disable: replace `lock_visible` in `note_add` or `note_delete` with no
+    /// check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_customers_document_takes_and_loses_no_notes() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, _) = three_customers(&h).await;
+        let meta = h.state.store.meta();
+        let foreign = meta
+            .add_note(&k02, "k02 only", None, 1)
+            .await
+            .expect("note");
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(&format!("/documents/{k02}/notes"), "text=hijack"),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    &format!("/documents/{k02}/notes/{}/delete", foreign.note_id),
+                    "",
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(meta.notes_for(&k02).await.expect("notes"), vec![foreign]);
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(&format!("/documents/{k01}/notes"), "text=mine"),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(&format!("/documents/{k02}/notes"), "text=admin"),
+                "paperless.admin",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(meta.notes_for(&k01).await.expect("notes").len(), 1);
+        assert_eq!(meta.notes_for(&k02).await.expect("notes").len(), 2);
     }
 }

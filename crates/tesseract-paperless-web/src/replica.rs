@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, ReviewRow, Source,
+    AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow, Source,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -173,6 +173,19 @@ pub struct SnapshotFile {
     /// written before details existed, which then restores with none.
     #[serde(default)]
     details: Vec<DetailsJson>,
+    /// Each document's notes. Absent in a snapshot written before notes
+    /// existed, which then restores with none.
+    #[serde(default)]
+    notes: Vec<NoteJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NoteJson {
+    note_id: u64,
+    content_sha256_hex: String,
+    text: String,
+    author: Option<String>,
+    created_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +260,17 @@ impl SnapshotFile {
                     updated_ms: d.updated_ms,
                 })
                 .collect(),
+            notes: s
+                .notes
+                .iter()
+                .map(|n| NoteJson {
+                    note_id: n.note_id,
+                    content_sha256_hex: n.content_sha256_hex.clone(),
+                    text: n.text.clone(),
+                    author: n.author.clone(),
+                    created_ms: n.created_ms,
+                })
+                .collect(),
         }
     }
 
@@ -312,6 +336,17 @@ impl SnapshotFile {
                     created_day: d.created_day.clone(),
                     asn: d.asn,
                     updated_ms: d.updated_ms,
+                })
+                .collect(),
+            notes: self
+                .notes
+                .iter()
+                .map(|n| NoteRow {
+                    note_id: n.note_id,
+                    content_sha256_hex: n.content_sha256_hex.clone(),
+                    text: n.text.clone(),
+                    author: n.author.clone(),
+                    created_ms: n.created_ms,
                 })
                 .collect(),
         })
@@ -1687,5 +1722,39 @@ mod tests {
         old.as_object_mut().expect("object").remove("details");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").details.is_empty());
+    }
+
+    /// Notes travel through the S3 snapshot JSON, and a snapshot written
+    /// before notes existed still loads, with none. Disable: drop `notes` from
+    /// `from_snapshot` or `to_snapshot`, or the `serde(default)`.
+    #[test]
+    fn notes_survive_the_snapshot_json_and_old_snapshots_still_load() {
+        let snapshot = MetaSnapshot {
+            notes: vec![
+                NoteRow {
+                    note_id: 3,
+                    content_sha256_hex: "h1".into(),
+                    text: "Rückruf vereinbart".into(),
+                    author: Some("anna".into()),
+                    created_ms: 9,
+                },
+                NoteRow {
+                    note_id: 4,
+                    content_sha256_hex: "h1".into(),
+                    text: "ohne Autor".into(),
+                    author: None,
+                    created_ms: 10,
+                },
+            ],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.to_snapshot().expect("snapshot").notes, snapshot.notes);
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("notes");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old.to_snapshot().expect("snapshot").notes.is_empty());
     }
 }

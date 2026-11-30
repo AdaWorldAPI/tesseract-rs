@@ -57,6 +57,15 @@
   }
   form.details .asn-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
   form.details .asn-row input { flex: 1 1 8rem; }
+  ul.notes { list-style: none; margin: 0 0 .75rem; padding: 0; }
+  ul.notes li { padding: .5rem 0; border-bottom: 1px solid var(--brand-border); }
+  ul.notes .note-text { margin: 0 0 .3rem; white-space: pre-wrap; word-break: break-word; }
+  ul.notes .note-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .8rem; font-size: .8rem; color: var(--brand-muted); }
+  form.note-add label { display: flex; flex-direction: column; gap: .2rem; margin-bottom: .6rem; font-size: .85rem; color: var(--brand-muted); }
+  form.note-add textarea {
+    padding: .3rem; border-radius: var(--brand-radius-sm); border: 1px solid var(--brand-border);
+    background: var(--brand-card-bg); color: var(--brand-fg); font: inherit; font-size: .95rem; resize: vertical;
+  }
   form.delete { margin-top: .5rem; }
   button.danger {
     padding: .55rem 1rem; font-weight: 600; border: 0; border-radius: var(--brand-radius-sm); cursor: pointer;
@@ -99,6 +108,35 @@
         </span>
       </label>
       <button type="submit" class="act">{{ self.t("Save details") }}</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>{{ self.t("Notes") }}</h2>
+    {% if notes.is_empty() %}
+    <p class="none">{{ self.t("No notes yet.") }}</p>
+    {% else %}
+    <ul class="notes">
+      {% for n in notes %}
+      <li>
+        <p class="note-text">{{ n.text }}</p>
+        <div class="note-foot">
+          <span>{{ n.author }} &middot; {{ n.created }}</span>
+          <form class="inline" action="/documents/{{ hash_hex }}/notes/{{ n.note_id }}/delete" method="post">
+            {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
+            <button type="submit" class="secondary">{{ self.t("Delete note") }}</button>
+          </form>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    <form class="note-add" action="/documents/{{ hash_hex }}/notes" method="post">
+      {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
+      <label>{{ self.t("New note") }}
+        <textarea name="text" rows="3" maxlength="2000" required></textarea>
+      </label>
+      <button type="submit" class="act">{{ self.t("Add note") }}</button>
     </form>
   </div>
 
