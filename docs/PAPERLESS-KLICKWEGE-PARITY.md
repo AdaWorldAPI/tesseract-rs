@@ -36,7 +36,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | paperless-ngx | Ours | Parity | Codegraph |
 |---|---|---|---|
 | `/dashboard` | `/dashboard` | ◐ counts and recent documents; no configurable widgets or saved-view widgets | H, body? |
-| `/documents` (list, filter, sort) | `/documents?q=` | ◐ full-text search (Tantivy, ranked, snippets); no filter bar, sort or column choice | H, body? |
+| `/documents` (list, filter, sort) | `/documents?q=&correspondent=&document_type=&tags=&added_from=&added_to=&sort=&page=&preview=` | ◐ full-text search (Tantivy, ranked, snippets), filter bar (correspondent, type, tags combined with AND, added-date range), six sort orders, pages of 50 and a preview pane; no column choice or saved views | H, body? |
 | `/view/:id` (saved view) | — | ✗ no saved views. The desktop folders are the nearest thing (one fixed view per definition). | — |
 | `/documents/:id` | `/documents/:hash` | ◐ see "Document detail" | H, body? |
 | `/documents/:id/:section` | — | ✗ one page, no tabs | — |
@@ -86,7 +86,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | paperless-ngx | Ours | Parity |
 |---|---|---|
 | Full-text search | `/documents?q=` | ✅ ranked, snippets |
-| Filter by correspondent / type / tag (`clickTag` …) | desktop folder of that definition | ◐ one definition at a time, no combination |
+| Filter by correspondent / type / tag (`clickTag` …) | `/documents?correspondent=&document_type=&tags=`, or the desktop folder of one definition | ✓ combined filters in the list; tag chips remove one tag |
 | Bulk select and bulk edit (tags, correspondent, type, permissions, delete, download, merge, rotate, reprocess, email) | — | ✗ |
 | Save view / save view as | — | ✗ |
 
