@@ -209,8 +209,7 @@ impl Tokenizer for ReceiptTokenizer {
                 // QUERY bytes, counted separately from source passes.
                 let owned = contract
                     .try_encode_query(text.as_bytes())
-                    .map(|(t, _)| t)
-                    .unwrap_or_default();
+                    .map_or_default(|(t, _)| t);
                 Ids::Query(owned)
             }
         };
