@@ -309,7 +309,10 @@ pub struct DetailsRow {
 /// One note on a document, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteRow {
-    /// Archive-wide unique id, `max + 1` when the note was added.
+    /// Unique within its document (a note is identified by document and id).
+    /// Allocated as `max(largest id on the document + 1, created_ms)`, so a
+    /// note added after a snapshot was taken cannot take the id of a note the
+    /// snapshot still holds, as long as the clock did not run backwards.
     pub note_id: u64,
     /// Hex `content_sha256` of the document the note belongs to.
     pub content_sha256_hex: String,
@@ -1365,13 +1368,23 @@ impl MetaStore {
             return Err(MetaError::InvalidNote("text is too long"));
         }
         let _write = self.writes.lock().await;
-        let max = self.all_notes().await?.into_iter().map(|n| n.note_id).max();
-        let note_id = match max {
+        let max = self
+            .notes_for(hash)
+            .await?
+            .into_iter()
+            .map(|n| n.note_id)
+            .max();
+        let after_max = match max {
             None => 1,
             Some(m) => m
                 .checked_add(1)
                 .ok_or(StoreError::Malformed("note_id overflow"))?,
         };
+        // Never below the creation time: a restore that is still holding a
+        // snapshot note (its document's record was damaged) may import it
+        // later, and an id taken from the local maximum alone could collide
+        // with it on the same document.
+        let note_id = after_max.max(u64::try_from(now_ms).unwrap_or(0));
         let row = NoteRow {
             note_id,
             content_sha256_hex: hash.to_string(),
@@ -1381,7 +1394,7 @@ impl MetaStore {
         };
         upsert(
             &self.notes,
-            &[col::NOTE_ID],
+            &[col::HASH, col::NOTE_ID],
             note_batch(&row)?,
             notes_schema(),
         )
@@ -1444,29 +1457,26 @@ impl MetaStore {
     }
 
     /// Write note rows back, under the caller's write lock (part of
-    /// [`Self::import`]). A note of a document that is not in `live_hashes`, a
-    /// note whose text does not validate, and a note whose id another document
-    /// already holds are skipped. Upserts on `note_id`, so importing twice
-    /// changes nothing.
+    /// [`Self::import`]). A note of a document that is not in `live_hashes` and
+    /// a note whose text does not validate are skipped. Upserts on (document,
+    /// `note_id`), so importing twice changes nothing and a note never lands on
+    /// another document's note.
     async fn import_notes_locked(
         &self,
         rows: &[NoteRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
-        let held: std::collections::HashMap<u64, String> = self
-            .all_notes()
-            .await?
-            .into_iter()
-            .map(|n| (n.note_id, n.content_sha256_hex))
-            .collect();
-        for n in rows.iter().filter(|n| {
-            live_hashes.contains(&n.content_sha256_hex)
-                && note_text_ok(&n.text)
-                && held
-                    .get(&n.note_id)
-                    .is_none_or(|h| *h == n.content_sha256_hex)
-        }) {
-            upsert(&self.notes, &[col::NOTE_ID], note_batch(n)?, notes_schema()).await?;
+        for n in rows
+            .iter()
+            .filter(|n| live_hashes.contains(&n.content_sha256_hex) && note_text_ok(&n.text))
+        {
+            upsert(
+                &self.notes,
+                &[col::HASH, col::NOTE_ID],
+                note_batch(n)?,
+                notes_schema(),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -2635,10 +2645,12 @@ mod tests {
         assert_eq!(s.next_asn().await.expect("next"), Some(4));
     }
 
-    /// A note is stored trimmed with an author, ids grow by one across the
-    /// whole archive, and a document's notes list oldest first.
-    /// Disable: drop the trim in `add_note`, allocate the id per document, or
-    /// drop the sort in `notes_for`.
+    /// A note is stored trimmed with an author, ids are numbered per document
+    /// and never below the creation time, and a document's notes list oldest
+    /// first. (Ids were archive-wide `1, 2, 3` before #127's review: a global
+    /// id let a held snapshot note lose its id to another document's note.)
+    /// Disable: drop the trim in `add_note`, take the maximum over all notes
+    /// instead of the document's, or drop the sort in `notes_for`.
     #[tokio::test(flavor = "multi_thread")]
     async fn notes_are_added_trimmed_and_listed_oldest_first() {
         let (_d, s) = fresh().await;
@@ -2648,7 +2660,8 @@ mod tests {
             .expect("late");
         let early = s.add_note("h", "erste", None, 10).await.expect("early");
         let other = s.add_note("o", "fremd", None, 5).await.expect("other");
-        assert_eq!((late.note_id, early.note_id, other.note_id), (1, 2, 3));
+        // late: max(1, 20); early: max(20 + 1, 10); other: its own document.
+        assert_eq!((late.note_id, early.note_id, other.note_id), (20, 21, 5));
         assert_eq!(late.text, "zweite", "stored trimmed");
         assert_eq!(late.author.as_deref(), Some("anna"));
         let got = s.notes_for("h").await.expect("notes");
@@ -2744,8 +2757,71 @@ mod tests {
         dst.import(&snap, &live).await.expect("again");
         assert_eq!(dst.all_notes().await.expect("all"), vec![n1, n2.clone()]);
         assert_eq!(dst.notes_for("gone").await.expect("gone"), Vec::new());
-        let next = dst.add_note("h1", "drei", None, 4).await.expect("next");
+        // A creation time below the restored ids: the id continues from them.
+        let next = dst.add_note("h1", "drei", None, 0).await.expect("next");
         assert_eq!(next.note_id, n2.note_id + 1, "ids continue after a restore");
+    }
+
+    /// A degraded restore holds document B's notes while A's are restored; a
+    /// note added to A meanwhile must not take B's note's place when the
+    /// retry imports B. Ids are per document, so the same number on A and B
+    /// are two notes.
+    /// Disable: upsert imported notes on `note_id` alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_note_of_another_document_survives_a_retry() {
+        let (_a, src) = fresh().await;
+        src.add_note("A", "from A", None, 0).await.expect("a");
+        src.add_note("B", "from B", None, 0).await.expect("b");
+        let snap = src.export().await.expect("export");
+        let (_b, dst) = fresh().await;
+        dst.import(&snap, &set(&["A"])).await.expect("B held");
+        dst.add_note("A", "added meanwhile", None, 0)
+            .await
+            .expect("new");
+        dst.import(&snap, &set(&["A", "B"])).await.expect("retry");
+        let texts = |rows: Vec<NoteRow>| rows.into_iter().map(|n| n.text).collect::<Vec<_>>();
+        assert_eq!(
+            texts(dst.notes_for("A").await.expect("A")),
+            vec!["from A".to_string(), "added meanwhile".to_string()]
+        );
+        assert_eq!(
+            texts(dst.notes_for("B").await.expect("B")),
+            vec!["from B".to_string()]
+        );
+    }
+
+    /// The same on one document: a note added while the document's snapshot
+    /// notes are still held gets an id no lower than its creation time, so the
+    /// retry does not overwrite it with a held note of the same id.
+    /// Disable: drop the `now_ms` floor from `add_note`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_note_added_while_its_document_is_held_survives_a_retry() {
+        let (_a, src) = fresh().await;
+        src.add_note("B", "held", None, 0).await.expect("held");
+        let snap = src.export().await.expect("export");
+        let (_b, dst) = fresh().await;
+        dst.import(&snap, &set(&[])).await.expect("B held");
+        let new = dst
+            .add_note("B", "added meanwhile", None, 200)
+            .await
+            .expect("new");
+        assert_eq!(
+            new.note_id, 200,
+            "the id is no lower than the creation time"
+        );
+        dst.import(&snap, &set(&["B"])).await.expect("retry");
+        let mut texts: Vec<String> = dst
+            .notes_for("B")
+            .await
+            .expect("B")
+            .into_iter()
+            .map(|n| n.text)
+            .collect();
+        texts.sort();
+        assert_eq!(
+            texts,
+            vec!["added meanwhile".to_string(), "held".to_string()]
+        );
     }
 
     /// The notes table is opened, not recreated, on a reopen.
