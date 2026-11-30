@@ -1241,9 +1241,11 @@ fn content_disposition(kind: &str, name: &str) -> String {
 }
 
 /// Show the original in the browser: the same bytes as
-/// [`document_original`], served inline, and only for a plain raster image
-/// type. The sandboxing CSP and `nosniff` keep an upload from ever acting as a
-/// page of this origin.
+/// [`document_original`], served inline when they are a web image and as PNG
+/// when they are another raster. The type is read from the bytes, never from
+/// the stored mime: uploads record `application/octet-stream`. The sandboxing
+/// CSP and `nosniff` keep an upload from ever acting as a page of this
+/// origin.
 async fn document_preview(
     State(state): State<Arc<AppState>>,
     caller: Option<Extension<Caller>>,
@@ -1253,12 +1255,8 @@ async fn document_preview(
         Ok(v) => v,
         Err(refused) => return refused,
     };
-    let mime = download_mime(&row.mime).to_string();
-    if !mime.starts_with("image/") {
-        return fail(StatusCode::NOT_FOUND, "no preview for this file type");
-    }
     let name = download_name(row.filename.as_deref(), &hash);
-    let converted = tokio::task::spawn_blocking(move || web_preview(&mime, bytes)).await;
+    let converted = tokio::task::spawn_blocking(move || web_preview(bytes)).await;
     let (mime, bytes) = match converted {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
@@ -1293,22 +1291,36 @@ async fn document_preview(
         .into_response()
 }
 
-/// Raster types every browser renders in an `<img>`; an original of one of
-/// these is previewed as stored.
-const WEB_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// The raster formats every browser renders in an `<img>`, with the type the
+/// preview is served as. An original in one of these is previewed as stored.
+fn web_image_type(format: image::ImageFormat) -> Option<&'static str> {
+    match format {
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        _ => None,
+    }
+}
 
 /// The preview of an original: its own bytes when the browser can show them,
-/// otherwise (PGM, TIFF, BMP, ...) the decoded page encoded as PNG. The PNG
-/// is made on request and never stored, like the archive PDF.
-fn web_preview(mime: &str, bytes: Vec<u8>) -> Result<(String, Vec<u8>), String> {
-    if WEB_IMAGE_TYPES.contains(&mime) {
+/// otherwise (PGM, TIFF, BMP, ...) the decoded page encoded as PNG. The format
+/// is sniffed from the bytes. The PNG is made on request and never stored,
+/// like the archive PDF.
+fn web_preview(bytes: Vec<u8>) -> Result<(String, Vec<u8>), String> {
+    if let Some(mime) = image::guess_format(&bytes).ok().and_then(web_image_type) {
         return Ok((mime.to_string(), bytes));
     }
-    let (grey, w, h) = crate::decode::decode_grey(&bytes)?;
-    let width = u32::try_from(w).map_err(|_| "image too wide".to_string())?;
-    let height = u32::try_from(h).map_err(|_| "image too tall".to_string())?;
-    let page = image::GrayImage::from_raw(width, height, grey)
-        .ok_or_else(|| "decoded page has the wrong size".to_string())?;
+    let decoded = crate::decode::decode_image(&bytes)?;
+    // 8 bits per channel, keeping colour and alpha: a colour TIFF or BMP keeps
+    // its highlights in the preview.
+    let page = match (decoded.color().has_color(), decoded.color().has_alpha()) {
+        (true, true) => image::DynamicImage::ImageRgba8(decoded.to_rgba8()),
+        (true, false) => image::DynamicImage::ImageRgb8(decoded.to_rgb8()),
+        (false, true) => image::DynamicImage::ImageLumaA8(decoded.to_luma_alpha8()),
+        (false, false) => image::DynamicImage::ImageLuma8(decoded.to_luma8()),
+    };
+    drop(decoded);
     let mut png = Vec::new();
     page.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
@@ -5097,17 +5109,31 @@ mod tests {
                 .expect("png");
             out
         };
-        let (mime, same) = web_preview("image/png", png.clone()).expect("png");
+        let (mime, same) = web_preview(png.clone()).expect("png");
         assert_eq!(mime, "image/png");
         assert!(same == png, "a PNG original is served as stored");
         let pgm = b"P5\n3 3\n255\n\x01\x02\x03\x04\x05\x06\x07\x08\x09".to_vec();
-        let (mime, converted) = web_preview("image/x-portable-graymap", pgm).expect("pgm");
+        let (mime, converted) = web_preview(pgm).expect("pgm");
         assert_eq!(mime, "image/png");
         let back = image::load_from_memory(&converted)
             .expect("decodes")
             .to_luma8();
         assert_eq!(back.as_raw(), &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert!(web_preview("image/tiff", b"not an image".to_vec()).is_err());
+        assert!(web_preview(b"not an image".to_vec()).is_err());
+        // A colour BMP keeps its colour. Disable: convert through decode_grey.
+        let bmp = {
+            let img = image::RgbImage::from_pixel(3, 3, image::Rgb([200u8, 10, 30]));
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Bmp)
+                .expect("bmp");
+            out
+        };
+        let (mime, converted) = web_preview(bmp).expect("bmp");
+        assert_eq!(mime, "image/png");
+        let back = image::load_from_memory(&converted)
+            .expect("decodes")
+            .to_rgb8();
+        assert_eq!(back.get_pixel(1, 1), &image::Rgb([200u8, 10, 30]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5139,6 +5165,29 @@ mod tests {
             headers[header::CONTENT_SECURITY_POLICY],
             "default-src 'none'; sandbox"
         );
+    }
+
+    /// An upload records `application/octet-stream`, so the preview must read
+    /// the type from the bytes. Disable: gate the preview on the stored mime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_preview_ignores_an_octet_stream_mime() {
+        let h = harness().await;
+        let outcome = ingest(
+            &h.state,
+            page_bytes(),
+            Some("scan 02.pgm".to_string()),
+            "application/octet-stream",
+        )
+        .await
+        .expect("ingest");
+        let IngestOutcome::Stored { hash_hex, .. } = outcome else {
+            panic!("first upload must be stored, got {outcome:?}");
+        };
+        let (status, headers, body) =
+            send_raw(&h, get_req(&format!("/documents/{hash_hex}/preview"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert!(image::load_from_memory(&body).is_ok(), "preview decodes");
     }
 
     /// The archive PDF is built on request: a PDF, inline by default and an

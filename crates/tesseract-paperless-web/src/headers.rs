@@ -92,11 +92,14 @@ fn https_origin(s: &str) -> Option<String> {
 }
 
 /// Middleware adding the headers to every response. A header a handler set
-/// itself (the original download's `nosniff`) is kept.
+/// itself (the original download's `nosniff`) is kept. A handler's own CSP
+/// (the preview's sandbox) is kept too, and the framing policy is added as a
+/// second `Content-Security-Policy` header: a browser enforces every policy
+/// it receives, so neither weakens the other.
 pub async fn add(State(h): State<SecurityHeaders>, req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
-    headers.insert(header::CONTENT_SECURITY_POLICY, h.csp.clone());
+    headers.append(header::CONTENT_SECURITY_POLICY, h.csp.clone());
     if let Some(v) = &h.frame_options {
         headers.insert(header::X_FRAME_OPTIONS, v.clone());
     }
@@ -138,6 +141,50 @@ mod tests {
             "frame-ancestors 'self' https://report.example.de https://x.example.de:8443"
         );
         assert!(listed.frame_options.is_none());
+    }
+
+    async fn csp_of(handler_csp: Option<&'static str>) -> Vec<String> {
+        use axum::routing::get;
+        use tower::ServiceExt;
+        let route = get(move || async move {
+            let mut resp = Response::new(axum::body::Body::empty());
+            if let Some(v) = handler_csp {
+                resp.headers_mut()
+                    .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(v));
+            }
+            resp
+        });
+        let app =
+            axum::Router::new()
+                .route("/", route)
+                .layer(axum::middleware::from_fn_with_state(
+                    with(None).expect("default"),
+                    add,
+                ));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .body(axum::body::Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("response");
+        resp.headers()
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(|v| v.to_str().expect("ascii").to_string())
+            .collect()
+    }
+
+    /// Disable: `insert` the global policy, which drops the handler's sandbox.
+    #[tokio::test]
+    async fn a_handler_csp_survives_and_the_framing_policy_is_added() {
+        assert_eq!(csp_of(None).await, vec!["frame-ancestors 'self'"]);
+        assert_eq!(
+            csp_of(Some("default-src 'none'; sandbox")).await,
+            vec!["default-src 'none'; sandbox", "frame-ancestors 'self'"]
+        );
     }
 
     #[test]

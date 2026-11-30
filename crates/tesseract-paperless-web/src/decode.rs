@@ -24,6 +24,19 @@ const MIN_DIM: usize = 3;
 /// A user-safe message on a format sniff failure, an oversized/undersized
 /// image, or a pixel budget breach.
 pub fn decode_grey(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+    let dynimg = decode_image(bytes)?;
+    let (w, h) = (dynimg.width() as usize, dynimg.height() as usize);
+    let grey = dynimg.to_luma8();
+    drop(dynimg);
+    Ok((grey.into_raw(), w, h))
+}
+
+/// Decode `bytes` with every limit [`decode_grey`] enforces, keeping the
+/// image's own channels (colour, alpha).
+///
+/// # Errors
+/// As [`decode_grey`].
+pub fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("could not read image: {e}"))?;
@@ -51,9 +64,7 @@ pub fn decode_grey(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
         ));
     }
 
-    let grey = dynimg.to_luma8();
-    drop(dynimg);
-    Ok((grey.into_raw(), w, h))
+    Ok(dynimg)
 }
 
 #[cfg(test)]
