@@ -1575,10 +1575,11 @@ impl MetaStore {
         rows: &[NoteRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
-        for n in rows
-            .iter()
-            .filter(|n| live_hashes.contains(&n.content_sha256_hex) && note_text_ok(&n.text))
-        {
+        for n in rows.iter().filter(|n| {
+            live_hashes.contains(&n.content_sha256_hex)
+                && n.text == n.text.trim()
+                && note_text_ok(&n.text)
+        }) {
             upsert(
                 &self.notes,
                 &[col::HASH, col::NOTE_ID],
@@ -1702,11 +1703,11 @@ impl MetaStore {
         view_id: u64,
     ) -> Result<bool, StoreError> {
         let _write = self.writes.lock().await;
-        let owned = self
+        let is_callers = self
             .saved_view(view_id)
             .await?
             .is_some_and(|v| v.owner.as_deref() == owner);
-        if !owned {
+        if !is_callers {
             return Ok(false);
         }
         let predicate = format!("{} = {view_id}", col::VIEW_ID);
@@ -1721,7 +1722,7 @@ impl MetaStore {
     async fn import_saved_views_locked(&self, rows: &[SavedViewRow]) -> Result<(), StoreError> {
         for v in rows
             .iter()
-            .filter(|v| view_name_ok(&v.name) && view_query_ok(&v.query))
+            .filter(|v| v.name == v.name.trim() && view_name_ok(&v.name) && view_query_ok(&v.query))
         {
             upsert(
                 &self.saved_views,
@@ -3230,8 +3231,10 @@ mod tests {
         assert_eq!(next.view_id, v2.view_id + 1, "ids continue after a restore");
     }
 
-    /// An imported row whose name or query does not validate is skipped.
-    /// Disable: drop the validation filter in `import_saved_views_locked`.
+    /// An imported row whose name is not in its stored form (trimmed, 1 to
+    /// `MAX_VIEW_NAME_CHARS` characters) is skipped.
+    /// Disable: drop the `v.name == v.name.trim()` check, or `view_name_ok`,
+    /// in `import_saved_views_locked`.
     #[tokio::test(flavor = "multi_thread")]
     async fn import_skips_invalid_saved_views() {
         let (_d, s) = fresh().await;
@@ -3242,17 +3245,56 @@ mod tests {
             query: String::new(),
             created_ms: 1,
         };
-        let bad_name = SavedViewRow {
+        // Only the trim check rejects this one, only the length check the next.
+        let padded = SavedViewRow {
             view_id: 2,
-            name: " ".to_string(),
+            name: " x ".to_string(),
+            ..good.clone()
+        };
+        let empty = SavedViewRow {
+            view_id: 3,
+            name: String::new(),
             ..good.clone()
         };
         let snap = MetaSnapshot {
-            saved_views: vec![good.clone(), bad_name],
+            saved_views: vec![good.clone(), padded, empty],
             ..MetaSnapshot::default()
         };
         s.import(&snap, &set(&[])).await.expect("import");
         assert_eq!(s.all_saved_views().await.expect("all"), vec![good]);
+    }
+
+    /// An imported note whose text is not in its stored form (trimmed, 1 to
+    /// `MAX_NOTE_CHARS` characters) is skipped, like a blank one.
+    /// Disable: drop the `n.text == n.text.trim()` check, or `note_text_ok`,
+    /// in `import_notes_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_skips_notes_not_in_stored_form() {
+        let (_d, s) = fresh().await;
+        let good = NoteRow {
+            note_id: 1,
+            content_sha256_hex: "h".to_string(),
+            text: "ok".to_string(),
+            author: None,
+            created_ms: 1,
+        };
+        // Only the length check rejects this one, only the trim check the next.
+        let blank = NoteRow {
+            note_id: 2,
+            text: String::new(),
+            ..good.clone()
+        };
+        let padded = NoteRow {
+            note_id: 3,
+            text: " padded ".to_string(),
+            ..good.clone()
+        };
+        let snap = MetaSnapshot {
+            notes: vec![good.clone(), blank, padded],
+            ..MetaSnapshot::default()
+        };
+        s.import(&snap, &set(&["h"])).await.expect("import");
+        assert_eq!(s.all_notes().await.expect("all"), vec![good]);
     }
 
     /// Saved views are not document metadata: forgetting a document and a
