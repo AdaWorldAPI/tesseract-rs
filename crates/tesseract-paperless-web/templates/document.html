@@ -9,6 +9,14 @@
     display: flex; flex-wrap: wrap; gap: .5rem 1.2rem; font-size: .85rem;
     color: var(--brand-muted); margin-bottom: 1.25rem;
   }
+  .preview { max-width: 100%; border: 1px solid var(--brand-border); }
+  /* Dual page: a2ui-layout's two equal panes (.a2-duo) inside the main-wide
+     centre, i.e. 210 | 820 | 820 | 70 at 1920 px. Left: folders and the
+     mapping onto the original; right: the document preview. */
+  .doc-duo { gap: 1rem; }
+  .pane-preview { position: sticky; top: 1rem; }
+  .pane-preview .preview { display: block; width: 100%; }
+  .folder { margin-right: .25rem; }
   .low-conf { color: #d97706; font-weight: 600; }
   .hash { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8em; }
   pre.text {
@@ -64,8 +72,8 @@
     <span>{{ self.t("ingested") }} {{ ingested_at }}</span>
     <span class="hash">{{ hash_hex }}</span>
   </div>
-  <p class="original">{% if has_original %}<a href="/documents/{{ hash_hex }}/original" download>{{ self.t("Download original") }}</a>{% else %}<span class="note">{{ self.t("The original is not available: this document was stored before originals were kept. Upload the same file again to attach it.") }}</span>{% endif %}</p>
-
+  <div class="a2-duo doc-duo">
+  <section class="pane pane-folders">
   <div class="card">
     <h2>{{ self.t("Metadata") }}</h2>
     <div class="customer">
@@ -109,14 +117,14 @@
       {% endif %}
     </div>
     {% for g in groups %}
-    <h3>{{ self.t(g.label) }}</h3>
+    <h3><span class="folder" aria-hidden="true">{% if g.assigned.is_empty() %}📁{% else %}📂{% endif %}</span>{{ self.t(g.label) }}</h3>
     {% if g.assigned.is_empty() %}
     <p class="none">{{ self.t("None assigned.") }}</p>
     {% else %}
     <ul class="assigned">
       {% for a in g.assigned %}
       <li>
-        <span>{{ a.name }}</span>
+        <span><span class="folder" aria-hidden="true">📂</span>{{ a.name }}</span>
         <span class="src">{{ a.source }}</span>
         <form class="inline" action="/documents/{{ hash_hex }}/unassign" method="post">
         {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
@@ -214,5 +222,14 @@
   <form class="delete" action="/documents/{{ hash_hex }}/delete" method="post" onsubmit="return confirm('{{ self.t("Delete this document from the archive?") }}');">
     <button type="submit" class="danger">{{ self.t("Delete document") }}</button>
   </form>
+  </section>
+  <aside class="pane pane-preview">
+  {% if has_original %}
+  <p class="preview-box"><img src="/documents/{{ hash_hex }}/preview" alt="{{ self.t("Preview of the original") }}" class="preview" loading="lazy"></p>
+  <p class="archive-pdf"><a href="/documents/{{ hash_hex }}/archive.pdf" target="_blank" rel="noopener">{{ self.t("Open archive PDF") }}</a> &middot; <a href="/documents/{{ hash_hex }}/archive.pdf?download=1">{{ self.t("Download archive PDF") }}</a></p>
+  {% endif %}
+  <p class="original">{% if has_original %}<a href="/documents/{{ hash_hex }}/original" download>{{ self.t("Download original") }}</a>{% else %}<span class="note">{{ self.t("The original is not available: this document was stored before originals were kept. Upload the same file again to attach it.") }}</span>{% endif %}</p>
+  </aside>
+  </div>
   {% endif %}
 {% endblock %}

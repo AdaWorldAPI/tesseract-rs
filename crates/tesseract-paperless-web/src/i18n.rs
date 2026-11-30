@@ -203,6 +203,9 @@ pub fn de(en: &str) -> Option<&'static str> {
         "low" => "niedrig",
         "ingested" => "erfasst",
         "Download original" => "Original herunterladen",
+        "Preview of the original" => "Vorschau des Originals",
+        "Open archive PDF" => "Archiv-PDF öffnen",
+        "Download archive PDF" => "Archiv-PDF herunterladen",
         "The original is not available: this document was stored before originals were kept. Upload the same file again to attach it." => {
             "Das Original fehlt: Dieses Dokument wurde gespeichert, bevor Originale aufbewahrt wurden. Laden Sie dieselbe Datei erneut hoch, um es anzuhängen."
         }

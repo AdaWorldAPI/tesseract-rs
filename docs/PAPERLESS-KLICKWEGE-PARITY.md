@@ -69,12 +69,12 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | AUTO suggestions | `POST …/accept` | ✅ matching algorithms transcribed (S-8), accept one suggestion |
 | Content | text and regions on the page | ✅ read only |
 | Metadata | MIME, source, pages, confidence, hash | ◐ no original/archive checksums or PDF metadata |
-| Preview (PDF viewer, zoom) | — | ✗ (`Download original` only) |
+| Preview (PDF viewer, zoom) | `GET …/preview`, `GET …/archive.pdf` | ◐ the original beside the details (dual page: folders left, preview right) and a searchable archive PDF built on request from the original and its recognized text, branded in its document information; no zoom control of our own (the browser's PDF viewer zooms) |
 | Notes | — | ✗ |
 | Permissions | — | ◐ customer field (`POST …/customer`), no per-user permissions |
 | History | — | ✗ |
 | Duplicates | — | ◐ the S-2 gate stops an exact duplicate at upload (same SHA-256) and opens the existing document; no near-duplicate tab |
-| Download | `GET …/original` | ✅ |
+| Download | `GET …/original`, `GET …/archive.pdf?download=1` | ✅ original and archive version |
 | Delete | `POST …/delete` | ◐ no trash, no undo |
 | Mark reviewed (inbox) | `POST …/review` | ✅ ("next" goes to the next unreviewed document) |
 | Previous / next document | — | ✗ |

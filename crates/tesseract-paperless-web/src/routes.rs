@@ -127,6 +127,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents", get(documents))
         .route("/documents/:hash", get(document_detail))
         .route("/documents/:hash/original", get(document_original))
+        .route("/documents/:hash/preview", get(document_preview))
+        .route("/documents/:hash/archive.pdf", get(document_archive_pdf))
         .route("/documents/:hash/delete", post(document_delete))
         .route("/documents/:hash/assign", post(document_assign))
         .route("/documents/:hash/unassign", post(document_unassign))
@@ -1157,48 +1159,9 @@ async fn document_original(
     caller: Option<Extension<Caller>>,
     Path(hash): Path<String>,
 ) -> Response {
-    let Some(key) = ContentSha256::from_hex(&hash) else {
-        return fail(StatusCode::NOT_FOUND, "no document with this hash");
-    };
-    if let Err(refused) = require_visible(&state, &scope_of(&state, caller.as_ref()), &hash).await {
-        return refused;
-    }
-    let row = match state.store.get(&hash).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return fail(StatusCode::NOT_FOUND, "no document with this hash"),
-        Err(e) => {
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("archive read failed: {e}"),
-            )
-        }
-    };
-    let st = state.clone();
-    let read = match tokio::task::spawn_blocking(move || st.blobs.get(&key)).await {
-        Ok(r) => r,
-        Err(e) => {
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("original read task failed: {e}"),
-            )
-        }
-    };
-    let bytes = match read {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            return fail(
-                StatusCode::NOT_FOUND,
-                "the original of this document is not available: it was stored before \
-                 originals were kept. Upload the same file again to attach it.",
-            )
-        }
-        Err(e) => {
-            eprintln!("original {hash}: {e}");
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the stored original failed its integrity check and is not served",
-            );
-        }
+    let (row, bytes) = match load_original(&state, caller.as_ref(), &hash).await {
+        Ok(v) => v,
+        Err(refused) => return refused,
     };
     let name = download_name(row.filename.as_deref(), &hash);
     (
@@ -1206,16 +1169,303 @@ async fn document_original(
             (header::CONTENT_TYPE, download_mime(&row.mime).to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!(
-                    "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-                    ascii_fallback(&name),
-                    percent_encode_filename(&name)
-                ),
+                content_disposition("attachment", &name),
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CACHE_CONTROL, "private, no-store".to_string()),
         ],
         bytes,
+    )
+        .into_response()
+}
+
+/// The document row and its integrity-checked original, for a caller who may
+/// see the document. Every refusal is a finished error response: an unknown or
+/// out-of-scope hash is the same 404, a document stored before originals were
+/// kept is a 404 that says so, and a blob that no longer matches its hash is a
+/// 500.
+async fn load_original(
+    state: &Arc<AppState>,
+    caller: Option<&Extension<Caller>>,
+    hash: &str,
+) -> Result<(DocumentRow, Vec<u8>), Response> {
+    let Some(key) = ContentSha256::from_hex(hash) else {
+        return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
+    };
+    require_visible(state, &scope_of(state, caller), hash).await?;
+    let row = match state.store.get(hash).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "no document with this hash")),
+        Err(e) => {
+            return Err(fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("archive read failed: {e}"),
+            ))
+        }
+    };
+    let st = state.clone();
+    let read = match tokio::task::spawn_blocking(move || st.blobs.get(&key)).await {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("original read task failed: {e}"),
+            ))
+        }
+    };
+    match read {
+        Ok(Some(b)) => Ok((row, b)),
+        Ok(None) => Err(fail(
+            StatusCode::NOT_FOUND,
+            "the original of this document is not available: it was stored before \
+             originals were kept. Upload the same file again to attach it.",
+        )),
+        Err(e) => {
+            eprintln!("original {hash}: {e}");
+            Err(fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the stored original failed its integrity check and is not served",
+            ))
+        }
+    }
+}
+
+/// `attachment` or `inline`, with the filename in both the ASCII and the
+/// RFC 5987 form.
+fn content_disposition(kind: &str, name: &str) -> String {
+    format!(
+        "{kind}; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback(name),
+        percent_encode_filename(name)
+    )
+}
+
+/// Show the original in the browser: the same bytes as
+/// [`document_original`], served inline, and only for a plain raster image
+/// type. The sandboxing CSP and `nosniff` keep an upload from ever acting as a
+/// page of this origin.
+async fn document_preview(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+) -> Response {
+    let (row, bytes) = match load_original(&state, caller.as_ref(), &hash).await {
+        Ok(v) => v,
+        Err(refused) => return refused,
+    };
+    let mime = download_mime(&row.mime).to_string();
+    if !mime.starts_with("image/") {
+        return fail(StatusCode::NOT_FOUND, "no preview for this file type");
+    }
+    let name = download_name(row.filename.as_deref(), &hash);
+    let converted = tokio::task::spawn_blocking(move || web_preview(&mime, bytes)).await;
+    let (mime, bytes) = match converted {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            return fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("the original cannot be shown as a preview: {e}"),
+            )
+        }
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("preview task failed: {e}"),
+            )
+        }
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (
+                header::CONTENT_DISPOSITION,
+                content_disposition("inline", &name),
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox".to_string(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// Raster types every browser renders in an `<img>`; an original of one of
+/// these is previewed as stored.
+const WEB_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The preview of an original: its own bytes when the browser can show them,
+/// otherwise (PGM, TIFF, BMP, ...) the decoded page encoded as PNG. The PNG
+/// is made on request and never stored, like the archive PDF.
+fn web_preview(mime: &str, bytes: Vec<u8>) -> Result<(String, Vec<u8>), String> {
+    if WEB_IMAGE_TYPES.contains(&mime) {
+        return Ok((mime.to_string(), bytes));
+    }
+    let (grey, w, h) = crate::decode::decode_grey(&bytes)?;
+    let width = u32::try_from(w).map_err(|_| "image too wide".to_string())?;
+    let height = u32::try_from(h).map_err(|_| "image too tall".to_string())?;
+    let page = image::GrayImage::from_raw(width, height, grey)
+        .ok_or_else(|| "decoded page has the wrong size".to_string())?;
+    let mut png = Vec::new();
+    page.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(("image/png".to_string(), png))
+}
+
+#[derive(serde::Deserialize)]
+struct ArchivePdfQuery {
+    /// `1` (or `true`) to download instead of viewing inline.
+    download: Option<String>,
+}
+
+/// One axis of a box in image pixels, from its two rails. Rails are quantized
+/// from pixels as `v * 255 / span`, so the start edge is the rail times the
+/// span over 255 and the end edge is taken up to the end of its rail step,
+/// clamped to the image.
+fn rail_span(lo: u8, hi: u8, span: u32) -> (u32, u32) {
+    let start = u32::from(lo) * span / 255;
+    let end = ((u32::from(hi) + 1) * span).div_ceil(255).min(span);
+    (start, end)
+}
+
+/// The words of one page for the invisible text layer: the leaf text regions
+/// (a region whose descendants carry text contributes only those
+/// descendants), each placed at its bounding box scaled from the page's own
+/// width and height to the decoded image's.
+fn placed_words(
+    page: &ogar_doc_ir::DocPage,
+    img_w: u32,
+    img_h: u32,
+) -> Vec<tesseract_ocr_pdf::PlacedWord> {
+    fn has_text(region: &ogar_doc_ir::Region) -> bool {
+        region.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+            || region.children.iter().any(has_text)
+    }
+    fn walk(
+        region: &ogar_doc_ir::Region,
+        (img_w, img_h): (u32, u32),
+        out: &mut Vec<tesseract_ocr_pdf::PlacedWord>,
+    ) {
+        if region.children.iter().any(has_text) {
+            for child in &region.children {
+                walk(child, (img_w, img_h), out);
+            }
+            return;
+        }
+        let Some(text) = region
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            return;
+        };
+        let (left, right) = rail_span(region.bbox.tl.x, region.bbox.br.x, img_w);
+        let (top, bottom) = rail_span(region.bbox.tl.y, region.bbox.br.y, img_h);
+        out.push(tesseract_ocr_pdf::PlacedWord {
+            text: text.to_string(),
+            box_: (left, top, right, bottom),
+        });
+    }
+
+    // The rails are fractions of the page, so the page's own pixel size does
+    // not enter the inversion: the decoded image's size does.
+    let mut out = Vec::new();
+    for region in &page.regions {
+        walk(region, (img_w, img_h), &mut out);
+    }
+    out
+}
+
+/// The archive version of a document: a searchable PDF built on request from
+/// the original and the stored recognition, never stored itself. It carries
+/// the deployment's name as author and creator in the PDF's document
+/// information. Inline by default; `?download=1` makes it an attachment.
+async fn document_archive_pdf(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+    Query(q): Query<ArchivePdfQuery>,
+) -> Response {
+    let (row, bytes) = match load_original(&state, caller.as_ref(), &hash).await {
+        Ok(v) => v,
+        Err(refused) => return refused,
+    };
+    let ir = match row.doc_ir() {
+        Ok(ir) => ir,
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("stored doc.v1 is corrupt: {e}"),
+            )
+        }
+    };
+    let page = ir.pages.into_iter().next();
+    let name = download_name(row.filename.as_deref(), &hash);
+    let stem = name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&name)
+        .to_string();
+    let brand = crate::branding::get().name.clone();
+    let info = tesseract_ocr_pdf::PdfInfo {
+        title: Some(stem.clone()),
+        author: Some(brand.clone()),
+        subject: None,
+        creator: Some(brand),
+        producer: Some("tesseract-rs".to_string()),
+    };
+
+    let built = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let (data, w, h) = crate::decode::decode_grey(&bytes)?;
+        let words = page
+            .map(|p| placed_words(&p, w as u32, h as u32))
+            .unwrap_or_default();
+        let page = tesseract_ocr_pdf::PageOcr {
+            grey: tesseract_ocr_pdf::GreyImage { data, w, h },
+            words,
+        };
+        let (pdf, _report) =
+            tesseract_ocr_pdf::render_searchable_pdf(&[page], 300).map_err(|e| e.to_string())?;
+        tesseract_ocr_pdf::with_document_info(&pdf, &info).map_err(|e| e.to_string())
+    })
+    .await;
+    let pdf = match built {
+        Ok(Ok(pdf)) => pdf,
+        Ok(Err(e)) => {
+            return fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("the archive PDF could not be built: {e}"),
+            )
+        }
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("archive PDF task failed: {e}"),
+            )
+        }
+    };
+
+    let kind = if matches!(q.download.as_deref(), Some("1" | "true")) {
+        "attachment"
+    } else {
+        "inline"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                content_disposition(kind, &format!("{stem}.pdf")),
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+        ],
+        pdf,
     )
         .into_response()
 }
@@ -4732,5 +4982,254 @@ mod tests {
         let js = String::from_utf8(js).expect("utf-8");
         assert!(js.contains("window.desktopOpen = open"));
         assert!(js.contains("a[data-win]"));
+    }
+
+    // ---- preview and archive PDF -------------------------------------------
+
+    fn region(
+        text: Option<&str>,
+        tl: (u8, u8),
+        br: (u8, u8),
+        children: Vec<ogar_doc_ir::Region>,
+    ) -> ogar_doc_ir::Region {
+        ogar_doc_ir::Region {
+            kind: RegionKind::Text,
+            bbox: ogar_doc_ir::BBoxRail {
+                tl: ogar_doc_ir::Rail { x: tl.0, y: tl.1 },
+                br: ogar_doc_ir::Rail { x: br.0, y: br.1 },
+            },
+            reading_order: 0,
+            text: text.map(str::to_string),
+            cells: Vec::new(),
+            children,
+        }
+    }
+
+    fn page_of(regions: Vec<ogar_doc_ir::Region>) -> ogar_doc_ir::DocPage {
+        ogar_doc_ir::DocPage {
+            number: 0,
+            width: 255,
+            height: 255,
+            regions,
+        }
+    }
+
+    /// A region spanning the whole rail range covers the whole image, and the
+    /// inversion scales to the image it is given, not the page's own size.
+    #[test]
+    fn placed_words_cover_the_image_for_a_full_rail_region() {
+        let page = page_of(vec![region(Some("all"), (0, 0), (255, 255), Vec::new())]);
+        let words = placed_words(&page, 255, 255);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "all");
+        assert_eq!(words[0].box_, (0, 0, 255, 255));
+
+        let scaled = placed_words(&page, 1000, 500);
+        assert_eq!(scaled[0].box_, (0, 0, 1000, 500));
+
+        // A partial box differs from the full one (the inversion is not a
+        // constant): rails 10..20 of 255 on a 255-px image.
+        let partial = page_of(vec![region(Some("p"), (10, 20), (30, 40), Vec::new())]);
+        assert_eq!(placed_words(&partial, 255, 255)[0].box_, (10, 20, 31, 41));
+    }
+
+    /// A container with text-bearing children contributes only the children,
+    /// so its own text is not placed twice; a region with empty text and no
+    /// text-bearing child is skipped.
+    #[test]
+    fn placed_words_use_leaf_regions_only() {
+        let page = page_of(vec![
+            region(
+                Some("container text"),
+                (0, 0),
+                (255, 255),
+                vec![
+                    region(Some("child one"), (0, 0), (100, 100), Vec::new()),
+                    region(Some("child two"), (100, 100), (200, 200), Vec::new()),
+                ],
+            ),
+            region(Some("   "), (0, 0), (10, 10), Vec::new()),
+            region(None, (0, 0), (10, 10), Vec::new()),
+        ]);
+        let words = placed_words(&page, 255, 255);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["child one", "child two"]);
+    }
+
+    /// A container whose children carry no text keeps its own text.
+    #[test]
+    fn placed_words_keep_a_container_whose_children_have_no_text() {
+        let page = page_of(vec![region(
+            Some("own text"),
+            (0, 0),
+            (255, 255),
+            vec![region(None, (0, 0), (10, 10), Vec::new())],
+        )]);
+        let words = placed_words(&page, 255, 255);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "own text");
+    }
+
+    async fn stored_page(h: &Harness) -> String {
+        let outcome = ingest(
+            &h.state,
+            page_bytes(),
+            Some("scan 01.pgm".to_string()),
+            "image/x-portable-graymap",
+        )
+        .await
+        .expect("ingest");
+        let IngestOutcome::Stored { hash_hex, .. } = outcome else {
+            panic!("first upload must be stored, got {outcome:?}");
+        };
+        hash_hex
+    }
+
+    /// The preview is the exact original, inline, in a sandbox.
+    /// A web image type is passed through untouched; anything else is
+    /// re-encoded as PNG, and a file that is not an image is an error.
+    #[test]
+    fn web_preview_passes_web_images_and_converts_the_rest() {
+        let png = {
+            let img = image::GrayImage::from_pixel(3, 2, image::Luma([90u8]));
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .expect("png");
+            out
+        };
+        let (mime, same) = web_preview("image/png", png.clone()).expect("png");
+        assert_eq!(mime, "image/png");
+        assert!(same == png, "a PNG original is served as stored");
+        let pgm = b"P5\n3 3\n255\n\x01\x02\x03\x04\x05\x06\x07\x08\x09".to_vec();
+        let (mime, converted) = web_preview("image/x-portable-graymap", pgm).expect("pgm");
+        assert_eq!(mime, "image/png");
+        let back = image::load_from_memory(&converted)
+            .expect("decodes")
+            .to_luma8();
+        assert_eq!(back.as_raw(), &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert!(web_preview("image/tiff", b"not an image".to_vec()).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_preview_serves_the_original_inline_in_a_sandbox() {
+        let h = harness().await;
+        let hash = stored_page(&h).await;
+        let (status, headers, body) =
+            send_raw(&h, get_req(&format!("/documents/{hash}/preview"))).await;
+        assert_eq!(status, StatusCode::OK);
+        // A PGM original is not something a browser shows in an <img>, so the
+        // preview is the same page as PNG.
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        let shown = image::load_from_memory(&body)
+            .expect("preview decodes")
+            .to_luma8();
+        let (grey, w, h) = crate::decode::decode_grey(&page_bytes()).expect("original decodes");
+        assert_eq!((shown.width() as usize, shown.height() as usize), (w, h));
+        assert!(
+            shown.as_raw() == &grey,
+            "preview pixels differ from the original"
+        );
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "inline; filename=\"scan 01.pgm\"; filename*=UTF-8''scan%2001.pgm"
+        );
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; sandbox"
+        );
+    }
+
+    /// The archive PDF is built on request: a PDF, inline by default and an
+    /// attachment with `?download=1`, whose document information names the
+    /// deployment and the engine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_archive_pdf_carries_the_deployment_identity() {
+        let h = harness().await;
+        let hash = stored_page(&h).await;
+        let (status, headers, pdf) =
+            send_raw(&h, get_req(&format!("/documents/{hash}/archive.pdf"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert_eq!(headers[header::CONTENT_TYPE], "application/pdf");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "inline; filename=\"scan 01.pdf\"; filename*=UTF-8''scan%2001.pdf"
+        );
+
+        let doc = lopdf::Document::load_mem(&pdf).expect("reload pdf");
+        let info_id = match doc.trailer.get(b"Info").expect("trailer /Info") {
+            lopdf::Object::Reference(id) => *id,
+            other => panic!("/Info is not a reference: {other:?}"),
+        };
+        let info = doc.get_dictionary(info_id).expect("info dictionary");
+        let text_of = |key: &[u8]| match info.get(key).expect("key present") {
+            lopdf::Object::String(bytes, _) => bytes.clone(),
+            other => panic!("not a string: {other:?}"),
+        };
+        let name = crate::branding::get().name.clone();
+        assert_eq!(text_of(b"Author"), name.as_bytes());
+        assert_eq!(text_of(b"Creator"), name.as_bytes());
+        assert_eq!(text_of(b"Producer"), b"tesseract-rs");
+        assert_eq!(text_of(b"Title"), b"scan 01");
+
+        let (status, headers, _) = send_raw(
+            &h,
+            get_req(&format!("/documents/{hash}/archive.pdf?download=1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"scan 01.pdf\"; filename*=UTF-8''scan%2001.pdf"
+        );
+    }
+
+    /// A hash that is not a document hash is a 404 on both routes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn preview_and_archive_pdf_refuse_a_malformed_hash() {
+        let h = harness().await;
+        for uri in [
+            "/documents/not-a-hash/preview",
+            "/documents/not-a-hash/archive.pdf",
+        ] {
+            let (status, _, _) = send_raw(&h, get_req(uri)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    /// The document page shows the preview and offers the archive PDF.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_document_page_links_the_preview_and_the_archive_pdf() {
+        let h = harness().await;
+        let hash = stored_page(&h).await;
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(&format!("src=\"/documents/{hash}/preview\"")));
+        assert!(page.contains(&format!("href=\"/documents/{hash}/archive.pdf\"")));
+        assert!(page.contains(&format!(
+            "href=\"/documents/{hash}/archive.pdf?download=1\""
+        )));
+        // Dual page: the folders pane comes first and the preview sits in the
+        // second pane of a2ui-layout's two-pane split.
+        let duo = page
+            .find("class=\"a2-duo doc-duo\"")
+            .expect("two-pane split");
+        let folders = page
+            .find("class=\"pane pane-folders\"")
+            .expect("folders pane");
+        let preview_pane = page
+            .find("class=\"pane pane-preview\"")
+            .expect("preview pane");
+        let preview_img = page
+            .find(&format!("src=\"/documents/{hash}/preview\""))
+            .expect("img");
+        assert!(duo < folders && folders < preview_pane && preview_pane < preview_img);
+        assert!(
+            page.contains("📁") || page.contains("📂"),
+            "folders are shown as folders"
+        );
     }
 }
