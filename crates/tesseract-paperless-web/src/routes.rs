@@ -5366,6 +5366,13 @@ mod tests {
         let h = harness().await;
         let a = seed(&h, b"duo-a").await;
         let b = seed(&h, b"duo-b").await;
+        // Both keep their original, so the pane can show a preview image.
+        for name in [&b"duo-a"[..], &b"duo-b"[..]] {
+            h.state
+                .blobs
+                .put(&ContentSha256::of(name), name)
+                .expect("original");
+        }
         let stadtwerke = h
             .state
             .store
@@ -5423,6 +5430,23 @@ mod tests {
         )));
     }
 
+    /// A listed document without a kept original gets a note in the preview
+    /// pane, not a broken image or a dead archive-PDF link, and keeps its link
+    /// to the document page. Disable: drop the `has_original` branch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_preview_pane_says_when_no_original_is_kept() {
+        let h = harness().await;
+        let hash = seed(&h, b"no original").await;
+        let (_, _, body) = send(&h, get_req(&format!("/documents?preview={hash}"))).await;
+        assert!(!body.contains("<img class=\"preview\""), "{body}");
+        assert!(!body.contains(&format!("/documents/{hash}/archive.pdf")));
+        assert!(body.contains(&format!("<a href=\"/documents/{hash}\">")));
+        assert!(
+            body.contains("Laden Sie dieselbe Datei erneut hoch"),
+            "{body}"
+        );
+    }
+
     /// Another customer's document opens no preview for a scoped caller, even
     /// by its hash; an unrestricted caller still gets it.
     /// Disable: look the preview hash up in the unscoped rows.
@@ -5430,6 +5454,10 @@ mod tests {
     async fn a_foreign_hash_opens_no_preview() {
         let h = harness_with(Some(POLICY)).await;
         let (k01, k02, _) = three_customers(&h).await;
+        h.state
+            .blobs
+            .put(&ContentSha256::of(b"k02 document"), b"k02 document")
+            .expect("original");
         let (_, _, body) = send(
             &h,
             as_role(
