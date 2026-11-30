@@ -10,6 +10,16 @@
 //! | [`REVIEWS_TABLE`] | reviewed document | content_sha256_hex, reviewed_at_unix_ms |
 //! | [`CUSTOMERS_TABLE`] | document with a customer | content_sha256_hex, customer_code, assigned_at_unix_ms |
 //! | [`DETAILS_TABLE`] | document with a title, created day or ASN | content_sha256_hex, title, created_day, asn, updated_ms |
+//! | [`NOTES_TABLE`] | note on a document | note_id, content_sha256_hex, text, author, created_ms |
+//!
+//! # Notes
+//!
+//! The paperless-ngx "Notes" tab: a document carries any number of short notes,
+//! each with its text, an optional author and a time. `note_id` is unique across
+//! the archive (`max + 1`, assigned under the write lock). The text is stored
+//! trimmed, 1 to [`MAX_NOTE_CHARS`] characters. A note belongs to one document:
+//! [`MetaStore::delete_note`] removes a note only through its own document's
+//! hash.
 //!
 //! # Details: title, created day, archive serial number
 //!
@@ -86,7 +96,7 @@ use std::sync::Arc;
 
 use arrow_array::{
     Array, BooleanArray, Int64Array, RecordBatch, RecordBatchIterator, StringArray, UInt32Array,
-    UInt8Array,
+    UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::TryStreamExt;
@@ -106,6 +116,12 @@ pub const CUSTOMERS_TABLE: &str = "customers";
 
 /// Details table name: one row per document with a title, created day or ASN.
 pub const DETAILS_TABLE: &str = "details";
+
+/// Notes table name: one row per note on a document.
+pub const NOTES_TABLE: &str = "notes";
+
+/// Longest note accepted, in characters (after trimming).
+pub const MAX_NOTE_CHARS: usize = 2000;
 
 /// Longest title accepted, in characters (after trimming).
 pub const MAX_TITLE_CHARS: usize = 256;
@@ -149,6 +165,10 @@ mod col {
     pub const CREATED_DAY: &str = "created_day";
     pub const ASN: &str = "asn";
     pub const UPDATED_AT: &str = "updated_ms";
+    pub const NOTE_ID: &str = "note_id";
+    pub const TEXT: &str = "text";
+    pub const AUTHOR: &str = "author";
+    pub const CREATED_MS: &str = "created_ms";
 }
 
 /// What a definition files documents under.
@@ -286,6 +306,21 @@ pub struct DetailsRow {
     pub updated_ms: i64,
 }
 
+/// One note on a document, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteRow {
+    /// Archive-wide unique id, `max + 1` when the note was added.
+    pub note_id: u64,
+    /// Hex `content_sha256` of the document the note belongs to.
+    pub content_sha256_hex: String,
+    /// The note, trimmed, 1 to [`MAX_NOTE_CHARS`] characters.
+    pub text: String,
+    /// Who wrote it (the caller's subject), `None` when sign-in is off.
+    pub author: Option<String>,
+    /// When it was written, milliseconds since the Unix epoch.
+    pub created_ms: i64,
+}
+
 /// Every metadata row at one moment: what the S3 copy keeps and a restore
 /// writes back ([`MetaStore::export`], [`MetaStore::import`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -302,6 +337,9 @@ pub struct MetaSnapshot {
     /// Every document's title, created day and ASN, sorted by hash. A
     /// snapshot taken before details existed has none.
     pub details: Vec<DetailsRow>,
+    /// Every note, sorted by `note_id`. A snapshot taken before notes existed
+    /// has none.
+    pub notes: Vec<NoteRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -315,6 +353,8 @@ pub struct MetaReconcileReport {
     pub customers_removed: usize,
     /// Details rows removed.
     pub details_removed: usize,
+    /// Note rows removed.
+    pub notes_removed: usize,
 }
 
 /// Why a metadata operation failed.
@@ -346,6 +386,8 @@ pub enum MetaError {
     /// A title, created day or ASN [`MetaStore::set_details`] refuses; the
     /// text names the field.
     InvalidDetails(&'static str),
+    /// A note text [`MetaStore::add_note`] refuses; the text names the problem.
+    InvalidNote(&'static str),
 }
 
 impl core::fmt::Display for MetaError {
@@ -371,6 +413,7 @@ impl core::fmt::Display for MetaError {
                 write!(f, "the archive serial number {asn} is already taken")
             }
             Self::InvalidDetails(what) => write!(f, "invalid {what}"),
+            Self::InvalidNote(what) => write!(f, "invalid note: {what}"),
         }
     }
 }
@@ -434,6 +477,16 @@ fn details_schema() -> SchemaRef {
         Field::new(col::CREATED_DAY, DataType::Utf8, true),
         Field::new(col::ASN, DataType::UInt32, true),
         Field::new(col::UPDATED_AT, DataType::Int64, false),
+    ]))
+}
+
+fn notes_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(col::NOTE_ID, DataType::UInt64, false),
+        Field::new(col::HASH, DataType::Utf8, false),
+        Field::new(col::TEXT, DataType::Utf8, false),
+        Field::new(col::AUTHOR, DataType::Utf8, true),
+        Field::new(col::CREATED_MS, DataType::Int64, false),
     ]))
 }
 
@@ -627,6 +680,46 @@ fn details_from_batches(batches: &[RecordBatch]) -> Result<Vec<DetailsRow>, Stor
     Ok(out)
 }
 
+fn note_batch(n: &NoteRow) -> Result<RecordBatch, StoreError> {
+    RecordBatch::try_new(
+        notes_schema(),
+        vec![
+            Arc::new(UInt64Array::from(vec![n.note_id])),
+            Arc::new(StringArray::from(vec![n.content_sha256_hex.as_str()])),
+            Arc::new(StringArray::from(vec![n.text.as_str()])),
+            Arc::new(StringArray::from(vec![n.author.as_deref()])),
+            Arc::new(Int64Array::from(vec![n.created_ms])),
+        ],
+    )
+    .map_err(|_| StoreError::Malformed("notes batch assembly"))
+}
+
+fn notes_from_batches(batches: &[RecordBatch]) -> Result<Vec<NoteRow>, StoreError> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let id = typed::<UInt64Array>(batch, col::NOTE_ID)?;
+        let hash = typed::<StringArray>(batch, col::HASH)?;
+        let text = typed::<StringArray>(batch, col::TEXT)?;
+        let author = typed::<StringArray>(batch, col::AUTHOR)?;
+        let at = typed::<Int64Array>(batch, col::CREATED_MS)?;
+        for i in 0..batch.num_rows() {
+            out.push(NoteRow {
+                note_id: id.value(i),
+                content_sha256_hex: hash.value(i).to_string(),
+                text: text.value(i).to_string(),
+                author: (!author.is_null(i)).then(|| author.value(i).to_string()),
+                created_ms: at.value(i),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A note text as stored: trimmed, 1 to [`MAX_NOTE_CHARS`] characters.
+fn note_text_ok(trimmed: &str) -> bool {
+    !trimmed.is_empty() && trimmed.chars().count() <= MAX_NOTE_CHARS
+}
+
 /// `true` for the shape `YYYY-MM-DD` (digits and two dashes). Whether the day
 /// exists on the calendar is the caller's check; this only keeps a stored value
 /// from being free text.
@@ -658,6 +751,7 @@ pub struct MetaStore {
     reviews: Table,
     customers: Table,
     details: Table,
+    notes: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -674,12 +768,14 @@ impl MetaStore {
         let reviews = open_or_create(db, REVIEWS_TABLE, reviews_schema()).await?;
         let customers = open_or_create(db, CUSTOMERS_TABLE, customers_schema()).await?;
         let details = open_or_create(db, DETAILS_TABLE, details_schema()).await?;
+        let notes = open_or_create(db, NOTES_TABLE, notes_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
             reviews,
             customers,
             details,
+            notes,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -1246,6 +1342,129 @@ impl MetaStore {
         Ok(())
     }
 
+    /// Add a note to a document. The text is trimmed and stored; the id is
+    /// `max(all note ids) + 1` (1 for the first), assigned under the write lock
+    /// so two concurrent adds cannot share one.
+    ///
+    /// # Errors
+    /// [`MetaError::InvalidNote`] for a text that is blank or longer than
+    /// [`MAX_NOTE_CHARS`] characters (nothing is written);
+    /// [`MetaError::Store`] on a store failure.
+    pub async fn add_note(
+        &self,
+        hash: &str,
+        text: &str,
+        author: Option<&str>,
+        now_ms: i64,
+    ) -> Result<NoteRow, MetaError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(MetaError::InvalidNote("text is empty"));
+        }
+        if !note_text_ok(text) {
+            return Err(MetaError::InvalidNote("text is too long"));
+        }
+        let _write = self.writes.lock().await;
+        let max = self.all_notes().await?.into_iter().map(|n| n.note_id).max();
+        let note_id = match max {
+            None => 1,
+            Some(m) => m
+                .checked_add(1)
+                .ok_or(StoreError::Malformed("note_id overflow"))?,
+        };
+        let row = NoteRow {
+            note_id,
+            content_sha256_hex: hash.to_string(),
+            text: text.to_string(),
+            author: author.map(str::to_string),
+            created_ms: now_ms,
+        };
+        upsert(&self.notes, &[col::NOTE_ID], note_batch(&row)?, notes_schema()).await?;
+        Ok(row)
+    }
+
+    /// A document's notes, oldest first (by time, then id).
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn notes_for(&self, hash: &str) -> Result<Vec<NoteRow>, StoreError> {
+        let predicate = format!("{} = '{}'", col::HASH, sql_quote(hash));
+        let batches = collect(&self.notes, Some(predicate)).await?;
+        let mut rows = notes_from_batches(&batches)?;
+        rows.sort_by(|a, b| {
+            a.created_ms
+                .cmp(&b.created_ms)
+                .then_with(|| a.note_id.cmp(&b.note_id))
+        });
+        Ok(rows)
+    }
+
+    /// Every note of every document, sorted by id.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn all_notes(&self) -> Result<Vec<NoteRow>, StoreError> {
+        let batches = collect(&self.notes, None).await?;
+        let mut rows = notes_from_batches(&batches)?;
+        rows.sort_by_key(|n| n.note_id);
+        Ok(rows)
+    }
+
+    /// Delete one note of a document. `true` when a row was removed. A note id
+    /// that belongs to another document is NOT removed and gives `false`, as an
+    /// absent id does.
+    ///
+    /// # Errors
+    /// [`StoreError::Db`] on a read or delete failure.
+    pub async fn delete_note(&self, hash: &str, note_id: u64) -> Result<bool, StoreError> {
+        let _write = self.writes.lock().await;
+        if !self
+            .notes_for(hash)
+            .await?
+            .iter()
+            .any(|n| n.note_id == note_id)
+        {
+            return Ok(false);
+        }
+        let predicate = format!(
+            "{} = '{}' AND {} = {}",
+            col::HASH,
+            sql_quote(hash),
+            col::NOTE_ID,
+            note_id
+        );
+        self.notes.delete(&predicate).await?;
+        Ok(true)
+    }
+
+    /// Write note rows back, under the caller's write lock (part of
+    /// [`Self::import`]). A note of a document that is not in `live_hashes`, a
+    /// note whose text does not validate, and a note whose id another document
+    /// already holds are skipped. Upserts on `note_id`, so importing twice
+    /// changes nothing.
+    async fn import_notes_locked(
+        &self,
+        rows: &[NoteRow],
+        live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        let held: std::collections::HashMap<u64, String> = self
+            .all_notes()
+            .await?
+            .into_iter()
+            .map(|n| (n.note_id, n.content_sha256_hex))
+            .collect();
+        for n in rows.iter().filter(|n| {
+            live_hashes.contains(&n.content_sha256_hex)
+                && note_text_ok(&n.text)
+                && held
+                    .get(&n.note_id)
+                    .is_none_or(|h| *h == n.content_sha256_hex)
+        }) {
+            upsert(&self.notes, &[col::NOTE_ID], note_batch(n)?, notes_schema()).await?;
+        }
+        Ok(())
+    }
+
     /// Delete a document's assignments, review row, customer and details. Called by
     /// `LanceStore::delete` AFTER the document row is gone (spec R2a), so the
     /// worst case is an orphan, never a document with its metadata missing.
@@ -1259,6 +1478,7 @@ impl MetaStore {
         self.reviews.delete(&predicate).await?;
         self.customers.delete(&predicate).await?;
         self.details.delete(&predicate).await?;
+        self.notes.delete(&predicate).await?;
         Ok(())
     }
 
@@ -1313,13 +1533,26 @@ impl MetaStore {
             .collect();
         let details_removed = dead_details.len();
 
+        let note_rows = self.all_notes().await?;
+        let dead_notes: HashSet<&str> = note_rows
+            .iter()
+            .map(|n| n.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        let notes_removed = note_rows
+            .iter()
+            .filter(|n| dead_notes.contains(n.content_sha256_hex.as_str()))
+            .count();
+
         delete_hashes(&self.customers, &dead_customers).await?;
         delete_hashes(&self.details, &dead_details).await?;
+        delete_hashes(&self.notes, &dead_notes).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
             customers_removed,
             details_removed,
+            notes_removed,
         })
     }
 }
@@ -1338,12 +1571,14 @@ impl MetaStore {
         let mut customers = customers_from_batches(&collect(&self.customers, None).await?)?;
         customers.sort();
         let details = self.all_details().await?;
+        let notes = self.all_notes().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
             reviews,
             customers,
             details,
+            notes,
         })
     }
 
@@ -1422,7 +1657,8 @@ impl MetaStore {
             upsert(&self.customers, &[col::HASH], batch, customers_schema()).await?;
         }
         self.import_details_locked(&snapshot.details, live_hashes)
-            .await
+            .await?;
+        self.import_notes_locked(&snapshot.notes, live_hashes).await
     }
 }
 
@@ -1879,7 +2115,8 @@ mod tests {
                 assignments_removed: 0,
                 reviews_removed: 0,
                 customers_removed: 0,
-                details_removed: 0
+                details_removed: 0,
+                notes_removed: 0
             }
         );
         assert_eq!(s.all_assignments().await.expect("all").len(), 4);
@@ -1891,7 +2128,8 @@ mod tests {
                 assignments_removed: 2,
                 reviews_removed: 2,
                 customers_removed: 0,
-                details_removed: 0
+                details_removed: 0,
+                notes_removed: 0
             }
         );
         assert!(
@@ -2389,5 +2627,137 @@ mod tests {
             (Some("T"), Some("2024-03-04"), Some(3))
         );
         assert_eq!(s.next_asn().await.expect("next"), Some(4));
+    }
+
+    /// A note is stored trimmed with an author, ids grow by one across the
+    /// whole archive, and a document's notes list oldest first.
+    /// Disable: drop the trim in `add_note`, allocate the id per document, or
+    /// drop the sort in `notes_for`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notes_are_added_trimmed_and_listed_oldest_first() {
+        let (_d, s) = fresh().await;
+        let late = s
+            .add_note("h", "  zweite  ", Some("anna"), 20)
+            .await
+            .expect("late");
+        let early = s.add_note("h", "erste", None, 10).await.expect("early");
+        let other = s.add_note("o", "fremd", None, 5).await.expect("other");
+        assert_eq!((late.note_id, early.note_id, other.note_id), (1, 2, 3));
+        assert_eq!(late.text, "zweite", "stored trimmed");
+        assert_eq!(late.author.as_deref(), Some("anna"));
+        let got = s.notes_for("h").await.expect("notes");
+        assert_eq!(got, vec![early, late], "oldest first, by time not id");
+        assert_eq!(s.notes_for("o").await.expect("notes").len(), 1);
+        assert_eq!(s.notes_for("none").await.expect("notes"), Vec::new());
+    }
+
+    /// A blank note and one over the limit are refused and nothing is written;
+    /// exactly the limit, counted in characters, is accepted.
+    /// Disable: drop the empty check or the length check in `add_note`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_notes_are_refused_and_nothing_is_written() {
+        let (_d, s) = fresh().await;
+        let long = "ä".repeat(MAX_NOTE_CHARS + 1);
+        for bad in ["", "   \n\t ", long.as_str()] {
+            let r = s.add_note("h", bad, None, 1).await;
+            assert!(matches!(r, Err(MetaError::InvalidNote(_))), "{r:?}");
+        }
+        assert_eq!(s.all_notes().await.expect("all"), Vec::new());
+        let fits = "ä".repeat(MAX_NOTE_CHARS);
+        s.add_note("h", &fits, None, 1)
+            .await
+            .expect("exactly the limit is fine");
+    }
+
+    /// A note is deleted only through its own document: another document's id
+    /// is refused (`false`) and the note survives; an absent id is `false` too.
+    /// Disable: drop the hash from the predicate or the membership check in
+    /// `delete_note`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_note_only_within_its_own_document() {
+        let (_d, s) = fresh().await;
+        let a = s.add_note("a", "A", None, 1).await.expect("a");
+        let b = s.add_note("b", "B", None, 2).await.expect("b");
+        assert!(!s.delete_note("a", b.note_id).await.expect("cross"));
+        assert_eq!(s.notes_for("b").await.expect("b").len(), 1, "b survives");
+        assert!(!s.delete_note("a", 99).await.expect("absent"));
+        assert!(s.delete_note("a", a.note_id).await.expect("own"));
+        assert_eq!(s.notes_for("a").await.expect("a"), Vec::new());
+        assert_eq!(s.notes_for("b").await.expect("b").len(), 1);
+    }
+
+    /// Forgetting a document removes its notes, and only its notes.
+    /// Disable: drop the notes delete from `forget_document`, or its hash
+    /// predicate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_document_removes_its_notes_only() {
+        let (_d, s) = fresh().await;
+        s.add_note("gone", "G", None, 1).await.expect("gone");
+        s.add_note("kept", "K", None, 1).await.expect("kept");
+        s.forget_document("gone").await.expect("forget");
+        assert_eq!(s.notes_for("gone").await.expect("gone"), Vec::new());
+        assert_eq!(s.notes_for("kept").await.expect("kept").len(), 1);
+    }
+
+    /// Reconcile sweeps notes of dead documents and counts them; with every
+    /// document live it removes nothing.
+    /// Disable: drop the notes sweep from `reconcile`, or sweep live hashes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_removes_orphan_notes() {
+        let (_d, s) = fresh().await;
+        s.add_note("live", "L", None, 1).await.expect("live");
+        s.add_note("dead", "D1", None, 1).await.expect("dead");
+        s.add_note("dead", "D2", None, 2).await.expect("dead");
+        let none = s
+            .reconcile(&set(&["live", "dead"]))
+            .await
+            .expect("all live");
+        assert_eq!(none.notes_removed, 0);
+        assert_eq!(s.all_notes().await.expect("all").len(), 3);
+        let report = s.reconcile(&set(&["live"])).await.expect("reconcile");
+        assert_eq!(report.notes_removed, 2, "rows, not documents");
+        assert_eq!(s.notes_for("dead").await.expect("dead"), Vec::new());
+        assert_eq!(s.notes_for("live").await.expect("live").len(), 1);
+    }
+
+    /// A restore brings notes back for live documents with their ids, drops
+    /// dead ones, and importing twice changes nothing.
+    /// Disable: drop the live filter in `import_notes_locked`, its call from
+    /// `import`, or use a plain append instead of the `note_id` upsert.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notes_survive_export_and_import_idempotently() {
+        let (_a, src) = fresh().await;
+        let n1 = src.add_note("h1", "eins", Some("a"), 1).await.expect("n1");
+        let n2 = src.add_note("h1", "zwei", None, 2).await.expect("n2");
+        src.add_note("gone", "weg", None, 3).await.expect("gone");
+        let snap = src.export().await.expect("export");
+        assert_eq!(snap.notes.len(), 3);
+        let (_b, dst) = fresh().await;
+        let live = set(&["h1"]);
+        dst.import(&snap, &live).await.expect("import");
+        dst.import(&snap, &live).await.expect("again");
+        assert_eq!(dst.all_notes().await.expect("all"), vec![n1, n2.clone()]);
+        assert_eq!(dst.notes_for("gone").await.expect("gone"), Vec::new());
+        let next = dst.add_note("h1", "drei", None, 4).await.expect("next");
+        assert_eq!(next.note_id, n2.note_id + 1, "ids continue after a restore");
+    }
+
+    /// The notes table is opened, not recreated, on a reopen.
+    /// Disable: `CreateTableMode::Overwrite` or skip the open-first branch for
+    /// the notes table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notes_persist_across_a_reopen() {
+        let (_dir, uri) = tmp_uri();
+        {
+            let db = lancedb::connect(&uri).execute().await.expect("connect");
+            let s = MetaStore::open(&db).await.expect("open");
+            s.add_note("h", "bleibt", Some("anna"), 1).await.expect("add");
+        }
+        let db = lancedb::connect(&uri).execute().await.expect("connect");
+        let s = MetaStore::open(&db).await.expect("reopen");
+        let rows = s.notes_for("h").await.expect("notes");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "bleibt");
+        assert_eq!(rows[0].author.as_deref(), Some("anna"));
     }
 }
