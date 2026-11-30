@@ -11,6 +11,17 @@
 //! | [`CUSTOMERS_TABLE`] | document with a customer | content_sha256_hex, customer_code, assigned_at_unix_ms |
 //! | [`DETAILS_TABLE`] | document with a title, created day or ASN | content_sha256_hex, title, created_day, asn, updated_ms |
 //! | [`NOTES_TABLE`] | note on a document | note_id, content_sha256_hex, text, author, created_ms |
+//! | [`SAVED_VIEWS_TABLE`] | saved document-list query | view_id, owner, name, query, created_ms |
+//!
+//! # Saved views
+//!
+//! The paperless-ngx "save view": a named, stored document-list query. `query`
+//! is the canonical filter query string the web crate builds (known keys only,
+//! possibly empty for "all documents"); this module stores it as text and does
+//! not interpret it. A view belongs to its `owner` (the caller's subject, `None`
+//! when sign-in is off) and is listed and deleted only for that owner. Saved
+//! views are not document metadata: [`MetaStore::forget_document`] and
+//! [`MetaStore::reconcile`] never touch them.
 //!
 //! # Notes
 //!
@@ -120,6 +131,15 @@ pub const DETAILS_TABLE: &str = "details";
 /// Notes table name: one row per note on a document.
 pub const NOTES_TABLE: &str = "notes";
 
+/// Saved views table name: one row per saved view.
+pub const SAVED_VIEWS_TABLE: &str = "saved_views";
+
+/// Longest saved-view name accepted, in characters (after trimming).
+pub const MAX_VIEW_NAME_CHARS: usize = 128;
+
+/// Longest saved-view query accepted, in characters.
+pub const MAX_VIEW_QUERY_CHARS: usize = 2000;
+
 /// Longest note accepted, in characters (after trimming).
 pub const MAX_NOTE_CHARS: usize = 2000;
 
@@ -169,6 +189,9 @@ mod col {
     pub const TEXT: &str = "text";
     pub const AUTHOR: &str = "author";
     pub const CREATED_MS: &str = "created_ms";
+    pub const VIEW_ID: &str = "view_id";
+    pub const OWNER: &str = "owner";
+    pub const QUERY: &str = "query";
 }
 
 /// What a definition files documents under.
@@ -324,6 +347,25 @@ pub struct NoteRow {
     pub created_ms: i64,
 }
 
+/// One saved view, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedViewRow {
+    /// Unique across the archive. Allocated as `max(largest id + 1,
+    /// created_ms)`, so a view added after a snapshot was taken cannot take the
+    /// id of a view the snapshot still holds, as long as the clock did not run
+    /// backwards.
+    pub view_id: u64,
+    /// Who owns the view (the caller's subject), `None` when sign-in is off.
+    pub owner: Option<String>,
+    /// The view's name, trimmed, 1 to [`MAX_VIEW_NAME_CHARS`] characters.
+    pub name: String,
+    /// The canonical filter query string, at most [`MAX_VIEW_QUERY_CHARS`]
+    /// characters; empty means "all documents".
+    pub query: String,
+    /// When it was saved, milliseconds since the Unix epoch.
+    pub created_ms: i64,
+}
+
 /// Every metadata row at one moment: what the S3 copy keeps and a restore
 /// writes back ([`MetaStore::export`], [`MetaStore::import`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -343,6 +385,9 @@ pub struct MetaSnapshot {
     /// Every note, sorted by `note_id`. A snapshot taken before notes existed
     /// has none.
     pub notes: Vec<NoteRow>,
+    /// Every saved view, sorted by `view_id`. A snapshot taken before saved
+    /// views existed has none.
+    pub saved_views: Vec<SavedViewRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -391,6 +436,9 @@ pub enum MetaError {
     InvalidDetails(&'static str),
     /// A note text [`MetaStore::add_note`] refuses; the text names the problem.
     InvalidNote(&'static str),
+    /// A saved-view name or query [`MetaStore::add_saved_view`] refuses; the
+    /// text names the problem.
+    InvalidView(&'static str),
 }
 
 impl core::fmt::Display for MetaError {
@@ -417,6 +465,7 @@ impl core::fmt::Display for MetaError {
             }
             Self::InvalidDetails(what) => write!(f, "invalid {what}"),
             Self::InvalidNote(what) => write!(f, "invalid note: {what}"),
+            Self::InvalidView(what) => write!(f, "invalid saved view: {what}"),
         }
     }
 }
@@ -489,6 +538,16 @@ fn notes_schema() -> SchemaRef {
         Field::new(col::HASH, DataType::Utf8, false),
         Field::new(col::TEXT, DataType::Utf8, false),
         Field::new(col::AUTHOR, DataType::Utf8, true),
+        Field::new(col::CREATED_MS, DataType::Int64, false),
+    ]))
+}
+
+fn saved_views_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(col::VIEW_ID, DataType::UInt64, false),
+        Field::new(col::OWNER, DataType::Utf8, true),
+        Field::new(col::NAME, DataType::Utf8, false),
+        Field::new(col::QUERY, DataType::Utf8, false),
         Field::new(col::CREATED_MS, DataType::Int64, false),
     ]))
 }
@@ -718,6 +777,53 @@ fn notes_from_batches(batches: &[RecordBatch]) -> Result<Vec<NoteRow>, StoreErro
     Ok(out)
 }
 
+fn saved_view_batch(v: &SavedViewRow) -> Result<RecordBatch, StoreError> {
+    RecordBatch::try_new(
+        saved_views_schema(),
+        vec![
+            Arc::new(UInt64Array::from(vec![v.view_id])),
+            Arc::new(StringArray::from(vec![v.owner.as_deref()])),
+            Arc::new(StringArray::from(vec![v.name.as_str()])),
+            Arc::new(StringArray::from(vec![v.query.as_str()])),
+            Arc::new(Int64Array::from(vec![v.created_ms])),
+        ],
+    )
+    .map_err(|_| StoreError::Malformed("saved views batch assembly"))
+}
+
+fn saved_views_from_batches(batches: &[RecordBatch]) -> Result<Vec<SavedViewRow>, StoreError> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let id = typed::<UInt64Array>(batch, col::VIEW_ID)?;
+        let owner = typed::<StringArray>(batch, col::OWNER)?;
+        let name = typed::<StringArray>(batch, col::NAME)?;
+        let query = typed::<StringArray>(batch, col::QUERY)?;
+        let at = typed::<Int64Array>(batch, col::CREATED_MS)?;
+        for i in 0..batch.num_rows() {
+            out.push(SavedViewRow {
+                view_id: id.value(i),
+                owner: (!owner.is_null(i)).then(|| owner.value(i).to_string()),
+                name: name.value(i).to_string(),
+                query: query.value(i).to_string(),
+                created_ms: at.value(i),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A saved-view name as stored: trimmed, 1 to [`MAX_VIEW_NAME_CHARS`]
+/// characters.
+fn view_name_ok(trimmed: &str) -> bool {
+    !trimmed.is_empty() && trimmed.chars().count() <= MAX_VIEW_NAME_CHARS
+}
+
+/// A saved-view query as stored: at most [`MAX_VIEW_QUERY_CHARS`] characters,
+/// empty allowed.
+fn view_query_ok(query: &str) -> bool {
+    query.chars().count() <= MAX_VIEW_QUERY_CHARS
+}
+
 /// A note text as stored: trimmed, 1 to [`MAX_NOTE_CHARS`] characters.
 fn note_text_ok(trimmed: &str) -> bool {
     !trimmed.is_empty() && trimmed.chars().count() <= MAX_NOTE_CHARS
@@ -755,6 +861,7 @@ pub struct MetaStore {
     customers: Table,
     details: Table,
     notes: Table,
+    saved_views: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -772,6 +879,7 @@ impl MetaStore {
         let customers = open_or_create(db, CUSTOMERS_TABLE, customers_schema()).await?;
         let details = open_or_create(db, DETAILS_TABLE, details_schema()).await?;
         let notes = open_or_create(db, NOTES_TABLE, notes_schema()).await?;
+        let saved_views = open_or_create(db, SAVED_VIEWS_TABLE, saved_views_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -779,6 +887,7 @@ impl MetaStore {
             customers,
             details,
             notes,
+            saved_views,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -1466,15 +1575,160 @@ impl MetaStore {
         rows: &[NoteRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
-        for n in rows
-            .iter()
-            .filter(|n| live_hashes.contains(&n.content_sha256_hex) && note_text_ok(&n.text))
-        {
+        for n in rows.iter().filter(|n| {
+            live_hashes.contains(&n.content_sha256_hex)
+                && n.text == n.text.trim()
+                && note_text_ok(&n.text)
+        }) {
             upsert(
                 &self.notes,
                 &[col::HASH, col::NOTE_ID],
                 note_batch(n)?,
                 notes_schema(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Save a document-list query under a name for `owner`. The name is
+    /// trimmed; the query is stored as given (an empty query means "all
+    /// documents"). The id is `max(largest id + 1, now_ms)`, assigned under the
+    /// write lock so two concurrent saves cannot share one.
+    ///
+    /// # Errors
+    /// [`MetaError::InvalidView`] for a blank or over-long name or an over-long
+    /// query (nothing is written); [`MetaError::Store`] on a store failure.
+    pub async fn add_saved_view(
+        &self,
+        owner: Option<&str>,
+        name: &str,
+        query: &str,
+        now_ms: i64,
+    ) -> Result<SavedViewRow, MetaError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(MetaError::InvalidView("name is empty"));
+        }
+        if !view_name_ok(name) {
+            return Err(MetaError::InvalidView("name is too long"));
+        }
+        if !view_query_ok(query) {
+            return Err(MetaError::InvalidView("query is too long"));
+        }
+        let _write = self.writes.lock().await;
+        let max = self
+            .all_saved_views()
+            .await?
+            .into_iter()
+            .map(|v| v.view_id)
+            .max();
+        let after_max = match max {
+            None => 1,
+            Some(m) => m
+                .checked_add(1)
+                .ok_or(StoreError::Malformed("view_id overflow"))?,
+        };
+        // Never below the creation time, for the same reason as a note id: a
+        // restore still holding a snapshot view may import it later.
+        let view_id = after_max.max(u64::try_from(now_ms).unwrap_or(0));
+        let row = SavedViewRow {
+            view_id,
+            owner: owner.map(str::to_string),
+            name: name.to_string(),
+            query: query.to_string(),
+            created_ms: now_ms,
+        };
+        upsert(
+            &self.saved_views,
+            &[col::VIEW_ID],
+            saved_view_batch(&row)?,
+            saved_views_schema(),
+        )
+        .await?;
+        Ok(row)
+    }
+
+    /// The saved views of one owner, sorted by name then id. `owner` matches
+    /// exactly: `None` sees only views saved without sign-in.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn saved_views_for(
+        &self,
+        owner: Option<&str>,
+    ) -> Result<Vec<SavedViewRow>, StoreError> {
+        let mut rows: Vec<SavedViewRow> = self
+            .all_saved_views()
+            .await?
+            .into_iter()
+            .filter(|v| v.owner.as_deref() == owner)
+            .collect();
+        rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.view_id.cmp(&b.view_id)));
+        Ok(rows)
+    }
+
+    /// One saved view by id, whoever owns it. Callers compare the owner.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn saved_view(&self, view_id: u64) -> Result<Option<SavedViewRow>, StoreError> {
+        let predicate = format!("{} = {view_id}", col::VIEW_ID);
+        let batches = collect(&self.saved_views, Some(predicate)).await?;
+        Ok(saved_views_from_batches(&batches)?
+            .into_iter()
+            .find(|v| v.view_id == view_id))
+    }
+
+    /// Every saved view of every owner, sorted by id.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn all_saved_views(&self) -> Result<Vec<SavedViewRow>, StoreError> {
+        let batches = collect(&self.saved_views, None).await?;
+        let mut rows = saved_views_from_batches(&batches)?;
+        rows.sort_by_key(|v| v.view_id);
+        Ok(rows)
+    }
+
+    /// Delete one saved view, only when it exists and belongs to `owner`.
+    /// `true` when a row was removed; another owner's id and an absent id both
+    /// give `false` and remove nothing.
+    ///
+    /// # Errors
+    /// [`StoreError::Db`] on a read or delete failure.
+    pub async fn delete_saved_view(
+        &self,
+        owner: Option<&str>,
+        view_id: u64,
+    ) -> Result<bool, StoreError> {
+        let _write = self.writes.lock().await;
+        let is_callers = self
+            .saved_view(view_id)
+            .await?
+            .is_some_and(|v| v.owner.as_deref() == owner);
+        if !is_callers {
+            return Ok(false);
+        }
+        let predicate = format!("{} = {view_id}", col::VIEW_ID);
+        self.saved_views.delete(&predicate).await?;
+        Ok(true)
+    }
+
+    /// Write saved-view rows back, under the caller's write lock (part of
+    /// [`Self::import`]). A row whose name or query does not validate is
+    /// skipped. Saved views belong to no document, so there is no live-hash
+    /// filter. Upserts on `view_id`, so importing twice changes nothing.
+    async fn import_saved_views_locked(&self, rows: &[SavedViewRow]) -> Result<(), StoreError> {
+        for v in rows
+            .iter()
+            .filter(|v| v.name == v.name.trim() && view_name_ok(&v.name) && view_query_ok(&v.query))
+        {
+            upsert(
+                &self.saved_views,
+                &[col::VIEW_ID],
+                saved_view_batch(v)?,
+                saved_views_schema(),
             )
             .await?;
         }
@@ -1588,6 +1842,7 @@ impl MetaStore {
         customers.sort();
         let details = self.all_details().await?;
         let notes = self.all_notes().await?;
+        let saved_views = self.all_saved_views().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
@@ -1595,6 +1850,7 @@ impl MetaStore {
             customers,
             details,
             notes,
+            saved_views,
         })
     }
 
@@ -1609,6 +1865,31 @@ impl MetaStore {
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        self.import_inner(snapshot, live_hashes, true).await
+    }
+
+    /// [`Self::import`] for a retry of held documents (a restore over a live
+    /// archive): the same, except that saved views are not imported. Saved
+    /// views belong to no document, so the live-hash filter cannot keep a
+    /// retry from writing them; the retry imports the old snapshot again, and
+    /// a view deleted locally since the first restore would come back.
+    ///
+    /// # Errors
+    /// As [`Self::import`].
+    pub async fn import_held(
+        &self,
+        snapshot: &MetaSnapshot,
+        live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        self.import_inner(snapshot, live_hashes, false).await
+    }
+
+    async fn import_inner(
+        &self,
+        snapshot: &MetaSnapshot,
+        live_hashes: &HashSet<String>,
+        saved_views: bool,
     ) -> Result<(), StoreError> {
         let _write = self.writes.lock().await;
         for d in &snapshot.definitions {
@@ -1674,7 +1955,13 @@ impl MetaStore {
         }
         self.import_details_locked(&snapshot.details, live_hashes)
             .await?;
-        self.import_notes_locked(&snapshot.notes, live_hashes).await
+        self.import_notes_locked(&snapshot.notes, live_hashes)
+            .await?;
+        if saved_views {
+            self.import_saved_views_locked(&snapshot.saved_views)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -2843,5 +3130,232 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "bleibt");
         assert_eq!(rows[0].author.as_deref(), Some("anna"));
+    }
+
+    /// Views are stored with a trimmed name and listed by name, then id.
+    /// Disable: drop the trim in `add_saved_view` or the sort in
+    /// `saved_views_for`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_views_are_added_trimmed_and_listed_by_name() {
+        let (_d, s) = fresh().await;
+        let zeta = s
+            .add_saved_view(Some("anna"), "  Zeta  ", "tag=1", 5)
+            .await
+            .expect("zeta");
+        let alpha = s
+            .add_saved_view(Some("anna"), "Alpha", "", 6)
+            .await
+            .expect("alpha");
+        assert_eq!(zeta.name, "Zeta", "stored trimmed");
+        assert_eq!(alpha.query, "", "an empty query is allowed");
+        assert_eq!(
+            s.saved_views_for(Some("anna")).await.expect("list"),
+            vec![alpha, zeta],
+            "by name, not by creation order"
+        );
+    }
+
+    /// A view is listed only for its own owner: `None` sees only ownerless
+    /// views and a named owner never sees another's.
+    /// Disable: drop the owner filter in `saved_views_for`, or compare owners
+    /// case-insensitively or by prefix.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_views_are_scoped_to_their_owner() {
+        let (_d, s) = fresh().await;
+        s.add_saved_view(Some("anna"), "A", "q=a", 1)
+            .await
+            .expect("a");
+        s.add_saved_view(Some("bert"), "B", "q=b", 2)
+            .await
+            .expect("b");
+        s.add_saved_view(None, "N", "q=n", 3).await.expect("n");
+        let names = |rows: Vec<SavedViewRow>| rows.into_iter().map(|v| v.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(s.saved_views_for(Some("anna")).await.expect("anna")),
+            vec!["A".to_string()]
+        );
+        assert_eq!(
+            names(s.saved_views_for(None).await.expect("none")),
+            vec!["N".to_string()]
+        );
+        assert_eq!(
+            s.saved_views_for(Some("carl")).await.expect("carl"),
+            Vec::new()
+        );
+        assert_eq!(s.all_saved_views().await.expect("all").len(), 3);
+    }
+
+    /// A view is deleted only by its own owner: another owner's delete and an
+    /// absent id give `false` and the row survives.
+    /// Disable: drop the owner comparison in `delete_saved_view`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_saved_view_only_for_its_owner() {
+        let (_d, s) = fresh().await;
+        let a = s.add_saved_view(Some("anna"), "A", "", 1).await.expect("a");
+        assert!(!s
+            .delete_saved_view(Some("bert"), a.view_id)
+            .await
+            .expect("x"));
+        assert!(!s.delete_saved_view(None, a.view_id).await.expect("none"));
+        assert!(!s.delete_saved_view(Some("anna"), 99).await.expect("absent"));
+        assert_eq!(s.saved_view(a.view_id).await.expect("get"), Some(a.clone()));
+        assert!(s
+            .delete_saved_view(Some("anna"), a.view_id)
+            .await
+            .expect("own"));
+        assert_eq!(s.saved_view(a.view_id).await.expect("get"), None);
+    }
+
+    /// A blank or over-long name and an over-long query are refused and
+    /// nothing is written; exactly the limits, counted in characters, are
+    /// accepted.
+    /// Disable: drop the empty-name, name-length or query-length check in
+    /// `add_saved_view`, or count bytes instead of characters.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_saved_views_are_refused_and_nothing_is_written() {
+        let (_d, s) = fresh().await;
+        let long_name = "ä".repeat(MAX_VIEW_NAME_CHARS + 1);
+        let long_query = "ä".repeat(MAX_VIEW_QUERY_CHARS + 1);
+        for (name, query) in [
+            ("", "q=a"),
+            ("   \t", "q=a"),
+            (long_name.as_str(), "q=a"),
+            ("ok", long_query.as_str()),
+        ] {
+            let r = s.add_saved_view(None, name, query, 1).await;
+            assert!(matches!(r, Err(MetaError::InvalidView(_))), "{r:?}");
+        }
+        assert_eq!(s.all_saved_views().await.expect("all"), Vec::new());
+        let fits_name = "ä".repeat(MAX_VIEW_NAME_CHARS);
+        let fits_query = "ä".repeat(MAX_VIEW_QUERY_CHARS);
+        s.add_saved_view(None, &fits_name, &fits_query, 1)
+            .await
+            .expect("exactly the limits are fine");
+    }
+
+    /// A restore brings saved views back with their ids and owners, and
+    /// importing twice changes nothing. Views are not document metadata, so
+    /// the live-hash set does not matter.
+    /// Disable: drop the call to `import_saved_views_locked` from `import`, or
+    /// use a plain append instead of the `view_id` upsert.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_views_survive_export_and_import_idempotently() {
+        let (_a, src) = fresh().await;
+        let v1 = src
+            .add_saved_view(Some("anna"), "Eins", "tag=1", 1)
+            .await
+            .expect("v1");
+        let v2 = src.add_saved_view(None, "Zwei", "", 2).await.expect("v2");
+        let snap = src.export().await.expect("export");
+        assert_eq!(snap.saved_views.len(), 2);
+        let (_b, dst) = fresh().await;
+        dst.import(&snap, &set(&[])).await.expect("import");
+        dst.import(&snap, &set(&[])).await.expect("again");
+        assert_eq!(
+            dst.all_saved_views().await.expect("all"),
+            vec![v1, v2.clone()]
+        );
+        // A creation time below the restored ids: the id continues from them.
+        let next = dst.add_saved_view(None, "Drei", "", 0).await.expect("next");
+        assert_eq!(next.view_id, v2.view_id + 1, "ids continue after a restore");
+    }
+
+    /// An imported row whose name is not in its stored form (trimmed, 1 to
+    /// `MAX_VIEW_NAME_CHARS` characters) is skipped.
+    /// Disable: drop the `v.name == v.name.trim()` check, or `view_name_ok`,
+    /// in `import_saved_views_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_skips_invalid_saved_views() {
+        let (_d, s) = fresh().await;
+        let good = SavedViewRow {
+            view_id: 1,
+            owner: None,
+            name: "ok".to_string(),
+            query: String::new(),
+            created_ms: 1,
+        };
+        // Only the trim check rejects this one, only the length check the next.
+        let padded = SavedViewRow {
+            view_id: 2,
+            name: " x ".to_string(),
+            ..good.clone()
+        };
+        let empty = SavedViewRow {
+            view_id: 3,
+            name: String::new(),
+            ..good.clone()
+        };
+        let snap = MetaSnapshot {
+            saved_views: vec![good.clone(), padded, empty],
+            ..MetaSnapshot::default()
+        };
+        s.import(&snap, &set(&[])).await.expect("import");
+        assert_eq!(s.all_saved_views().await.expect("all"), vec![good]);
+    }
+
+    /// An imported note whose text is not in its stored form (trimmed, 1 to
+    /// `MAX_NOTE_CHARS` characters) is skipped, like a blank one.
+    /// Disable: drop the `n.text == n.text.trim()` check, or `note_text_ok`,
+    /// in `import_notes_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_skips_notes_not_in_stored_form() {
+        let (_d, s) = fresh().await;
+        let good = NoteRow {
+            note_id: 1,
+            content_sha256_hex: "h".to_string(),
+            text: "ok".to_string(),
+            author: None,
+            created_ms: 1,
+        };
+        // Only the length check rejects this one, only the trim check the next.
+        let blank = NoteRow {
+            note_id: 2,
+            text: String::new(),
+            ..good.clone()
+        };
+        let padded = NoteRow {
+            note_id: 3,
+            text: " padded ".to_string(),
+            ..good.clone()
+        };
+        let snap = MetaSnapshot {
+            notes: vec![good.clone(), blank, padded],
+            ..MetaSnapshot::default()
+        };
+        s.import(&snap, &set(&["h"])).await.expect("import");
+        assert_eq!(s.all_notes().await.expect("all"), vec![good]);
+    }
+
+    /// Saved views are not document metadata: forgetting a document and a
+    /// reconcile with no live documents leave them alone.
+    /// Disable: add a saved-views delete to `forget_document` or `reconcile`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_and_reconcile_leave_saved_views_alone() {
+        let (_d, s) = fresh().await;
+        s.add_saved_view(None, "V", "q=x", 1).await.expect("v");
+        s.forget_document("anything").await.expect("forget");
+        s.reconcile(&set(&[])).await.expect("reconcile");
+        assert_eq!(s.all_saved_views().await.expect("all").len(), 1);
+    }
+
+    /// The saved-views table is opened, not recreated, on a reopen.
+    /// Disable: `CreateTableMode::Overwrite` or skip the open-first branch for
+    /// the saved-views table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_views_persist_across_a_reopen() {
+        let (_dir, uri) = tmp_uri();
+        {
+            let db = lancedb::connect(&uri).execute().await.expect("connect");
+            let s = MetaStore::open(&db).await.expect("open");
+            s.add_saved_view(Some("anna"), "Bleibt", "tag=2", 1)
+                .await
+                .expect("add");
+        }
+        let db = lancedb::connect(&uri).execute().await.expect("connect");
+        let s = MetaStore::open(&db).await.expect("reopen");
+        let rows = s.saved_views_for(Some("anna")).await.expect("views");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Bleibt");
+        assert_eq!(rows[0].query, "tag=2");
     }
 }

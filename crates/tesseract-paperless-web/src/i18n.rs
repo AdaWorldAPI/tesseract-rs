@@ -276,6 +276,15 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Sentence" => "Satz",
         "Delete this document from the archive?" => "Dieses Dokument aus dem Archiv löschen?",
         "Delete document" => "Dokument löschen",
+        // saved views
+        "Saved views" => "Gespeicherte Ansichten",
+        "No saved views yet." => "Noch keine gespeicherten Ansichten.",
+        "Delete view" => "Ansicht löschen",
+        "Save view" => "Ansicht speichern",
+        "View name" => "Name der Ansicht",
+        "Saves the current search and filters under a name." => {
+            "Speichert die aktuelle Suche samt Filtern unter einem Namen."
+        }
         // definitions
         "Correspondents, document types and tags in one place. Each also has its own page in the menu." => {
             "Korrespondenten, Dokumenttypen und Schlagwörter an einem Ort. Jede Art hat auch eine eigene Seite im Menü."

@@ -47,6 +47,20 @@
   nav.pager { display: flex; gap: 1rem; align-items: center; justify-content: center; margin-top: 1rem; }
   nav.pager a { font-weight: 600; text-decoration: none; }
   .empty { color: var(--brand-muted); padding: 2rem 0; text-align: center; }
+  .saved-views { margin-bottom: 1.25rem; }
+  .saved-views h2 { font-size: 1rem; margin: 0 0 .4rem; }
+  .saved-views ul { list-style: none; margin: 0 0 .6rem; padding: 0; }
+  .saved-views li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; padding: .2rem 0; }
+  .saved-views a { font-weight: 600; text-decoration: none; }
+  .saved-views form { display: inline-flex; gap: .4rem; align-items: center; margin: 0; }
+  .saved-views input[type=text] {
+    padding: .4rem; border-radius: var(--brand-radius-sm);
+    border: 1px solid var(--brand-border);
+    background: var(--brand-card-bg); color: var(--brand-fg); font-size: .9rem;
+  }
+  .saved-views button { padding: .3rem .8rem; font-weight: 600; border-radius: var(--brand-radius-sm); cursor: pointer; }
+  .saved-views button.act { border: 0; background: var(--brand-accent); color: var(--brand-on-accent); }
+  .saved-views button.secondary { background: transparent; color: inherit; border: 1px solid var(--brand-border); }
 {% endblock %}
 {% block content %}
   {% if nav == "inbox" %}
@@ -118,6 +132,30 @@
     </div>
     {% endif %}
   </form>
+
+  <div class="saved-views">
+    <h2>{{ self.t("Saved views") }}</h2>
+    {% if filters.saved_views.is_empty() %}
+    <p class="note">{{ self.t("No saved views yet.") }}</p>
+    {% else %}
+    <ul class="views">
+      {% for v in filters.saved_views %}
+      <li>
+        <a href="{{ v.href }}">{{ v.name }}</a>
+        <form action="/views/{{ v.id }}/delete" method="post">
+          <button type="submit" class="secondary">{{ self.t("Delete view") }}</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    <form action="/views" method="post">
+      <input type="hidden" name="query" value="{{ filters.filter_query }}">
+      <label class="note" for="view-name" hidden>{{ self.t("View name") }}</label>
+      <input id="view-name" type="text" name="name" maxlength="128" required placeholder="{{ self.t("View name") }}">
+      <button type="submit" class="act" title="{{ self.t("Saves the current search and filters under a name.") }}">{{ self.t("Save view") }}</button>
+    </form>
+  </div>
   {% endif %}
 
   <p class="count">{{ count }} {% if count == 1 %}{{ self.t("document") }}{% else %}{{ self.t("documents") }}{% endif %}{% if !query.is_empty() %} {{ self.t("matching") }} &ldquo;{{ query }}&rdquo;{% endif %}{% if nav == "inbox" %} {{ self.t("to review") }}{% endif %}</p>

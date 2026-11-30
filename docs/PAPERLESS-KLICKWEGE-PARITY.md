@@ -36,8 +36,8 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | paperless-ngx | Ours | Parity | Codegraph |
 |---|---|---|---|
 | `/dashboard` | `/dashboard` | ◐ counts and recent documents; no configurable widgets or saved-view widgets | H, body? |
-| `/documents` (list, filter, sort) | `/documents?q=&correspondent=&document_type=&tags=&added_from=&added_to=&sort=&page=&preview=` | ◐ full-text search (Tantivy, ranked, snippets), filter bar (correspondent, type, tags combined with AND, added-date range), six sort orders, pages of 50 and a preview pane; no column choice or saved views | H, body? |
-| `/view/:id` (saved view) | — | ✗ no saved views. The desktop folders are the nearest thing (one fixed view per definition). | — |
+| `/documents` (list, filter, sort) | `/documents?q=&correspondent=&document_type=&tags=&added_from=&added_to=&sort=&page=&preview=` | ◐ full-text search (Tantivy, ranked, snippets), filter bar (correspondent, type, tags combined with AND, added-date range), six sort orders, pages of 50 and a preview pane, and a block of the caller's saved views with a save form (see `/view/:id`); no column choice | H, body? |
+| `/view/:id` (saved view) | `GET /views/:id` | ◐ opens a saved view: redirects to `/documents` with the stored search text and filters (known keys only, normalised on the way in and again on the way out). Only the owner (the signed-in subject, or the callers without sign-in) can open it; another owner's view, an absent one and a bad id are the same 404. No sharing between users, no dashboard widget, no column choice. | not in the Codegraph run (added after it) |
 | `/documents/:id` | `/documents/:hash` | ◐ see "Document detail" | H, body? |
 | `/documents/:id/:section` | — | ✗ one page, no tabs | — |
 | `/asn/:id` | `/asn/:n` | ✅ redirects to the document holding that archive serial number; a number nobody holds, a non-number and a number held by a document the caller may not see are the same 404 | not in the Codegraph run (added after it) |
@@ -46,7 +46,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | `/attributes/documenttypes` | `/definitions?kind=document_type` | ◐ as tags | H, body? |
 | `/attributes/storagepaths` | — | ✗ | — |
 | `/attributes/customfields` | — | ✗ | — |
-| `/savedviews` | — | ✗ | — |
+| `/savedviews` | the "Saved views" block on `/documents`, `POST /views/:id/delete` | ◐ the caller's own views by name, each with a delete button (a 404 for another owner's view, which survives); no separate management page, no rename, no sharing between users, no show-on-dashboard or show-in-sidebar switches. Saved views are part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
 | `/mail` (mail accounts and rules) | — | ✗ | — |
 | `/workflows` | — | ✗ | — |
 | `/share-links` | — | ✗ | — |
@@ -88,7 +88,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | Full-text search | `/documents?q=` | ✅ ranked, snippets |
 | Filter by correspondent / type / tag (`clickTag` …) | `/documents?correspondent=&document_type=&tags=`, or the desktop folder of one definition | ✓ combined filters in the list; tag chips remove one tag |
 | Bulk select and bulk edit (tags, correspondent, type, permissions, delete, download, merge, rotate, reprocess, email) | — | ✗ |
-| Save view / save view as | — | ✗ |
+| Save view / save view as | `POST /views` (name, query) from the form above the list | ◐ saves the current search text and filters (correspondent, type, tags, added-date range, sort order) under a name of 1 to 128 characters; a blank name, a bad date or an over-long query is a 400 and writes nothing. No "save as" over an existing view, no sharing between users, no column choice, no page size. |
 
 ## Codegraph: what the compiler facts can show about these click paths
 
