@@ -655,6 +655,27 @@ const GUTTER_CLUSTER_FRAC: f32 = 0.6;
 /// **the things it separates**, not relative to the whole page.
 const GUTTER_MIN_COLUMN_FRAC: f32 = 0.05;
 
+/// The fewest text lines a rect must hold before the column-gutter fallback
+/// may cut it vertically. A column gutter is evidence only because it runs
+/// through several lines; on a rect holding one line, the gaps between WORDS
+/// form exactly the regular cluster the fallback looks for. Measured on a real
+/// 300 dpi German report (OCR-D `gutachten`, 2088x2634, one column): without
+/// this gate the page cut into each line and then into each word, 262 layout
+/// blocks, and the recognizer read the body text one word (or half-word) per
+/// line. Three lines is a policy pin: a two-line rect can still carry
+/// accidental word-gap alignments, and a real column of text holds many more.
+const GUTTER_MIN_LINES: usize = 3;
+
+/// The number of separate ink runs along `inked`: the text lines in a rect's
+/// row profile.
+fn ink_runs(inked: &[bool]) -> usize {
+    inked
+        .iter()
+        .zip(std::iter::once(&false).chain(inked.iter()))
+        .filter(|&(&now, &before)| now && !before)
+        .count()
+}
+
 /// Given a 1-D ink profile along a cut axis, return the valid cut positions.
 ///
 /// Returns `None` when there is no ink or no confirmed cut; otherwise
@@ -876,7 +897,14 @@ fn split_rect_inner(
     // VERTICAL (column) cuts opt into the column-gutter fallback; HORIZONTAL
     // (line) cuts must NOT — see `axis_cuts`'s doc comment, "Why only the
     // vertical axis passes `true`".
-    let vcut = axis_cuts(&col, params.min_gap_frac, params.min_region_px, true);
+    // ... and only in a rect with several text lines (`GUTTER_MIN_LINES`):
+    // on a single line the word gaps look like a column grid.
+    let vcut = axis_cuts(
+        &col,
+        params.min_gap_frac,
+        params.min_region_px,
+        ink_runs(&row) >= GUTTER_MIN_LINES,
+    );
     let hcut = axis_cuts(&row, params.min_gap_frac, params.min_region_px, false);
 
     // Choose the axis with the thickest valid valley; tie → vertical.
@@ -1567,6 +1595,43 @@ mod tests {
                 "leaf {lf:?} spans {} px of a {w} px page — that is a full-width \
                  strip, not a column",
                 lf.width()
+            );
+        }
+    }
+
+    /// A single text line must never be cut at its word gaps. The page holds
+    /// three wide lines of evenly spaced words; the leading between them lets
+    /// the recursion split it into lines, and each line's word gaps form a
+    /// regular cluster below the page-relative threshold, which is exactly what
+    /// the column-gutter fallback accepts. Measured on a real 300 dpi report
+    /// (OCR-D `gutachten`) before the `GUTTER_MIN_LINES` gate: 262 blocks, the
+    /// body text read one word per line.
+    #[test]
+    fn a_single_line_is_never_cut_at_its_word_gaps() {
+        let (w, h) = (1600usize, 200usize);
+        let (line_h, leading, word_w, word_gap) = (30usize, 20usize, 60usize, 14usize);
+        let mut g = page(w, h);
+        let mut lines = 0;
+        for l in 0..3 {
+            let y0 = 10 + l * (line_h + leading);
+            let mut x = 20;
+            while x + word_w < w - 20 {
+                fill(&mut g, w, x, x + word_w, y0, y0 + line_h);
+                x += word_w + word_gap;
+            }
+            lines += 1;
+        }
+        let params = XyCutParams::default();
+        // Anti-vacuity: the word gap must be below the page-relative threshold,
+        // so only the fallback could ever cut it.
+        let page_relative = (params.min_gap_frac * w as f32).ceil() as usize;
+        assert!(word_gap < page_relative);
+        let leaves = xy_cut(&g, w, h, &params);
+        assert!(!leaves.is_empty() && leaves.len() <= lines, "{leaves:?}");
+        for lf in &leaves {
+            assert!(
+                lf.width() > w / 2,
+                "leaf {lf:?} is a word, not a line: the line was cut at its word gaps"
             );
         }
     }

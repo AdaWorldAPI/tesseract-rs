@@ -4810,3 +4810,59 @@ or input settings, neither touching what a caller may see:
 | facts extraction (deepnsm SPO) | none: deepnsm loads the English COCA list, its parser reads English word order | runs for `eng` documents only; German documents are archived without facts, not with misread English facts |
 | German lexicon | lance-graph release `v0.1.0-codebooks-2026-07-26` → `de-bundle.tar.gz` (95,856 forms: word, lemma, PoS, rank; plus Satzklammer, valency, TEKAMOLO) | exists, no reader in deepnsm; its manifest says CC BY-SA 4.0 but `lexicon.tsv`'s own header says "CC BY-SA / CC BY-NC-SA" — the licence must be settled before it ships in a commercial image |
 | correction lexicon (`tesseract_ogar::correction`) | English only | not used by the archive |
+
+## ★ Real scans read one word per line — the gutter fallback cut single lines at their word gaps (2026-12-02)
+
+Operator report: OCR through paperless became "very bad". Reproduced on a real
+300 dpi German report (OCR-D `assets`, `data/gutachten/data/IMG/IMG_1.tif`,
+2088x2634, one column): `xy_cut` returned **262** layout blocks and the body
+text came out one word, often half a word, per line (`Der` / `vorl` / `ieg` /
+`ende`). The committed corpus never showed it: its pages are 512x720 and split
+into one block.
+
+**Mechanism.** The recursion first splits a paragraph into its lines (the
+horizontal cut). Each single line then has no vertical valley wide enough for
+the page-relative threshold, so the column-gutter fallback
+(2026-07-30, vertical axis only) runs, and on one line the gaps between words
+are exactly the regular cluster it accepts. Every line was cut into words.
+
+**Fix.** `GUTTER_MIN_LINES = 3`: the fallback may only cut a rect whose row
+profile holds at least three ink runs (text lines). A column gutter is evidence
+only because it runs through several lines. Policy pin, not a measurement.
+
+**Measured:** the report goes 262 → 27 blocks (one per line), and the body text
+reads correctly (`Der vorliegende Kostenvoranschlag der Fa. Fantasia über die
+Reparaturarbeiten …`, umlauts and amounts intact). `cut_probe` over every
+committed fixture: block counts identical before and after. Falsifier
+`a_single_line_is_never_cut_at_its_word_gaps` goes red with the gate removed.
+
+**Second real scan, second cause.** OCR-D `communist_manifesto` page 15
+(2745x4445, English): the body read `hav`, `spec`, `Fre`, `bee:` (the first
+letters of each line). The line finder was fine (`RecognizePage` read the body
+correctly); the archive's document path also runs `apply_grid_raster`, and the
+14 letters of the letter-spaced title `COMMUNIST PARTY` were taken for a
+14-column lattice (pitch 155 px, cell height 124 px = one glyph), which then
+sliced the full-width body into 61 strips. Fix: the raster is applied only when
+its cells (blocks spanning exactly one lattice column) hold at least
+`RASTER_MIN_LINES = 2` text lines at the median, counted on the binary page.
+After: the body reads correctly. Falsifiers
+`single_line_cells_do_not_slice_the_page` (red with the gate removed) and
+`multi_line_cells_still_re_split_a_merged_block`; `blocks_columns` (the raster's
+own two-band fixture) still green.
+
+**Tried and reverted:** forbidding vertical cuts narrower than the line height in
+a one-line rect, so the title would stay whole. It fixes the title but breaks
+`three_across_strip_splits_k_way_at_depth_one` and
+`two_by_two_grid_reading_order_horizontal_gutter_thicker`: solid blocks (the
+deimposition case) are one "line" too. The title still comes out one letter per
+line; cosmetic, the body is what matters.
+
+**Still wrong on that page:** the ruled header table reads its borders as
+glyphs (`gemeldete Schadenunusachee —.,1,$turm`). `DocumentOptions::strip_borders`
+exists but `tesseract-ogar`'s `RecognizeDocument` does not expose it, so the
+archive cannot turn it on yet.
+
+Probes: `tesseract-ocr/examples/xy_leaf_dump.rs` (one page's leaves) and
+`tesseract-ogar/examples/archive_quality_probe.rs` (the archive's exact call,
+both models, CER against a ground-truth file). The OCR-D assets are fetched,
+never committed (they carry their own licences).
