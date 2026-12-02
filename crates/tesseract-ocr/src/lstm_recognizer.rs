@@ -260,11 +260,56 @@ fn noise_readmit_reach(blob_spans: &[(i32, i32)]) -> Option<f32> {
 /// table's own columns ARE a regular lattice, so the raster would fire on
 /// every ruled table. The two features are mutually exclusive by construction,
 /// not by accident.
-fn apply_grid_raster(blocks: Vec<crate::xy_cut::PageRect>) -> Vec<crate::xy_cut::PageRect> {
-    match crate::grid_raster::detect_column_raster(&blocks) {
-        Some(r) => crate::grid_raster::split_nonconforming(&blocks, &r),
-        None => blocks,
+///
+/// # Why the lattice cells must hold several text lines
+///
+/// The lattice is geometry only, and a letter-spaced title is a regular row of
+/// equal-width blocks too. Measured on a real scan (OCR-D `assets`,
+/// `communist_manifesto` page 15, 2745x4445): the 14 letters of
+/// `COMMUNIST PARTY` were read as a 14-column raster (pitch 155 px, cell height
+/// 124 px, one glyph), and the full-width body below was sliced into 61 strips
+/// a few letters wide, so each line came out as `hav`, `spec`, `Fre`. A column
+/// of text holds several lines; a glyph holds one. So the raster is applied
+/// only when its cells (the blocks spanning exactly one of its columns) hold at
+/// least [`RASTER_MIN_LINES`] text lines at the median, counted on `binary`.
+fn apply_grid_raster(
+    blocks: Vec<crate::xy_cut::PageRect>,
+    binary: &[u8],
+    w: usize,
+) -> Vec<crate::xy_cut::PageRect> {
+    let Some(r) = crate::grid_raster::detect_column_raster(&blocks) else {
+        return blocks;
+    };
+    let mut lines: Vec<usize> = blocks
+        .iter()
+        .filter(|b| r.spanned(**b) == 1)
+        .map(|b| text_lines_in(binary, w, *b))
+        .collect();
+    lines.sort_unstable();
+    if lines.get(lines.len() / 2).copied().unwrap_or(0) < RASTER_MIN_LINES {
+        return blocks;
     }
+    crate::grid_raster::split_nonconforming(&blocks, &r)
+}
+
+/// The fewest text lines a column-raster cell holds at the median before the
+/// raster may re-split a page (see [`apply_grid_raster`]). Policy pin: one
+/// line is a glyph or a heading, two already reads as a column of text.
+const RASTER_MIN_LINES: usize = 2;
+
+/// The text lines inside `rect` on a binary page (ink = 0): the separate runs
+/// of rows that carry any ink.
+fn text_lines_in(binary: &[u8], w: usize, rect: crate::xy_cut::PageRect) -> usize {
+    let mut lines = 0;
+    let mut in_line = false;
+    for y in rect.top..rect.bottom {
+        let inked = binary[y * w + rect.left..y * w + rect.right].contains(&0);
+        if inked && !in_line {
+            lines += 1;
+        }
+        in_line = inked;
+    }
+    lines
 }
 
 impl LstmRecognizer {
@@ -1013,7 +1058,8 @@ impl LstmRecognizer {
             binarize_mode,
             ..crate::xy_cut::XyCutParams::default()
         };
-        let blocks = apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, &xy_params));
+        let binary = Self::binarize_page_with(grey, w, h, binarize_mode);
+        let blocks = apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, &xy_params), &binary, w);
         if blocks.len() <= 1 {
             return self.recognize_page_makerow_words_with_mode(grey, w, h, dict, binarize_mode);
         }
@@ -1278,7 +1324,11 @@ impl LstmRecognizer {
         let rec_blocks = if opts.strip_borders {
             crate::xy_cut::xy_cut_table_aware(recog_grey, w, h, &xy_params, &binary)
         } else {
-            apply_grid_raster(crate::xy_cut::xy_cut(recog_grey, w, h, &xy_params))
+            apply_grid_raster(
+                crate::xy_cut::xy_cut(recog_grey, w, h, &xy_params),
+                &binary,
+                w,
+            )
         };
         let lines = if rec_blocks.len() <= 1 {
             self.recognize_page_makerow_words_with_mode(recog_grey, w, h, dict, binarize_mode)?
@@ -1318,7 +1368,7 @@ impl LstmRecognizer {
         let blocks: Vec<(i32, i32, i32, i32)> = if opts.strip_borders {
             crate::xy_cut::xy_cut_table_aware(grey, w, h, &xy_params, &binary)
         } else {
-            apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, &xy_params))
+            apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, &xy_params), &binary, w)
         }
         .into_iter()
         .map(|r| (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32))
@@ -1746,6 +1796,63 @@ impl TailReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row of five equal, evenly spaced blocks above one wide block spanning
+    /// them, on a 1000x400 binary page (ink = 0). Each small block carries
+    /// `cell_lines` text lines (ink stripes); the wide block carries several.
+    fn raster_page(cell_lines: usize) -> (Vec<u8>, usize, Vec<crate::xy_cut::PageRect>) {
+        let (w, h) = (1000usize, 400usize);
+        let mut binary = vec![255u8; w * h];
+        let mut stripe = |left: usize, right: usize, top: usize, bottom: usize| {
+            for y in top..bottom {
+                binary[y * w + left..y * w + right].fill(0);
+            }
+        };
+        let mut blocks = Vec::new();
+        for k in 0..5 {
+            let (left, right) = (100 + 150 * k, 200 + 150 * k);
+            for l in 0..cell_lines {
+                stripe(left, right, 20 + 25 * l, 38 + 25 * l);
+            }
+            let bottom = 20 + 25 * (cell_lines - 1) + 18;
+            blocks.push(crate::xy_cut::PageRect {
+                left,
+                top: 20,
+                right,
+                bottom,
+            });
+        }
+        for l in 0..8 {
+            stripe(100, 800, 200 + 25 * l, 218 + 25 * l);
+        }
+        blocks.push(crate::xy_cut::PageRect {
+            left: 100,
+            top: 200,
+            right: 800,
+            bottom: 393,
+        });
+        (binary, w, blocks)
+    }
+
+    /// A letter-spaced title must not become a column lattice: its blocks hold
+    /// one line each, so the wide body below is left whole. Measured on a real
+    /// scan before the gate: the title's letters sliced the body into 61 strips.
+    #[test]
+    fn single_line_cells_do_not_slice_the_page() {
+        let (binary, w, blocks) = raster_page(1);
+        // Anti-vacuity: the geometry alone does find a lattice.
+        let r = crate::grid_raster::detect_column_raster(&blocks).expect("a lattice");
+        assert!(crate::grid_raster::split_nonconforming(&blocks, &r).len() > blocks.len());
+        assert_eq!(apply_grid_raster(blocks.clone(), &binary, w), blocks);
+    }
+
+    /// The twin: cells holding several lines are a real grid, and the raster
+    /// still re-splits the merged block.
+    #[test]
+    fn multi_line_cells_still_re_split_a_merged_block() {
+        let (binary, w, blocks) = raster_page(3);
+        assert!(apply_grid_raster(blocks.clone(), &binary, w).len() > blocks.len());
+    }
 
     /// The trailing-field parse on hand-built bytes: an empty "network" is not
     /// valid, so test the TailReader-shaped parse via a minimal synthetic
