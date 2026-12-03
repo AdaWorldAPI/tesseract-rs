@@ -106,14 +106,10 @@ use lance_graph_arm_discovery::{
     FeatureSpec, Item, PPM,
 };
 use lance_graph_contract::band_reading::EdgeProvenance;
-use lance_graph_contract::causal_audit::{
-    EvidenceSourceId, SupportBasis, SupportLedger, SupportReceipt,
-};
-use lance_graph_contract::certification::{CertificationModel, PopulationMask, OBSERVATION};
+use lance_graph_contract::causal_audit::{EvidenceSourceId, SupportBasis, SupportReceipt};
+use lance_graph_contract::certification::{CertificationModel, ModelBuilder};
 use lance_graph_contract::epistemic_state5::{Epi5Declarations, Epi5Gen, Epi5Reading};
 use lance_graph_contract::rail_geometry::RailAxis;
-use lance_graph_contract::revision::EvidenceMask;
-use lance_graph_contract::scheduler::DatasetVersion;
 use lance_graph_planner::pearl::{self, Edit, Reading};
 
 /// Words in the population mask certification folds over.
@@ -132,7 +128,8 @@ const READING_CLASS: u16 = ogar_vocab::class_ids::DOCUMENT;
 const READING_RAIL: RailAxis = RailAxis::Taxonomy;
 
 /// The certification code (Epi5 bits 61..63) of a suggestion's edge:
-/// 0 Open, 1 Associated, 2 Related, 3 Supports, 4 CausalCandidate, 5 Causes.
+/// 0 `Open`, 1 `Associated`, 2 `Related`, 3 `Supports`, 4 `CausalCandidate`,
+/// 5 `Causes`.
 #[must_use]
 pub fn certification(edge: CausalEdge64) -> u8 {
     edge.epistemic_raw5() >> 2
@@ -147,7 +144,8 @@ pub fn expectation_percent(edge: CausalEdge64) -> u32 {
     // 100 · (c/255 · (f/255 − ½) + ½), rounded half up.
     let num = 100 * (c * (2 * f - 255) + 255 * 255);
     let den = 2 * 255 * 255;
-    ((num + den / 2).div_euclid(den)).clamp(0, 100) as u32
+    // `clamp(0, 100)` makes the conversion lossless.
+    u32::try_from(((num + den / 2).div_euclid(den)).clamp(0, 100)).unwrap_or(0)
 }
 
 /// Integer rank key of the expectation: `c·(2f − 255)` orders exactly as
@@ -789,8 +787,8 @@ impl AutoMatcher {
             out.truncate(MAX_SUGGESTIONS);
             out.sort_by_key(|s| s.target);
         }
-        for (w, s) in out.iter_mut().enumerate() {
-            s.edge.set_w_slot(w as u8);
+        for (w, s) in (0u8..).zip(out.iter_mut()) {
+            s.edge.set_w_slot(w);
         }
         out
     }
@@ -868,25 +866,26 @@ fn certify(
 }
 
 /// The sealed population for one rule: every archived document is a unit.
-fn population(cue: Cue, target: Target, rows: &[ArchiveRow]) -> Box<CertificationModel<Pop>> {
-    let seal = DatasetVersion(1);
-    let mut universe = Pop::empty();
-    let mut exposed = Pop::empty();
-    let mut outcome = Pop::empty();
-    let mut ledger = SupportLedger::new();
+/// Built on `ModelBuilder`'s defaults (seal 1, robustness mask full, bases
+/// `OBSERVATION`); bits are set in place, never through an 8 KB `union` per
+/// row.
+fn population(cue: Cue, target: Target, rows: &[ArchiveRow]) -> CertificationModel<Pop> {
+    let mut builder = ModelBuilder::<Pop>::default();
+    let m = builder.model_mut();
+    let seal = m.seal;
     for (i, row) in rows.iter().enumerate() {
-        let bit = Pop::unit(i as u32).expect("bounded by MAX_CERTIFIED_ROWS");
-        universe = universe.union(&bit);
+        let (word, bit) = (i / 64, 1u64 << (i % 64));
+        m.universe[word] |= bit;
         let (x, y) = (has_cue(row, cue), has_target(row, target));
         if x {
-            exposed = exposed.union(&bit);
+            m.exposed[word] |= bit;
         }
         if y {
-            outcome = outcome.union(&bit);
+            m.outcome[word] |= bit;
         }
         if x && y {
             // Each co-occurring document attests the association itself.
-            ledger.record(SupportReceipt {
+            m.ledger.record(SupportReceipt {
                 basis: SupportBasis::DirectlyObserved,
                 source: EvidenceSourceId(i as u64),
                 at: seal,
@@ -894,20 +893,10 @@ fn population(cue: Cue, target: Target, rows: &[ArchiveRow]) -> Box<Certificatio
             });
         }
     }
-    Box::new(CertificationModel {
-        seal,
-        universe: universe.clone(),
-        exposed,
-        outcome,
-        strata: [universe, Pop::empty(), Pop::empty(), Pop::empty()],
-        // Whether the cue precedes the target is not recorded.
-        ordered: Pop::empty(),
-        clean: Pop::full(),
-        trial: Pop::empty(),
-        assigned: Pop::empty(),
-        ledger,
-        bases: OBSERVATION,
-    })
+    // One declared stratum: the whole archive. The ordering mask stays
+    // empty: whether the cue precedes the target is not recorded.
+    m.strata[0] = m.universe;
+    builder.build()
 }
 
 /// A suggestion's rank: certification, then expectation, then evidence.
@@ -1587,7 +1576,7 @@ mod certification_tests {
 
     /// FAILS IF: a positively associated rule from many documents is not
     /// certified through the Pearl ladder, or certification reaches a rung
-    /// observation cannot earn (CausalCandidate needs ordering; Causes needs
+    /// observation cannot earn (`CausalCandidate` needs ordering; `Causes` needs
     /// trial arms).
     #[test]
     fn an_associated_rule_is_certified_supports() {
@@ -1628,7 +1617,10 @@ mod certification_tests {
         let m = AutoMatcher::mine(&DOMAINS, &rows, params).unwrap();
         let r = rule_for(&m, Cue::Term(0), Target::Tag(1)).expect("mined with open floors");
         assert_eq!(certification(r.edge), 0, "Open");
-        assert!(r.edge.frequency_u8() > 0, "the rule has a truth, only no certification");
+        assert!(
+            r.edge.frequency_u8() > 0,
+            "the rule has a truth, only no certification"
+        );
     }
 
     /// FAILS IF: an archive past the mask's capacity is certified (or
@@ -1637,7 +1629,11 @@ mod certification_tests {
     fn an_archive_past_capacity_leaves_rules_open() {
         let mut rows = Vec::with_capacity(MAX_CERTIFIED_ROWS + 1);
         for i in 0..=MAX_CERTIFIED_ROWS {
-            rows.push(if i % 3 == 0 { row(0, &[1], &[0]) } else { row(1, &[], &[]) });
+            rows.push(if i % 3 == 0 {
+                row(0, &[1], &[0])
+            } else {
+                row(1, &[], &[])
+            });
         }
         let m = AutoMatcher::mine(&DOMAINS, &rows, AutoMatchParams::default()).unwrap();
         let r = rule_for(&m, Cue::Term(0), Target::Tag(1)).expect("rule mined");
