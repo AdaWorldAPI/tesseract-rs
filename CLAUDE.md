@@ -3815,6 +3815,16 @@ from forks... the upstream is authoritative"*). Version-pinned to the exact
 workspace-wide sweep: `lance =9.0.0`, `lancedb =0.33.0`, `arrow 58`. Nothing
 in that dependency tree is the forbidden brain.
 
+> **⊘ NARROWED 2026-12-03 (operator).** Asked whether the planner may enter
+> `tesseract-paperless` for the Pearl ladder, the operator answered: *"the
+> critical parts of the planner are the old datafusion parts"*. Measured on
+> lance-graph `origin/main` the same day: `lance-graph-planner` has no
+> DataFusion dependency (its inert `datafusion` feature was removed
+> 2026-09-16). The planner now enters `tesseract-paperless` behind the
+> `auto-match` feature, for `pearl::reason` / `pearl::revise` only. DataFusion
+> stays outside customer binaries. See "AUTO suggestions are CausalEdge64"
+> at the end of this file.
+
 ### `store.rs` — the trait finally has a body
 
 `crates/tesseract-paperless/src/store.rs` (feature-gated `store`): a 12-column
@@ -4866,3 +4876,32 @@ Probes: `tesseract-ocr/examples/xy_leaf_dump.rs` (one page's leaves) and
 `tesseract-ogar/examples/archive_quality_probe.rs` (the archive's exact call,
 both models, CER against a ground-truth file). The OCR-D assets are fetched,
 never committed (they carry their own licences).
+
+## ★ AUTO suggestions are `CausalEdge64`, certified through the Pearl ladder (2026-12-03)
+
+Operator correction: an `f32` `NarsTruth` beside a `CausalEdge64` misses the
+point. The edge already holds the NARS truth as bytes (F bits 24..31, C bits
+32..39), W bits 53..58 name one of 64 slots, and Epi5 bits 59..63 carry the
+certification. A `Suggestion` is now one edge:
+
+- **F/C** from `arm_to_truth_u8` (integer), not `arm_to_nars` (`f32`).
+- **Certification** at mining time: `pearl::reason` under the SO projection
+  over the archive's documents as units (exposed = has the cue, outcome = has
+  the target, one stratum = the whole archive, one `DirectlyObserved` source
+  per co-occurring document), written back by `pearl::revise`. Ordering is not
+  recorded, so observation cannot reach `CausalCandidate`; nothing
+  observational reaches `Causes`. With one stratum, `Supports` is a strict
+  association from at least two documents; declaring confounder strata is
+  open. An archive larger than `MAX_CERTIFIED_ROWS` (65,536) leaves rules
+  `Open`.
+- **Topology** stays `Direct`. `pearl::hydrate` moves topology only and a
+  single-fact rule has no indirect path; AUTO's firewall (F2) also forbids
+  chaining suggestions.
+- **Selection** (#2252, "certification replaces argmax"): certification, then
+  integer expectation `c·(2f − 255)`, then evidence.
+- **W**: each returned suggestion carries its list position; at most 64.
+
+Falsifiers in `auto_match::certification_tests` (associated → Supports,
+negatively associated → Open, past capacity → Open, certification outranks
+expectation, integer expectation exact, W slots and the 64 cap).
+

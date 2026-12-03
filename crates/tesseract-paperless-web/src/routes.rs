@@ -23,7 +23,7 @@ use tesseract_paperless::archive_meta::{
     AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, SavedViewRow, Source,
     MAX_TITLE_CHARS,
 };
-use tesseract_paperless::auto_match::Cue;
+use tesseract_paperless::auto_match::{certification, expectation_percent, Cue};
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
 use tesseract_paperless::kv::ContentSha256;
 use tesseract_paperless::matching::MatchAlgorithm;
@@ -1555,11 +1555,26 @@ struct SuggestionView {
     label: &'static str,
     definition_id: u32,
     name: String,
-    /// NARS expectation as a whole percentage.
+    /// NARS expectation as a whole percentage, from the edge's F/C bytes.
     percent: u32,
+    /// The edge's Epi5 certification, as a label.
+    certification: &'static str,
     evidence: u32,
     /// The cues that fired, already joined for display.
     cues: String,
+}
+
+/// The label for an Epi5 certification code (bits 61..63).
+fn certification_label(code: u8) -> &'static str {
+    match code {
+        0 => "Open",
+        1 => "Associated",
+        2 => "Related",
+        3 => "Supports",
+        4 => "Causal candidate",
+        5 => "Causes",
+        _ => "Invalid",
+    }
 }
 
 const KIND_LABELS: [(MetaKind, &str); 3] = [
@@ -1653,9 +1668,8 @@ fn suggestions_for(
                         .map_or("", |(_, l)| *l),
                     definition_id: s.definition_id,
                     name: s.name,
-                    percent: (s.suggestion.truth.expectation() * 100.0)
-                        .round()
-                        .clamp(0.0, 100.0) as u32,
+                    percent: expectation_percent(s.suggestion.edge),
+                    certification: certification_label(certification(s.suggestion.edge)),
                     evidence: s.suggestion.evidence,
                     cues: s
                         .suggestion

@@ -167,6 +167,16 @@ regex = { version = "1", optional = true }
 # and excluded from the lance-graph workspace, so this edge adds nothing
 # transitive; same sibling-path form as lance-graph-contract above.
 lance-graph-arm-discovery = { path = "../../../lance-graph/crates/lance-graph-arm-discovery", optional = true }
+# The AUTO tier's suggestion IS a CausalEdge64: F (24..31) and C (32..39) are
+# the NARS truth, W (53..58) the slot, Epi5 (59..63) the certification. Zero
+# dependencies.
+causal-edge = { path = "../../../lance-graph/crates/causal-edge", optional = true }
+# The Pearl ladder: `pearl::reason` (SO: observational certification over the
+# archive's documents) and `pearl::revise` write Epi5 certification into each
+# mined rule's edge. The planner carries no DataFusion (its inert feature was
+# removed 2026-09-16); the operator ruled the old DataFusion parts were the
+# barrier's concern (2026-12-03).
+lance-graph-planner = { path = "../../../lance-graph/crates/lance-graph-planner", optional = true }
 
 [features]
 default = []
@@ -189,7 +199,7 @@ matching = ["dep:regex"]
 # Piece 1 of `arm-discovery-and-coca-prior-v1.md`: paperless-ngx's AUTO
 # matching tier as integer association rules mined over the archive — see
 # `auto_match.rs`.
-auto-match = ["dep:lance-graph-arm-discovery"]
+auto-match = ["dep:lance-graph-arm-discovery", "dep:causal-edge", "dep:lance-graph-planner"]
 
 # The probes are the evidence for the `token` claims, so they are built with
 # it and cannot be built without it.
