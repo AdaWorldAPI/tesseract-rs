@@ -298,6 +298,13 @@ pub enum OcrRequest<'a> {
         /// [`BinarizeMode::default()`] keeps that caller's output
         /// byte-identical to before this field existed.
         binarize: BinarizeMode,
+        /// Remove printed borders before recognition, and keep a block whole as
+        /// a table only when it has printed rules
+        /// (`DocumentOptions { strip_borders, ruled_tables_only }`). `false`
+        /// reproduces this variant's behaviour before the field existed.
+        /// Safe to switch on for every page: a page without a ruled table
+        /// segments as it does with `false`, only the stripped rules differ.
+        ruled_tables: bool,
     },
     /// `harvest_fields` — the typed field harvest over an already-recognized
     /// page's word output. `harvest_profile` is required (unknown / empty
@@ -806,18 +813,23 @@ impl OcrExecutor {
                 with_dict,
                 harvest_profile,
                 binarize,
+                ruled_tables,
             } => {
                 let dict = if with_dict { self.dict.as_ref() } else { None };
                 let specs = harvest_specs(harvest_profile)?;
                 let Document { json, fields, .. } = self
                     .recognizer
-                    .recognize_document_with_mode(
+                    .recognize_document_with_options(
                         grey,
                         width,
                         height,
                         dict,
                         specs.as_deref(),
-                        binarize,
+                        tesseract_ocr::DocumentOptions {
+                            binarize_mode: binarize,
+                            strip_borders: ruled_tables,
+                            ruled_tables_only: ruled_tables,
+                        },
                     )
                     .map_err(OcrExecError::Recognizer)?;
                 Ok(OcrResponse::DocumentOut {
@@ -983,6 +995,7 @@ mod tests {
                 with_dict: false,
                 harvest_profile: None,
                 binarize: BinarizeMode::default(),
+                ruled_tables: false,
             },
             OcrRequest::HarvestFields {
                 line_words: &[],
@@ -1352,6 +1365,7 @@ mod tests {
                 with_dict: false,
                 harvest_profile: None,
                 binarize: BinarizeMode::default(),
+                ruled_tables: false,
             })
             .expect("recognize_document via BinarizeMode::default()");
         let via_explicit_otsu = executor
@@ -1362,6 +1376,7 @@ mod tests {
                 with_dict: false,
                 harvest_profile: None,
                 binarize: BinarizeMode::Otsu,
+                ruled_tables: false,
             })
             .expect("recognize_document via explicit BinarizeMode::Otsu");
         assert_eq!(

@@ -242,6 +242,31 @@ pub fn xy_cut_table_aware(
     params: &XyCutParams,
     table_binary: &[u8],
 ) -> Vec<PageRect> {
+    xy_cut_table_aware_with(grey, w, h, params, table_binary, false)
+}
+
+/// [`xy_cut_table_aware`] with a choice of evidence for the table veto.
+///
+/// `require_ruled = false` is [`xy_cut_table_aware`]: any rect that clears
+/// `decide_if_table`'s score is kept whole, including on whitespace alone.
+/// `require_ruled = true` keeps a rect whole only when it also has printed
+/// rules ([`crate::pageseg::TableDecision::has_ruled_evidence`]), checked on
+/// `table_binary`, the original page, so the rules are still there to count.
+/// The whitespace-only verdict also fires on ordinary multi-column text
+/// (measured: the 8-column resolution grid merged into 6 full-width strips),
+/// so a caller that wants border stripping on every page uses `true`.
+///
+/// # Panics
+/// Panics if `table_binary.len() != w * h`.
+#[must_use]
+pub fn xy_cut_table_aware_with(
+    grey: &[u8],
+    w: usize,
+    h: usize,
+    params: &XyCutParams,
+    table_binary: &[u8],
+    require_ruled: bool,
+) -> Vec<PageRect> {
     if w == 0 || h == 0 {
         return Vec::new();
     }
@@ -265,7 +290,7 @@ pub fn xy_cut_table_aware(
         root,
         params.max_depth,
         params,
-        Some(table_binary),
+        Some((table_binary, require_ruled)),
         &mut out,
     );
     out
@@ -854,7 +879,7 @@ fn split_rect_inner(
     rect: PageRect,
     depth: usize,
     params: &XyCutParams,
-    table_binary: Option<&[u8]>,
+    table_binary: Option<(&[u8], bool)>,
     out: &mut Vec<PageRect>,
 ) {
     // Termination guards: exhausted depth or a rect already too small to split.
@@ -876,7 +901,7 @@ fn split_rect_inner(
     // rejected before recursion starts), and `table_binary`'s length is
     // asserted `== w * h` by `xy_cut_table_aware` before this function is
     // ever called.
-    if let Some(tb) = table_binary {
+    if let Some((tb, require_ruled)) = table_binary {
         let h = tb.len() / w;
         let region = (
             rect.left as i32,
@@ -884,7 +909,11 @@ fn split_rect_inner(
             rect.right as i32,
             rect.bottom as i32,
         );
-        if crate::pageseg::region_is_table(tb, w, h, region) {
+        let is_table = crate::pageseg::region_table_decision(tb, w, h, region).is_some_and(|d| {
+            d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD
+                && (!require_ruled || d.has_ruled_evidence())
+        });
+        if is_table {
             if let Some(bb) = ink_bbox(binary, w, rect) {
                 out.push(bb);
             }

@@ -587,3 +587,69 @@ fn collapsed_cells_still_report_high_confidence() {
          collapse, that is a real improvement — re-pin this deliberately"
     );
 }
+
+/// `doc.v1` JSON for one corpus page under the given options.
+fn document_json(rel: &str, opts: tesseract_ocr::DocumentOptions) -> Option<String> {
+    let (r, dict) = load()?;
+    let p = corpus().join(rel);
+    if !p.exists() {
+        eprintln!("skipping: {rel} absent");
+        return None;
+    }
+    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&std::fs::read(&p).ok()?).ok()?;
+    let doc = r
+        .recognize_document_with_options(&grey, w, h, dict.as_ref(), None, opts)
+        .ok()?;
+    Some(doc.json)
+}
+
+fn ruled_only() -> tesseract_ocr::DocumentOptions {
+    tesseract_ocr::DocumentOptions {
+        strip_borders: true,
+        ruled_tables_only: true,
+        ..tesseract_ocr::DocumentOptions::default()
+    }
+}
+
+/// `strip_borders` + `ruled_tables_only` is what the paperless archive sends
+/// for every upload. Two sides: on a page without a ruled table the output is
+/// byte-identical to the default path (the multi-column grid and a page whose
+/// uneven light made Otsu change recognition when stripped); on the ruled lab
+/// table it strips (the border glyphs disappear from the text).
+#[test]
+fn ruled_tables_only_is_a_no_op_without_a_ruled_table_and_strips_with_one() {
+    for rel in [
+        "quality/resgrid.pgm",
+        "quality/uneven_vignette_060.pgm",
+        "pages/page_01.pgm",
+    ] {
+        let Some(plain) = document_json(rel, tesseract_ocr::DocumentOptions::default()) else {
+            return;
+        };
+        let Some(on) = document_json(rel, ruled_only()) else {
+            return;
+        };
+        assert_eq!(
+            plain, on,
+            "{rel}: no ruled table, so output must not change"
+        );
+    }
+
+    let rel = "lab/lab_table_ruled.pgm";
+    let (Some(plain), Some(on)) = (
+        document_json(rel, tesseract_ocr::DocumentOptions::default()),
+        document_json(rel, ruled_only()),
+    ) else {
+        return;
+    };
+    let bars = |j: &str| j.matches('|').count();
+    assert!(
+        bars(&plain) > 0,
+        "fixture must read borders as '|' when not stripped"
+    );
+    assert_eq!(
+        bars(&on),
+        0,
+        "ruled table present: borders must be stripped"
+    );
+}

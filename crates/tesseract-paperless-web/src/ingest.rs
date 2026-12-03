@@ -521,6 +521,7 @@ fn recognize_raster(
         with_dict: true,
         harvest_profile: None,
         binarize: BinarizeMode::default(),
+        ruled_tables: true,
     }) {
         Ok(OcrResponse::DocumentOut { doc_json, .. }) => Ok(doc_json),
         Ok(_) => unreachable!("RecognizeDocument always returns DocumentOut"),

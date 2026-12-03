@@ -127,6 +127,16 @@ pub struct DocumentOptions {
     /// function cannot express that split, because by the time it has a
     /// `Document` both decisions are already made.
     pub strip_borders: bool,
+    /// With [`Self::strip_borders`]: treat a block as a table only when it has
+    /// printed rules. `strip_borders` alone also accepts tables found from
+    /// whitespace alone, and that verdict fires on ordinary multi-column text
+    /// (measured: the 8-column resolution grid merged into 6 full-width
+    /// strips), so it is only safe when the caller knows the page holds a
+    /// table. With this flag the rules are counted on the original page, where
+    /// they are still present, and borders are stripped only when the page
+    /// holds a ruled table: a page without one is recognized exactly as with
+    /// both flags off, so the pair is safe to switch on for every page.
+    pub ruled_tables_only: bool,
 }
 
 /// The result of [`LstmRecognizer::recognize_document`] — the rendered
@@ -290,6 +300,69 @@ fn apply_grid_raster(
         return blocks;
     }
     crate::grid_raster::split_nonconforming(&blocks, &r)
+}
+
+/// Whether any layout block of the page is a table with printed rules, judged
+/// on the original binarization (the table-aware cut keeps a ruled table whole,
+/// so its rules are counted in one block).
+fn page_has_ruled_table(
+    grey: &[u8],
+    w: usize,
+    h: usize,
+    xy_params: &crate::xy_cut::XyCutParams,
+    binary: &[u8],
+) -> bool {
+    crate::xy_cut::xy_cut_table_aware_with(grey, w, h, xy_params, binary, true)
+        .into_iter()
+        .any(|r| {
+            crate::pageseg::region_table_decision(
+                binary,
+                w,
+                h,
+                (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32),
+            )
+            .is_some_and(|d| {
+                d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD && d.has_ruled_evidence()
+            })
+        })
+}
+
+/// The layout blocks [`LstmRecognizer::recognize_document_with_options`]
+/// segments `grey` into, for both its recognition and its classification
+/// lists (the two must agree on where a table falls).
+///
+/// - `strip_borders` off: plain `xy_cut` plus the column raster.
+/// - `strip_borders` on: the table-aware cut, which keeps a table whole.
+/// - with `ruled_tables_only`, only a ruled table is kept whole, and a page
+///   where none was kept (the table-aware cut equals the plain cut) gets the
+///   plain path, column raster included. The raster is never applied around a
+///   kept table: a table's own columns are a lattice and would be re-split.
+fn segment_for_document(
+    grey: &[u8],
+    w: usize,
+    h: usize,
+    xy_params: &crate::xy_cut::XyCutParams,
+    binary: &[u8],
+    opts: DocumentOptions,
+) -> Vec<crate::xy_cut::PageRect> {
+    if !opts.strip_borders {
+        return apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, xy_params), binary, w);
+    }
+    let aware = crate::xy_cut::xy_cut_table_aware_with(
+        grey,
+        w,
+        h,
+        xy_params,
+        binary,
+        opts.ruled_tables_only,
+    );
+    if opts.ruled_tables_only {
+        let plain = crate::xy_cut::xy_cut(grey, w, h, xy_params);
+        if plain == aware {
+            return apply_grid_raster(plain, binary, w);
+        }
+    }
+    aware
 }
 
 /// The fewest text lines a column-raster cell holds at the median before the
@@ -1271,6 +1344,27 @@ impl LstmRecognizer {
         // RECOGNIZER sees; see `DocumentOptions::strip_borders` for why those
         // two must not be the same buffer.
         let binary = Self::binarize_page_with(grey, w, h, binarize_mode);
+        let xy_params = crate::xy_cut::XyCutParams {
+            binarize_mode,
+            ..crate::xy_cut::XyCutParams::default()
+        };
+        // `ruled_tables_only`: strip only when the page holds a ruled table.
+        // A page without one then takes exactly the default path, so the
+        // option is a no-op there (stripping an unevenly lit page removes
+        // "rules" Otsu invented and changes recognition; measured on
+        // `uneven_vignette_060`).
+        let opts = if opts.strip_borders
+            && opts.ruled_tables_only
+            && !page_has_ruled_table(grey, w, h, &xy_params, &binary)
+        {
+            DocumentOptions {
+                strip_borders: false,
+                ruled_tables_only: false,
+                ..opts
+            }
+        } else {
+            opts
+        };
         let stripped = if opts.strip_borders {
             crate::pageseg::strip_borders_grey(grey, &binary, w, h)
         } else {
@@ -1284,11 +1378,6 @@ impl LstmRecognizer {
             std::borrow::Cow::Owned(Self::binarize_page_with(recog_grey, w, h, binarize_mode))
         } else {
             std::borrow::Cow::Borrowed(&binary)
-        };
-
-        let xy_params = crate::xy_cut::XyCutParams {
-            binarize_mode,
-            ..crate::xy_cut::XyCutParams::default()
         };
 
         // Table-aware recognition (table ingredient 3): a plain `xy_cut` over
@@ -1321,15 +1410,7 @@ impl LstmRecognizer {
         // keeping the fix live for its actual, tested scenario: a caller
         // who already opted in to border-stripping for tables also wants
         // the resulting bare table treated as one region, not fragmented.
-        let rec_blocks = if opts.strip_borders {
-            crate::xy_cut::xy_cut_table_aware(recog_grey, w, h, &xy_params, &binary)
-        } else {
-            apply_grid_raster(
-                crate::xy_cut::xy_cut(recog_grey, w, h, &xy_params),
-                &binary,
-                w,
-            )
-        };
+        let rec_blocks = segment_for_document(recog_grey, w, h, &xy_params, &binary, opts);
         let lines = if rec_blocks.len() <= 1 {
             self.recognize_page_makerow_words_with_mode(recog_grey, w, h, dict, binarize_mode)?
         } else {
@@ -1365,14 +1446,11 @@ impl LstmRecognizer {
         // rect — `grey` (not `recog_grey`) is used here deliberately,
         // unchanged from before this fix, since classification block
         // BOUNDARIES for non-table regions are not part of this fix's scope.
-        let blocks: Vec<(i32, i32, i32, i32)> = if opts.strip_borders {
-            crate::xy_cut::xy_cut_table_aware(grey, w, h, &xy_params, &binary)
-        } else {
-            apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, &xy_params), &binary, w)
-        }
-        .into_iter()
-        .map(|r| (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32))
-        .collect();
+        let blocks: Vec<(i32, i32, i32, i32)> =
+            segment_for_document(grey, w, h, &xy_params, &binary, opts)
+                .into_iter()
+                .map(|r| (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32))
+                .collect();
 
         // MEASURED font sizing. Replaces the statistical `xheight + ascrise -
         // descdrop` fit, which is unstable on short rows — two table rows of
@@ -1404,7 +1482,15 @@ impl LstmRecognizer {
         // this narrows the EVIDENCE rather than switching detection off.
         let table_blocks: Vec<bool> = blocks
             .iter()
-            .map(|&blk| Self::block_is_table(&binary, w, h, blk, !opts.strip_borders))
+            .map(|&blk| {
+                Self::block_is_table(
+                    &binary,
+                    w,
+                    h,
+                    blk,
+                    !opts.strip_borders || opts.ruled_tables_only,
+                )
+            })
             .collect();
         let regions = crate::structured::build_regions(
             &page,
