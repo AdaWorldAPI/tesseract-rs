@@ -20,8 +20,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, SavedViewRow, Source,
-    MAX_TITLE_CHARS,
+    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, SavedViewRow, ShareFileVersion,
+    ShareLinkRow, Source, MAX_TITLE_CHARS,
 };
 use tesseract_paperless::auto_match::{certification, expectation_percent, Cue};
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
@@ -74,7 +74,8 @@ branded!(
     DocumentDetailTemplate,
     DefinitionsTemplate,
     DashboardTemplate,
-    TrashTemplate
+    TrashTemplate,
+    ShareLinksTemplate
 );
 
 // Which main-menu entry a page belongs to (`base.html` marks it current).
@@ -110,6 +111,11 @@ impl DashboardTemplate {
 impl TrashTemplate {
     fn nav(&self) -> &'static str {
         "trash"
+    }
+}
+impl ShareLinksTemplate {
+    fn nav(&self) -> &'static str {
+        "share-links"
     }
 }
 
@@ -151,6 +157,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/details", post(document_details))
         .route("/documents/:hash/notes", post(note_add))
         .route("/documents/:hash/notes/:id/delete", post(note_delete))
+        .route("/documents/:hash/share", post(share_link_create))
+        .route(
+            "/documents/:hash/share/:slug/delete",
+            post(share_link_delete),
+        )
+        .route("/share-links", get(share_links_page))
+        .route("/share/:slug", get(share_download))
         .route("/asn/:n", get(asn_redirect))
         .route("/views", post(view_save))
         .route("/views/:id", get(view_open))
@@ -1538,11 +1551,48 @@ struct DocumentDetailTemplate {
     customer_choices: Option<Vec<String>>,
     /// The document's notes, newest first (paperless-ngx's order).
     notes: Vec<NoteView>,
+    /// The document's share links, oldest first.
+    share_links: Vec<ShareLinkView>,
     /// The next newer and next older document the caller may see, in archive
     /// order (paperless-ngx's previous / next).
     newer: Option<String>,
     older: Option<String>,
     error: Option<String>,
+}
+
+/// One share link, for display.
+struct ShareLinkView {
+    slug: String,
+    hash_hex: String,
+    /// The document's name (on the share-links page only).
+    filename: String,
+    /// The served file, as English interface text.
+    version: &'static str,
+    /// The creation time as `YYYY-MM-DD HH:MM:SS UTC`.
+    created: String,
+    /// The expiry time, or an em dash when the link never expires.
+    expires: String,
+    /// Whether the expiry has passed.
+    expired: bool,
+}
+
+impl ShareLinkView {
+    fn of(l: ShareLinkRow, filename: String, now_ms: i64) -> Self {
+        Self {
+            expired: !l.is_live(now_ms),
+            version: match l.file_version {
+                ShareFileVersion::Original => "Original file",
+                ShareFileVersion::Archive => "Archived PDF",
+            },
+            created: format_unix_ms(l.created_ms),
+            expires: l
+                .expires_ms
+                .map_or_else(|| "\u{2014}".to_string(), format_unix_ms),
+            slug: l.slug,
+            hash_hex: l.content_sha256_hex,
+            filename,
+        }
+    }
 }
 
 /// One note, for display.
@@ -1749,6 +1799,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         customer: None,
         customer_choices: None,
         notes: Vec::new(),
+        share_links: Vec::new(),
         newer: None,
         older: None,
         error: Some(error.into()),
@@ -1868,6 +1919,19 @@ async fn document_detail_page(
             ))
         }
     };
+    let now = now_unix_ms();
+    let share_links: Vec<ShareLinkView> = match meta.share_links_for(&hash).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|l| ShareLinkView::of(l, String::new(), now))
+            .collect(),
+        Err(e) => {
+            return render(&not_found_detail(
+                &hash,
+                format!("archive metadata read failed: {e}"),
+            ))
+        }
+    };
     // Every per-document metadata read is done: release the lock before the
     // archive-wide neighbour scan and the render, which need not hold it.
     drop(held);
@@ -1928,6 +1992,7 @@ async fn document_detail_page(
         customer,
         customer_choices: scope.choices(),
         notes,
+        share_links,
         newer,
         older,
         error: None,
@@ -1949,7 +2014,13 @@ async fn document_original(
         Ok(v) => v,
         Err(refused) => return refused,
     };
-    let name = download_name(row.filename.as_deref(), &hash);
+    original_response(&row, bytes, &hash)
+}
+
+/// The original as a download, under its own name and a MIME type a browser
+/// will not execute.
+fn original_response(row: &DocumentRow, bytes: Vec<u8>, hash: &str) -> Response {
+    let name = download_name(row.filename.as_deref(), hash);
     (
         [
             (header::CONTENT_TYPE, download_mime(&row.mime).to_string()),
@@ -1975,6 +2046,17 @@ async fn load_original(
     caller: Option<&Extension<Caller>>,
     hash: &str,
 ) -> Result<(DocumentRow, Vec<u8>), Response> {
+    load_original_in(state, &scope_of(state, caller), hash).await
+}
+
+/// [`load_original`] for a given scope. A share link serves with
+/// [`Scope::All`]: the link itself is the permission, and the document must
+/// still be live (a trashed document is not served).
+async fn load_original_in(
+    state: &Arc<AppState>,
+    scope: &Scope,
+    hash: &str,
+) -> Result<(DocumentRow, Vec<u8>), Response> {
     let Some(key) = ContentSha256::from_hex(hash) else {
         return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
     };
@@ -1982,7 +2064,7 @@ async fn load_original(
     // the document whose visibility was checked: a delete and re-upload of the
     // same bytes for another customer cannot slip in between. The lock is
     // released with this function, before any conversion or rendering.
-    let held = lock_visible(state, &scope_of(state, caller), hash, Lifecycle::Live).await?;
+    let held = lock_visible(state, scope, hash, Lifecycle::Live).await?;
     let row = match state.store.get(hash).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "no document with this hash")),
@@ -2342,6 +2424,18 @@ async fn document_archive_pdf(
         Ok(v) => v,
         Err(refused) => return refused,
     };
+    let download = matches!(q.download.as_deref(), Some("1" | "true"));
+    archive_pdf_response(row, bytes, &hash, download).await
+}
+
+/// The searchable archive PDF built from the original and its recognized
+/// words, inline or as a download.
+async fn archive_pdf_response(
+    row: DocumentRow,
+    bytes: Vec<u8>,
+    hash: &str,
+    download: bool,
+) -> Response {
     let ir = match row.doc_ir() {
         Ok(ir) => ir,
         Err(e) => {
@@ -2352,7 +2446,7 @@ async fn document_archive_pdf(
         }
     };
     let pages = ir.pages;
-    let name = download_name(row.filename.as_deref(), &hash);
+    let name = download_name(row.filename.as_deref(), hash);
     let stem = name
         .rsplit_once('.')
         .map(|(s, _)| s)
@@ -2402,11 +2496,7 @@ async fn document_archive_pdf(
         }
     };
 
-    let kind = if matches!(q.download.as_deref(), Some("1" | "true")) {
-        "attachment"
-    } else {
-        "inline"
-    };
+    let kind = if download { "attachment" } else { "inline" };
     (
         [
             (header::CONTENT_TYPE, "application/pdf".to_string()),
@@ -2742,7 +2832,8 @@ fn meta_fail(e: &MetaError) -> Response {
         MetaError::InvalidCustomer
         | MetaError::InvalidDetails(_)
         | MetaError::InvalidNote(_)
-        | MetaError::InvalidView(_) => StatusCode::BAD_REQUEST,
+        | MetaError::InvalidView(_)
+        | MetaError::InvalidShareLink(_) => StatusCode::BAD_REQUEST,
         MetaError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     fail(status, e.to_string())
@@ -3259,6 +3350,227 @@ async fn note_delete(
     }
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+// ---- share links -----------------------------------------------------------
+
+/// Characters a share slug is drawn from: letters and digits, so the slug is
+/// safe in a URL path and passes [`valid_share_slug`].
+const SLUG_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Length of a new slug: 32 characters of a 62-letter alphabet, about 190
+/// bits, so a slug cannot be guessed.
+const SLUG_LEN: usize = 32;
+
+/// A fresh random slug. Rejection sampling keeps every letter equally likely.
+fn new_share_slug() -> String {
+    let mut out = String::with_capacity(SLUG_LEN);
+    while out.len() < SLUG_LEN {
+        let mut buf = [0u8; 64];
+        // An OS without entropy cannot hand out an unguessable link.
+        getrandom::getrandom(&mut buf).expect("OS entropy available");
+        for b in buf {
+            // 248 = 4 * 62: bytes from 248 up would favour the first letters.
+            if b < 248 && out.len() < SLUG_LEN {
+                out.push(char::from(SLUG_ALPHABET[usize::from(b % 62)]));
+            }
+        }
+    }
+    out
+}
+
+/// The lifetimes the form offers, in days; 0 is "never".
+const SHARE_DAYS: [i64; 5] = [0, 1, 7, 30, 365];
+
+#[derive(serde::Deserialize)]
+struct ShareForm {
+    /// `original` or `archive`; anything else is a 400.
+    #[serde(default)]
+    file_version: String,
+    /// One of [`SHARE_DAYS`]; anything else is a 400.
+    #[serde(default)]
+    expires_days: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ShareDeleteForm {
+    /// `share-links` to return to the share-links page, `inbox` as elsewhere.
+    #[serde(default)]
+    from: Option<String>,
+}
+
+/// Make a share link to one of a document's files. The caller must see the
+/// document, checked under the hash lock before the form is looked at, so an
+/// out-of-scope document is the same 404 whatever the form says. The link
+/// belongs to the caller's subject; without sign-in it has no owner.
+async fn share_link_create(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+    Form(f): Form<ShareForm>,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
+    let Some(version) = ShareFileVersion::parse(&f.file_version) else {
+        return Err(fail(StatusCode::BAD_REQUEST, "unknown file version"));
+    };
+    let days = f
+        .expires_days
+        .parse::<i64>()
+        .ok()
+        .filter(|d| SHARE_DAYS.contains(d))
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "unknown expiry"))?;
+    let now = now_unix_ms();
+    let expires = (days > 0).then(|| now + days * 86_400_000);
+    let owner = caller.as_ref().map(|c| c.0.subject.as_str());
+    state
+        .store
+        .meta()
+        .add_share_link(&new_share_slug(), &hash, owner, version, now, expires)
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+/// Delete one share link of a document. A slug that is not this document's is
+/// a 404 and nothing is removed.
+async fn share_link_delete(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((hash, slug)): Path<(String, String)>,
+    Form(f): Form<ShareDeleteForm>,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
+    let removed = state
+        .store
+        .meta()
+        .delete_share_link(&hash, &slug)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    if !removed {
+        return Err(fail(StatusCode::NOT_FOUND, "no share link with this slug"));
+    }
+    state.replicate_metadata();
+    if f.from.as_deref() == Some("share-links") {
+        return Ok(Redirect::to("/share-links"));
+    }
+    Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+#[derive(Template)]
+#[template(path = "share_links.html")]
+struct ShareLinksTemplate {
+    items: Vec<ShareLinkView>,
+    error: Option<String>,
+}
+
+/// The caller's share links (those it made, or every ownerless link without
+/// sign-in), on documents it may still see, newest first.
+async fn share_links_page(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Html<String> {
+    let scope = scope_of(&state, caller.as_ref());
+    let owner = caller.as_ref().map(|c| c.0.subject.clone());
+    let read = async {
+        let meta = state.store.meta();
+        let links: Vec<ShareLinkRow> = meta
+            .all_share_links()
+            .await?
+            .into_iter()
+            .filter(|l| l.owner == owner)
+            .collect();
+        let trashed = meta.trashed().await?;
+        let customers = meta.customers().await?;
+        let details = meta.all_details().await?;
+        let now = now_unix_ms();
+        let mut items = Vec::new();
+        for l in links.into_iter().rev() {
+            let h = &l.content_sha256_hex;
+            if trashed.contains_key(h) || !scope.covers(customers.get(h).map(String::as_str)) {
+                continue;
+            }
+            let Some(row) = state.store.get(h).await? else {
+                continue;
+            };
+            let title = details
+                .iter()
+                .find(|d| &d.content_sha256_hex == h)
+                .and_then(|d| d.title.clone());
+            let filename = title
+                .or(row.filename)
+                .unwrap_or_else(|| "(untitled)".to_string());
+            items.push(ShareLinkView::of(l, filename, now));
+        }
+        Ok::<_, tesseract_paperless::store::StoreError>(items)
+    };
+    match read.await {
+        Ok(items) => render(&ShareLinksTemplate { items, error: None }),
+        Err(e) => render(&ShareLinksTemplate {
+            items: Vec::new(),
+            error: Some(format!("archive read failed: {e}")),
+        }),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ShareQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+/// `/share/:slug`: the shared file, without sign-in. The slug is the
+/// permission: the caller's own scope does not apply, and the customer policy
+/// does not limit who may download through a link, even for a document filed
+/// under a customer (as in paperless-ngx; decided 2026-12-04). The policy
+/// governs who may CREATE a link: only a caller who sees the document. An
+/// unknown, malformed or
+/// expired slug, and a link whose document is in the trash or gone, all answer
+/// the same 404, so a guess learns nothing. The archived PDF is shown inline
+/// unless `?download=1`; the original is always a download.
+async fn share_download(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Query(q): Query<ShareQuery>,
+) -> Response {
+    let gone = || fail(StatusCode::NOT_FOUND, "no such share link");
+    let link = match state.store.meta().share_link(&slug).await {
+        Ok(Some(l)) if l.is_live(now_unix_ms()) => l,
+        Ok(_) => return gone(),
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("archive read failed: {e}"),
+            )
+        }
+    };
+    let hash = link.content_sha256_hex;
+    let (row, bytes) = match load_original_in(&state, &Scope::All, &hash).await {
+        Ok(v) => v,
+        Err(refused) if refused.status() == StatusCode::NOT_FOUND => return gone(),
+        Err(refused) => return refused,
+    };
+    match link.file_version {
+        ShareFileVersion::Original => original_response(&row, bytes, &hash),
+        ShareFileVersion::Archive => {
+            let download = matches!(q.download.as_deref(), Some("1" | "true"));
+            archive_pdf_response(row, bytes, &hash, download).await
+        }
+    }
 }
 
 /// `/asn/:n`: the document holding that archive serial number. A number nobody
@@ -4134,7 +4446,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{header, Request};
     use lopdf::dictionary;
-    use tesseract_paperless::archive_meta::MATCH_AUTO;
+    use tesseract_paperless::archive_meta::{valid_share_slug, MATCH_AUTO};
     use tesseract_paperless::kv::ContentSha256;
     use tower::ServiceExt as _;
 
@@ -7924,6 +8236,269 @@ mod tests {
         };
         assert!(at("Zulu invoice") < at("Mike.png"));
         assert!(at("Mike.png") < at("alpha letter"));
+    }
+
+    // ---- share links ---------------------------------------------------------
+
+    /// A document with a kept original; returns its hex hash.
+    async fn seed_original(h: &Harness, original: &[u8]) -> String {
+        let hash = seed(h, original).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, original).expect("put");
+        hash
+    }
+
+    /// The slug of the document's only link.
+    async fn only_slug(h: &Harness, hash: &str) -> String {
+        let links = h
+            .state
+            .store
+            .meta()
+            .share_links_for(hash)
+            .await
+            .expect("links");
+        assert_eq!(links.len(), 1, "{links:?}");
+        links[0].slug.clone()
+    }
+
+    /// A link made on the document page serves the original byte for byte to a
+    /// request without a caller, lists on the page and on `/share-links`, and
+    /// is owned by the caller's subject.
+    /// Disable: make `share_download` answer 404 always, or skip
+    /// `add_share_link` in `share_link_create`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_share_link_serves_the_original_without_sign_in() {
+        let h = harness().await;
+        let original = b"shared original bytes";
+        let hash = seed_original(&h, original).await;
+        let (status, loc, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    &format!("/documents/{hash}/share"),
+                    "file_version=original&expires_days=7",
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(format!("/documents/{hash}").as_str()));
+        let slug = only_slug(&h, &hash).await;
+        assert_eq!(slug.len(), SLUG_LEN);
+        assert!(valid_share_slug(&slug));
+        let link = h
+            .state
+            .store
+            .meta()
+            .share_link(&slug)
+            .await
+            .expect("get")
+            .expect("link");
+        assert_eq!(link.owner.as_deref(), Some("oidc:t"));
+        let days = link.expires_ms.expect("expiry") - link.created_ms;
+        assert_eq!(days, 7 * 86_400_000);
+
+        let (status, headers, body) = send_raw(&h, get_req(&format!("/share/{slug}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, original);
+        assert!(headers[header::CONTENT_DISPOSITION]
+            .to_str()
+            .expect("ascii")
+            .starts_with("attachment"));
+
+        let (_, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert!(page.contains(&format!("/share/{slug}")), "{page}");
+        let (status, _, list) = send(&h, as_role(get_req("/share-links"), "paperless.k01")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains(&format!("/share/{slug}")), "{list}");
+        let (_, _, others) = send(&h, get_req("/share-links")).await;
+        assert!(
+            !others.contains(&format!("/share/{slug}")),
+            "a link is listed for its owner only"
+        );
+    }
+
+    /// An unknown slug, a malformed one, an expired link and a link whose
+    /// document is in the trash all answer the same 404.
+    /// Disable: drop the `is_live` check in `share_download`, or let it serve
+    /// with `Lifecycle` ignored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_share_link_answers_the_same_404() {
+        let h = harness().await;
+        let expired = seed_original(&h, b"expired share").await;
+        let trashed = seed_original(&h, b"trashed share").await;
+        let meta = h.state.store.meta();
+        let past = "E".repeat(SLUG_LEN);
+        let in_trash = "T".repeat(SLUG_LEN);
+        meta.add_share_link(
+            &past,
+            &expired,
+            None,
+            ShareFileVersion::Original,
+            1,
+            Some(2),
+        )
+        .await
+        .expect("expired link");
+        meta.add_share_link(
+            &in_trash,
+            &trashed,
+            None,
+            ShareFileVersion::Original,
+            1,
+            None,
+        )
+        .await
+        .expect("trash link");
+        meta.trash(&trashed, 3, None).await.expect("trash");
+        let unknown = "U".repeat(SLUG_LEN);
+        let mut bodies = Vec::new();
+        for slug in [unknown.as_str(), "short", past.as_str(), in_trash.as_str()] {
+            let (status, _, body) = send(&h, get_req(&format!("/share/{slug}"))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{slug}");
+            bodies.push(body);
+        }
+        assert!(bodies.windows(2).all(|w| w[0] == w[1]), "{bodies:?}");
+        meta.restore(&trashed).await.expect("restore");
+        let (status, _, _) = send(&h, get_req(&format!("/share/{in_trash}"))).await;
+        assert_eq!(status, StatusCode::OK, "a restored document serves again");
+    }
+
+    /// A caller who may not see a document cannot make or delete its links:
+    /// both are the out-of-scope 404, and nothing changes.
+    /// Disable: drop the `lock_visible` call in `share_link_create`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_links_need_the_document_in_scope() {
+        let h = harness_with(Some(POLICY)).await;
+        let (_k01, k02, _none) = three_customers(&h).await;
+        let key = ContentSha256::from_hex(&k02).expect("hex");
+        h.state.blobs.put(&key, b"k02 document").expect("put");
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    &format!("/documents/{k02}/share"),
+                    "file_version=original&expires_days=0",
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(h
+            .state
+            .store
+            .meta()
+            .share_links_for(&k02)
+            .await
+            .expect("links")
+            .is_empty());
+        let slug = "S".repeat(SLUG_LEN);
+        h.state
+            .store
+            .meta()
+            .add_share_link(&slug, &k02, None, ShareFileVersion::Original, 1, None)
+            .await
+            .expect("link");
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(&format!("/documents/{k02}/share/{slug}/delete"), ""),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(h
+            .state
+            .store
+            .meta()
+            .share_link(&slug)
+            .await
+            .expect("get")
+            .is_some());
+    }
+
+    /// The form takes only the listed versions and lifetimes; a link is deleted
+    /// only through its own document; `never` stores no expiry.
+    /// Disable: drop the `SHARE_DAYS` filter, or compare no hash in
+    /// `delete_share_link`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_link_forms_are_checked() {
+        let h = harness().await;
+        let a = seed_original(&h, b"share form a").await;
+        let b = seed_original(&h, b"share form b").await;
+        for body in [
+            "file_version=thumbnail&expires_days=7",
+            "file_version=original&expires_days=3",
+            "file_version=original&expires_days=-1",
+        ] {
+            let (status, _, _) = send(&h, post_form(&format!("/documents/{a}/share"), body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert!(h
+            .state
+            .store
+            .meta()
+            .share_links_for(&a)
+            .await
+            .expect("links")
+            .is_empty());
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/documents/{a}/share"),
+                "file_version=archive&expires_days=0",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let slug = only_slug(&h, &a).await;
+        let link = h
+            .state
+            .store
+            .meta()
+            .share_link(&slug)
+            .await
+            .expect("get")
+            .expect("link");
+        assert_eq!(link.expires_ms, None);
+        assert_eq!(link.file_version, ShareFileVersion::Archive);
+        let (status, _, _) = send(
+            &h,
+            post_form(&format!("/documents/{b}/share/{slug}/delete"), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, loc, _) = send(
+            &h,
+            post_form(
+                &format!("/documents/{a}/share/{slug}/delete"),
+                "from=share-links",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/share-links"));
+        assert!(h
+            .state
+            .store
+            .meta()
+            .share_link(&slug)
+            .await
+            .expect("get")
+            .is_none());
+    }
+
+    /// Slugs are drawn from the full alphabet and differ between calls.
+    #[test]
+    fn new_slugs_are_valid_and_distinct() {
+        let slugs: std::collections::HashSet<String> = (0..64).map(|_| new_share_slug()).collect();
+        assert_eq!(slugs.len(), 64);
+        assert!(slugs
+            .iter()
+            .all(|s| valid_share_slug(s) && s.len() == SLUG_LEN));
     }
 
     // ---- notes ---------------------------------------------------------------
