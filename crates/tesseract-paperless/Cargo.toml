@@ -88,6 +88,9 @@ ogar-from-docv1 = { path = "../../../OGAR/crates/ogar-from-docv1" }
 # The ONE sanctioned recognition entry point (`docs/CONSUMER-GUIDE.md`: never
 # call `LstmRecognizer` / `structured` / the renderers directly).
 tesseract-ogar = { path = "../tesseract-ogar", optional = true }
+# thought-git: the consistency pass branches "keep the OCR text" and "take the
+# correction" into real lanes and lets the divergence resolver decide.
+lance-graph-thought-git = { path = "../../../lance-graph/crates/lance-graph-thought-git", optional = true }
 
 # --- feature `token` / `search` ---------------------------------------------
 # The lexical index. Fork-only policy (P0); GIT, not the sibling `path` form
@@ -185,7 +188,7 @@ ocr = ["dep:tesseract-ogar"]
 # (deepnsm-v2 requires it). Additive, and it is the CORRECT setting — without
 # it `mint_for` silently falls back to the V1 tail — but it is a graph-wide
 # feature unification, so it is named here rather than discovered later.
-token = ["dep:tantivy", "dep:deepnsm-v2"]
+token = ["dep:tantivy", "dep:deepnsm-v2", "dep:lance-graph-thought-git"]
 # The archive's full-text search: a real, persistent Tantivy index (BM25 +
 # snippets) — see `search.rs`'s module doc for why this is deliberately
 # NOT built on `token::seam_tantivy`'s resident-lane research seam.
