@@ -238,7 +238,7 @@
       {% for s in suggestions %}
       <li>
         <strong>{{ self.t(s.label) }}: {{ s.name }}</strong>
-        <span>{{ s.percent }}% {{ self.t("expected") }} &middot; {{ self.t("evidence") }} {{ s.evidence }}</span>
+        <span>{{ s.percent }}% {{ self.t("expected") }} &middot; {{ self.t(s.certification) }} &middot; {{ self.t("evidence") }} {{ s.evidence }}</span>
         <form class="inline" action="/documents/{{ hash_hex }}/accept" method="post">
         {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
           <input type="hidden" name="kind" value="{{ s.kind }}">

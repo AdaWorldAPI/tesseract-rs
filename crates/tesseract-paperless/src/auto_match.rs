@@ -10,8 +10,35 @@
 //! `lance-graph-arm-discovery` (an Aerial+ transcoding: a codebook-distance
 //! probe proposes a consequent, integer counts confirm it on the data).
 //! "Documents from correspondent 3 carry tag 7 in 19 of 20 cases" becomes a
-//! [`Suggestion`] `Tag(7)` with a NARS truth, the antecedent facts that fired
-//! it ([`Cue`]), and its evidence count.
+//! [`Suggestion`] `Tag(7)` carrying one [`CausalEdge64`], the antecedent facts
+//! that fired it ([`Cue`]), and its evidence count.
+//!
+//! # The suggestion is a `CausalEdge64`
+//!
+//! No separate truth type: the edge already holds the NARS truth as bytes,
+//! F in bits 24..31 and C in bits 32..39, written from
+//! `arm_to_truth_u8`. Bits 53..58 name the suggestion's W slot (its position
+//! in the returned list, W0..W63), and bits 59..63 carry the Epi5 code.
+//!
+//! # Certification through the Pearl ladder
+//!
+//! Each mined rule is certified once, at mining time, by `pearl::reason`
+//! under the SO projection (observational folds) and written back by
+//! `pearl::revise`. The population is the archive's documents: exposed =
+//! documents with the cue, outcome = documents with the target, one declared
+//! stratum (the whole archive), and one `DirectlyObserved` source per
+//! co-occurring document. The ordering of cue and target is unknown, so the
+//! ordering mask stays empty and observation can never reach
+//! `CausalCandidate`; nothing observational reaches `Causes`. With a single
+//! declared stratum, `Supports` means a strict association from at least two
+//! documents; declaring confounder strata is open. Topology stays `Direct`:
+//! a rule is one hop, and `pearl::hydrate`, which moves topology only, has no
+//! indirect path to check here. An archive larger than [`MAX_CERTIFIED_ROWS`]
+//! leaves every rule `Open` rather than certifying a sample.
+//!
+//! Selection reads certification first: among rules for one target, and
+//! between targets of a single-valued kind, the higher certification wins,
+//! then the higher expectation, then more evidence.
 //!
 //! # Suggestions, never assignments
 //!
@@ -72,11 +99,60 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-pub use lance_graph_arm_discovery::NarsTruth;
+pub use causal_edge::CausalEdge64;
+use causal_edge::CausalMask;
 use lance_graph_arm_discovery::{
-    arm_to_nars, extract_rules, CandidateRule, CodebookDistance, Dataset, ExtractParams,
+    arm_to_truth_u8, extract_rules, CandidateRule, CodebookDistance, Dataset, ExtractParams,
     FeatureSpec, Item, PPM,
 };
+use lance_graph_contract::band_reading::EdgeProvenance;
+use lance_graph_contract::causal_audit::{EvidenceSourceId, SupportBasis, SupportReceipt};
+use lance_graph_contract::certification::{CertificationModel, ModelBuilder};
+use lance_graph_contract::epistemic_state5::{Epi5Declarations, Epi5Gen, Epi5Reading};
+use lance_graph_contract::rail_geometry::RailAxis;
+use lance_graph_planner::pearl::{self, Edit, Reading};
+
+/// Words in the population mask certification folds over.
+const POP_WORDS: usize = 1024;
+/// The population mask: one bit per archived document.
+type Pop = [u64; POP_WORDS];
+/// The largest archive whose rules are certified (one bit per document).
+/// A larger archive leaves every rule `Open`.
+pub const MAX_CERTIFIED_ROWS: usize = 64 * POP_WORDS;
+/// W slots per suggestion list (bits 53..58).
+pub const MAX_SUGGESTIONS: usize = 64;
+/// The class the Epi5 reading is declared for: a document
+/// (`ogar_vocab::class_ids::DOCUMENT`).
+const READING_CLASS: u16 = ogar_vocab::class_ids::DOCUMENT;
+/// The rail the reading is declared on.
+const READING_RAIL: RailAxis = RailAxis::Taxonomy;
+
+/// The certification code (Epi5 bits 61..63) of a suggestion's edge:
+/// 0 `Open`, 1 `Associated`, 2 `Related`, 3 `Supports`, 4 `CausalCandidate`,
+/// 5 `Causes`.
+#[must_use]
+pub fn certification(edge: CausalEdge64) -> u8 {
+    edge.epistemic_raw5() >> 2
+}
+
+/// The NARS expectation `c·(f − ½) + ½` as a whole percentage, computed from
+/// the edge's F and C bytes in integers.
+#[must_use]
+pub fn expectation_percent(edge: CausalEdge64) -> u32 {
+    let f = i64::from(edge.frequency_u8());
+    let c = i64::from(edge.confidence_u8());
+    // 100 · (c/255 · (f/255 − ½) + ½), rounded half up.
+    let num = 100 * (c * (2 * f - 255) + 255 * 255);
+    let den = 2 * 255 * 255;
+    // `clamp(0, 100)` makes the conversion lossless.
+    u32::try_from(((num + den / 2).div_euclid(den)).clamp(0, 100)).unwrap_or(0)
+}
+
+/// Integer rank key of the expectation: `c·(2f − 255)` orders exactly as
+/// `c·(f − ½)`.
+fn expectation_key(edge: CausalEdge64) -> i64 {
+    i64::from(edge.confidence_u8()) * (2 * i64::from(edge.frequency_u8()) - 255)
+}
 
 /// Sizes of the archive's metadata domains. Ids are 0-based and dense.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,8 +216,9 @@ pub enum Cue {
 pub struct Suggestion {
     /// What would be assigned.
     pub target: Target,
-    /// NARS truth of the rule that produced it (the best rule for this target).
-    pub truth: NarsTruth,
+    /// The rule that produced it, as one edge: F and C its NARS truth, W its
+    /// slot in the returned list, Epi5 its certification.
+    pub edge: CausalEdge64,
     /// Documents in the archive where the rule's cue and target co-occur.
     pub evidence: u32,
     /// Every cue on the document that has a rule for this target, sorted.
@@ -518,13 +595,14 @@ struct MinedRule {
     cue: Cue,
     target: Target,
     rule: CandidateRule,
+    /// F/C from the counts, Epi5 certified by the Pearl ladder.
+    edge: CausalEdge64,
 }
 
 /// The rules mined from an archive, ready to suggest for new documents.
 #[derive(Debug, Clone)]
 pub struct AutoMatcher {
     rules: Vec<MinedRule>,
-    k: u32,
 }
 
 impl AutoMatcher {
@@ -586,10 +664,7 @@ impl AutoMatcher {
         }
         validate(domains, rows)?;
         if rows.is_empty() {
-            return Ok(Self {
-                rules: Vec::new(),
-                k: params.k,
-            });
+            return Ok(Self { rules: Vec::new() });
         }
         let data = encode(domains, rows);
         let layout = Layout {
@@ -614,6 +689,7 @@ impl AutoMatcher {
         };
         let window = rows.len() as u128;
         let min_lift = u128::from(params.min_lift_ppm);
+        let declarations = reading_declarations();
         let rules = extract_rules(&oracle, &data, &extract)
             .into_iter()
             .filter(|r| r.cooccur >= params.min_evidence)
@@ -633,14 +709,16 @@ impl AutoMatcher {
                     return None;
                 }
                 let target = layout.target(*r.consequent.first()?)?;
+                let edge = certify(&r, cue, target, rows, params.k, &declarations);
                 Some(MinedRule {
                     cue,
                     target,
                     rule: r,
+                    edge,
                 })
             })
             .collect();
-        Ok(Self { rules, k: params.k })
+        Ok(Self { rules })
     }
 
     /// How many rules survived mining.
@@ -654,10 +732,12 @@ impl AutoMatcher {
     /// A target `doc` already carries is never suggested, and a document that
     /// already has a correspondent (or document type) gets no correspondent
     /// (or document type) suggestion at all. Rules for one target are merged:
-    /// the highest-expectation truth wins (ties: more evidence), and
-    /// `because` lists every cue that had a rule for it. Correspondent and
-    /// document type are single-valued, so at most one suggestion of each kind
-    /// is returned -- the best by expectation.
+    /// the rule with the higher certification wins, then the higher
+    /// expectation, then more evidence; `because` lists every cue that had a
+    /// rule for it. Correspondent and document type are single-valued, so at
+    /// most one suggestion of each kind is returned, ranked the same way. Each
+    /// returned edge carries its position as its W slot; at most
+    /// [`MAX_SUGGESTIONS`] are returned.
     #[must_use]
     pub fn suggest(&self, doc: &ArchiveRow) -> Vec<Suggestion> {
         let mut cues: Vec<Cue> = Vec::new();
@@ -678,16 +758,16 @@ impl AutoMatcher {
             if !cues.contains(&m.cue) || assigned(m.target) {
                 continue;
             }
-            let truth = arm_to_nars(&m.rule, self.k);
+            let edge = m.edge;
             let evidence = m.rule.cooccur;
             let entry = merged.entry(m.target).or_insert_with(|| Suggestion {
                 target: m.target,
-                truth,
+                edge,
                 evidence,
                 because: Vec::new(),
             });
-            if better(truth, evidence, entry.truth, entry.evidence) {
-                entry.truth = truth;
+            if better(edge, evidence, entry.edge, entry.evidence) {
+                entry.edge = edge;
                 entry.evidence = evidence;
             }
             entry.because.push(m.cue);
@@ -700,17 +780,135 @@ impl AutoMatcher {
         }
         keep_best_of_kind(&mut out, |t| matches!(t, Target::Correspondent(_)));
         keep_best_of_kind(&mut out, |t| matches!(t, Target::DocumentType(_)));
+        if out.len() > MAX_SUGGESTIONS {
+            // More suggestions than W slots: keep the best, then restore
+            // target order.
+            out.sort_by(|a, b| rank(b).cmp(&rank(a)).then(a.target.cmp(&b.target)));
+            out.truncate(MAX_SUGGESTIONS);
+            out.sort_by_key(|s| s.target);
+        }
+        for (w, s) in (0u8..).zip(out.iter_mut()) {
+            s.edge.set_w_slot(w);
+        }
         out
     }
 }
 
-/// Does `(truth, evidence)` beat `(cur_truth, cur_evidence)`?
-fn better(truth: NarsTruth, evidence: u32, cur_truth: NarsTruth, cur_evidence: u32) -> bool {
-    match truth.expectation().total_cmp(&cur_truth.expectation()) {
-        core::cmp::Ordering::Greater => true,
-        core::cmp::Ordering::Equal => evidence > cur_evidence,
-        core::cmp::Ordering::Less => false,
+/// The Epi5 reading the mined edges are projected under.
+fn reading_declarations() -> Epi5Declarations {
+    let mut d = Epi5Declarations::new();
+    d.declare(
+        READING_CLASS,
+        READING_RAIL,
+        Epi5Reading {
+            generation: Epi5Gen::V1,
+        },
+    );
+    d
+}
+
+/// Whether `row` carries fact `cue`.
+fn has_cue(row: &ArchiveRow, cue: Cue) -> bool {
+    match cue {
+        Cue::Correspondent(c) => row.correspondent == Some(c),
+        Cue::DocumentType(t) => row.document_type == Some(t),
+        Cue::Tag(t) => row.tags.contains(&t),
+        Cue::FieldKey(k) => row.field_keys.contains(&k),
+        Cue::Term(t) => row.terms.contains(&t),
     }
+}
+
+/// Whether `row` already carries `target`.
+fn has_target(row: &ArchiveRow, target: Target) -> bool {
+    match target {
+        Target::Correspondent(c) => row.correspondent == Some(c),
+        Target::DocumentType(t) => row.document_type == Some(t),
+        Target::Tag(t) => row.tags.contains(&t),
+    }
+}
+
+/// The rule's edge: F and C from its counts, then certification by
+/// `pearl::reason` (SO) and `pearl::revise` over the archive's documents.
+fn certify(
+    rule: &CandidateRule,
+    cue: Cue,
+    target: Target,
+    rows: &[ArchiveRow],
+    k: u32,
+    declarations: &Epi5Declarations,
+) -> CausalEdge64 {
+    let t = arm_to_truth_u8(rule, k);
+    let mut edge = CausalEdge64::from_le_bytes([0; 8]);
+    edge.set_frequency_u8(t.frequency);
+    edge.set_confidence_u8(t.confidence);
+    edge.set_causal_mask(CausalMask::SO);
+    // Topology Direct (0), certification Open (0).
+    let edge = edge.with_epistemic_raw5(0);
+    if rows.len() > MAX_CERTIFIED_ROWS {
+        return edge;
+    }
+    let model = population(cue, target, rows);
+    let measured = pearl::reason(
+        edge,
+        &pearl::Evidence {
+            model: &model,
+            chain: None,
+        },
+        Edit::None,
+    );
+    let reading = Reading {
+        declarations,
+        class: READING_CLASS,
+        rail: READING_RAIL,
+        provenance: EdgeProvenance::V2Stamped,
+    };
+    pearl::revise(&measured, reading).unwrap_or(edge)
+}
+
+/// The sealed population for one rule: every archived document is a unit.
+/// Built on `ModelBuilder`'s defaults (seal 1, robustness mask full, bases
+/// `OBSERVATION`); bits are set in place, never through an 8 KB `union` per
+/// row.
+fn population(cue: Cue, target: Target, rows: &[ArchiveRow]) -> CertificationModel<Pop> {
+    let mut builder = ModelBuilder::<Pop>::default();
+    let m = builder.model_mut();
+    let seal = m.seal;
+    for (i, row) in rows.iter().enumerate() {
+        let (word, bit) = (i / 64, 1u64 << (i % 64));
+        m.universe[word] |= bit;
+        let (x, y) = (has_cue(row, cue), has_target(row, target));
+        if x {
+            m.exposed[word] |= bit;
+        }
+        if y {
+            m.outcome[word] |= bit;
+        }
+        if x && y {
+            // Each co-occurring document attests the association itself.
+            m.ledger.record(SupportReceipt {
+                basis: SupportBasis::DirectlyObserved,
+                source: EvidenceSourceId(i as u64),
+                at: seal,
+                strength: 128,
+            });
+        }
+    }
+    // One declared stratum: the whole archive. The ordering mask stays
+    // empty: whether the cue precedes the target is not recorded.
+    m.strata[0] = m.universe;
+    builder.build()
+}
+
+/// A suggestion's rank: certification, then expectation, then evidence.
+fn rank(s: &Suggestion) -> (u8, i64, u32) {
+    (certification(s.edge), expectation_key(s.edge), s.evidence)
+}
+
+/// Does `(edge, evidence)` beat `(cur, cur_evidence)`? Certification first,
+/// then expectation, then evidence.
+fn better(edge: CausalEdge64, evidence: u32, cur: CausalEdge64, cur_evidence: u32) -> bool {
+    (certification(edge), expectation_key(edge), evidence)
+        > (certification(cur), expectation_key(cur), cur_evidence)
 }
 
 /// Among suggestions whose target satisfies `kind`, keep only the best one.
@@ -721,7 +919,7 @@ fn keep_best_of_kind(out: &mut Vec<Suggestion>, kind: impl Fn(Target) -> bool) {
             continue;
         }
         // `out` is sorted by target, so on a full tie the earlier target stays.
-        if best.is_none_or(|b| better(s.truth, s.evidence, out[b].truth, out[b].evidence)) {
+        if best.is_none_or(|b| better(s.edge, s.evidence, out[b].edge, out[b].evidence)) {
             best = Some(i);
         }
     }
@@ -801,7 +999,7 @@ mod tests {
             .find(|x| x.target == Target::Tag(2))
             .expect("tag 2 must be suggested");
         assert!(hit.because.contains(&Cue::Correspondent(0)));
-        assert!(hit.truth.frequency > 0.95, "{:?}", hit.truth);
+        assert!(hit.edge.frequency_u8() > 242, "{:?}", hit.edge);
         assert_eq!(hit.evidence, 20);
     }
 
@@ -920,7 +1118,7 @@ mod tests {
             .find(|x| x.target == Target::Tag(2))
             .expect("term 7 must predict tag 2");
         assert!(hit.because.contains(&Cue::Term(7)));
-        assert!(hit.truth.frequency > 0.95);
+        assert!(hit.edge.frequency_u8() > 242);
         // Can-stay-silent: a document with an unrelated term gets no tag 2.
         let other = ArchiveRow {
             terms: vec![3],
@@ -1340,5 +1538,160 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tag_targets(&m.suggest(&row(Some(0), None, &[]))).len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod certification_tests {
+    use super::*;
+
+    const DOMAINS: ArchiveDomains = ArchiveDomains {
+        correspondents: 3,
+        document_types: 1,
+        tags: 3,
+        field_keys: 1,
+        terms: 2,
+    };
+
+    fn row(corr: u32, tags: &[u32], terms: &[u32]) -> ArchiveRow {
+        ArchiveRow {
+            correspondent: Some(corr),
+            document_type: None,
+            tags: tags.to_vec(),
+            field_keys: Vec::new(),
+            terms: terms.to_vec(),
+        }
+    }
+
+    fn edge(f: u8, c: u8, cert: u8) -> CausalEdge64 {
+        let mut e = CausalEdge64::from_le_bytes([0; 8]);
+        e.set_frequency_u8(f);
+        e.set_confidence_u8(c);
+        e.with_epistemic_raw5(cert << 2)
+    }
+
+    fn rule_for(m: &AutoMatcher, cue: Cue, target: Target) -> Option<&MinedRule> {
+        m.rules.iter().find(|r| r.cue == cue && r.target == target)
+    }
+
+    /// FAILS IF: a positively associated rule from many documents is not
+    /// certified through the Pearl ladder, or certification reaches a rung
+    /// observation cannot earn (`CausalCandidate` needs ordering; `Causes` needs
+    /// trial arms).
+    #[test]
+    fn an_associated_rule_is_certified_supports() {
+        // Term 0 on 10 documents, all tagged 1; 20 documents with neither.
+        let mut rows = Vec::new();
+        for _ in 0..10 {
+            rows.push(row(0, &[1], &[0]));
+        }
+        for _ in 0..20 {
+            rows.push(row(1, &[], &[]));
+        }
+        let m = AutoMatcher::mine(&DOMAINS, &rows, AutoMatchParams::default()).unwrap();
+        let r = rule_for(&m, Cue::Term(0), Target::Tag(1)).expect("rule mined");
+        assert_eq!(certification(r.edge), 3, "Supports");
+        assert_eq!(r.edge.epistemic_raw5() & 3, 0, "topology stays Direct");
+        assert_eq!(r.edge.causal_mask(), CausalMask::SO);
+    }
+
+    /// FAILS IF: a rule whose cue LOWERS the target is certified. Lift and
+    /// confidence floors are opened so the miner admits it; the Pearl ladder
+    /// must still refuse.
+    #[test]
+    fn a_negatively_associated_rule_stays_open() {
+        // Term 0 on 10 docs, 6 tagged 1; 30 other docs, 27 tagged 1.
+        let mut rows = Vec::new();
+        for i in 0..10 {
+            rows.push(row(0, if i < 6 { &[1] } else { &[] }, &[0]));
+        }
+        for i in 0..30 {
+            rows.push(row(1, if i < 27 { &[1] } else { &[] }, &[]));
+        }
+        let params = AutoMatchParams {
+            min_evidence: 2,
+            min_confidence_ppm: 100_000,
+            min_lift_ppm: 0,
+            k: 5,
+        };
+        let m = AutoMatcher::mine(&DOMAINS, &rows, params).unwrap();
+        let r = rule_for(&m, Cue::Term(0), Target::Tag(1)).expect("mined with open floors");
+        assert_eq!(certification(r.edge), 0, "Open");
+        assert!(
+            r.edge.frequency_u8() > 0,
+            "the rule has a truth, only no certification"
+        );
+    }
+
+    /// FAILS IF: an archive past the mask's capacity is certified (or
+    /// panics) instead of leaving its rules Open.
+    #[test]
+    fn an_archive_past_capacity_leaves_rules_open() {
+        let mut rows = Vec::with_capacity(MAX_CERTIFIED_ROWS + 1);
+        for i in 0..=MAX_CERTIFIED_ROWS {
+            rows.push(if i % 3 == 0 {
+                row(0, &[1], &[0])
+            } else {
+                row(1, &[], &[])
+            });
+        }
+        let m = AutoMatcher::mine(&DOMAINS, &rows, AutoMatchParams::default()).unwrap();
+        let r = rule_for(&m, Cue::Term(0), Target::Tag(1)).expect("rule mined");
+        assert_eq!(certification(r.edge), 0);
+        assert_eq!(rows.len(), MAX_CERTIFIED_ROWS + 1);
+    }
+
+    /// FAILS IF: selection is by expectation before certification.
+    #[test]
+    fn certification_outranks_expectation() {
+        let certified_weaker = edge(200, 100, 3);
+        let uncertified_stronger = edge(255, 250, 0);
+        assert!(expectation_key(uncertified_stronger) > expectation_key(certified_weaker));
+        assert!(better(certified_weaker, 1, uncertified_stronger, 100));
+        assert!(!better(uncertified_stronger, 100, certified_weaker, 1));
+        // Same certification: expectation decides, then evidence.
+        assert!(better(edge(250, 200, 3), 1, edge(200, 200, 3), 99));
+        assert!(better(edge(200, 200, 3), 2, edge(200, 200, 3), 1));
+    }
+
+    /// FAILS IF: the integer expectation drifts from c·(f − ½) + ½.
+    #[test]
+    fn expectation_percent_is_the_nars_expectation() {
+        assert_eq!(expectation_percent(edge(255, 0, 0)), 50, "no confidence");
+        assert_eq!(expectation_percent(edge(255, 255, 0)), 100);
+        assert_eq!(expectation_percent(edge(0, 255, 0)), 0);
+        // f = 204/255 = 0.8, c = 153/255 = 0.6: 0.6·0.3 + 0.5 = 0.68.
+        assert_eq!(expectation_percent(edge(204, 153, 0)), 68);
+    }
+
+    /// FAILS IF: suggestions do not carry their position as W, or more than
+    /// 64 come back, or the cap keeps the wrong ones.
+    #[test]
+    fn suggestions_occupy_w_slots_and_stop_at_64() {
+        let domains = ArchiveDomains {
+            correspondents: 1,
+            document_types: 1,
+            tags: 70,
+            field_keys: 0,
+            terms: 1,
+        };
+        let all: Vec<u32> = (0..70).collect();
+        let mut rows = Vec::new();
+        for _ in 0..10 {
+            rows.push(row(0, &all, &[0]));
+        }
+        for _ in 0..20 {
+            rows.push(row(0, &[], &[]));
+        }
+        let m = AutoMatcher::mine(&domains, &rows, AutoMatchParams::default()).unwrap();
+        let s = m.suggest(&row(0, &[], &[0]));
+        assert_eq!(s.len(), MAX_SUGGESTIONS);
+        for (w, x) in s.iter().enumerate() {
+            assert_eq!(usize::from(x.edge.w_slot()), w);
+        }
+        let mut targets: Vec<Target> = s.iter().map(|x| x.target).collect();
+        let sorted = targets.clone();
+        targets.sort();
+        assert_eq!(targets, sorted, "target order is kept after the cap");
     }
 }
