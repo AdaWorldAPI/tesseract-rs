@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow,
-    SavedViewRow, ShareFileVersion, ShareLinkRow, Source, TrashRow,
+    AssignmentRow, DefinitionRow, DetailsRow, HistoryAction, HistoryRow, MetaKind, MetaSnapshot,
+    NoteRow, ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, TrashRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -195,10 +195,24 @@ pub struct SnapshotFile {
     /// trash existed, which then restores with none.
     #[serde(default)]
     trash: Vec<TrashJson>,
+    /// Each document's history. Absent in a snapshot written before
+    /// history existed, which then restores with none.
+    #[serde(default)]
+    history: Vec<HistoryJson>,
     /// Every share link. Absent in a snapshot written before share links
     /// existed, which then restores with none.
     #[serde(default)]
     share_links: Vec<ShareLinkJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HistoryJson {
+    entry_id: u64,
+    content_sha256_hex: String,
+    at_ms: i64,
+    actor: Option<String>,
+    action: String,
+    detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +353,18 @@ impl SnapshotFile {
                     trashed_by: t.trashed_by.clone(),
                 })
                 .collect(),
+            history: s
+                .history
+                .iter()
+                .map(|h| HistoryJson {
+                    entry_id: h.entry_id,
+                    content_sha256_hex: h.content_sha256_hex.clone(),
+                    at_ms: h.at_ms,
+                    actor: h.actor.clone(),
+                    action: h.action.as_str().to_string(),
+                    detail: h.detail.clone(),
+                })
+                .collect(),
             share_links: s
                 .share_links
                 .iter()
@@ -449,6 +475,22 @@ impl SnapshotFile {
                     trashed_by: t.trashed_by.clone(),
                 })
                 .collect(),
+            history: self
+                .history
+                .iter()
+                .map(|h| {
+                    Ok(HistoryRow {
+                        entry_id: h.entry_id,
+                        content_sha256_hex: h.content_sha256_hex.clone(),
+                        at_ms: h.at_ms,
+                        actor: h.actor.clone(),
+                        action: HistoryAction::parse(&h.action).ok_or_else(|| {
+                            ReplicaError::Invalid(format!("history action {}", h.action))
+                        })?,
+                        detail: h.detail.clone(),
+                    })
+                })
+                .collect::<Result<_, ReplicaError>>()?,
             share_links: self
                 .share_links
                 .iter()
@@ -2010,6 +2052,51 @@ mod tests {
         old.as_object_mut().expect("object").remove("notes");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").notes.is_empty());
+    }
+
+    /// History travels through the S3 snapshot JSON with its action and actor,
+    /// a snapshot written before history existed still loads with none, and
+    /// an unknown action is refused rather than dropped. Disable: drop
+    /// `history` from `from_snapshot` or `to_snapshot`, or the `serde(default)`.
+    #[test]
+    fn history_survives_the_snapshot_json_and_old_snapshots_still_load() {
+        let snapshot = MetaSnapshot {
+            history: vec![
+                HistoryRow {
+                    entry_id: 7,
+                    content_sha256_hex: "h1".into(),
+                    at_ms: 9,
+                    actor: Some("anna".into()),
+                    action: HistoryAction::Assigned,
+                    detail: "tag: Strom".into(),
+                },
+                HistoryRow {
+                    entry_id: 8,
+                    content_sha256_hex: "h1".into(),
+                    at_ms: 10,
+                    actor: None,
+                    action: HistoryAction::Trashed,
+                    detail: String::new(),
+                },
+            ],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").history,
+            snapshot.history
+        );
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("history");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert_eq!(old.to_snapshot().expect("snapshot").history, Vec::new());
+
+        let bad = json.replace("\"assigned\"", "\"teleported\"");
+        assert_ne!(bad, json, "the action string is in the JSON");
+        let bad: SnapshotFile = serde_json::from_str(&bad).expect("parse");
+        assert!(bad.to_snapshot().is_err());
     }
 
     /// Saved views travel through the S3 snapshot JSON with their owner (a

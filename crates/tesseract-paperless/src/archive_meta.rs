@@ -12,6 +12,7 @@
 //! | [`DETAILS_TABLE`] | document with a title, created day or ASN | content_sha256_hex, title, created_day, asn, updated_ms |
 //! | [`NOTES_TABLE`] | note on a document | note_id, content_sha256_hex, text, author, created_ms |
 //! | [`SAVED_VIEWS_TABLE`] | saved document-list query | view_id, owner, name, query, created_ms |
+//! | [`HISTORY_TABLE`] | what was done to a document | entry_id, content_sha256_hex, at_ms, actor, action, detail |
 //! | [`TRASH_TABLE`] | document in the trash | content_sha256_hex, trashed_ms, trashed_by |
 //!
 //! # Trash
@@ -128,6 +129,10 @@ use lancedb::{Connection, Table};
 
 use crate::store::StoreError;
 
+mod history;
+pub use history::{
+    HistoryAction, HistoryEvent, HistoryRow, HISTORY_TABLE, MAX_HISTORY_DETAIL_CHARS,
+};
 mod share_links;
 pub use share_links::{
     valid_share_slug, ShareFileVersion, ShareLinkRow, MAX_SHARE_SLUG_CHARS, MIN_SHARE_SLUG_CHARS,
@@ -431,6 +436,9 @@ pub struct MetaSnapshot {
     /// Every document in the trash, sorted by hash. A snapshot taken before
     /// the trash existed has none.
     pub trash: Vec<TrashRow>,
+    /// Every history row, by document then id. A snapshot taken before the
+    /// history existed has none.
+    pub history: Vec<HistoryRow>,
     /// Every share link, oldest first. A snapshot taken before share links
     /// existed has none.
     pub share_links: Vec<ShareLinkRow>,
@@ -996,6 +1004,7 @@ pub struct MetaStore {
     notes: Table,
     saved_views: Table,
     trash: Table,
+    history: Table,
     share_links: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
@@ -1016,6 +1025,7 @@ impl MetaStore {
         let notes = open_or_create(db, NOTES_TABLE, notes_schema()).await?;
         let saved_views = open_or_create(db, SAVED_VIEWS_TABLE, saved_views_schema()).await?;
         let trash = open_or_create(db, TRASH_TABLE, trash_schema()).await?;
+        let history = open_or_create(db, HISTORY_TABLE, history::history_schema()).await?;
         let share_links =
             open_or_create(db, SHARE_LINKS_TABLE, share_links::share_links_schema()).await?;
         Ok(Self {
@@ -1027,6 +1037,7 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            history,
             share_links,
             writes: tokio::sync::Mutex::new(()),
         })
@@ -2117,6 +2128,7 @@ impl MetaStore {
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
         self.trash.delete(&predicate).await?;
+        self.history.delete(&predicate).await?;
         self.share_links.delete(&predicate).await?;
         Ok(())
     }
@@ -2199,6 +2211,14 @@ impl MetaStore {
             .map(|t| t.content_sha256_hex.as_str())
             .collect();
         delete_hashes(&self.trash, &dead_trash).await?;
+        // History of documents that are gone is swept too, uncounted like trash.
+        let history_rows = self.all_history().await?;
+        let dead_history: HashSet<&str> = history_rows
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        self.drop_history_locked(&dead_history).await?;
         // Links of documents that are gone are swept too, uncounted like trash.
         let link_rows = self.all_share_links().await?;
         let dead_links: HashSet<&str> = link_rows
@@ -2233,6 +2253,7 @@ impl MetaStore {
         let details = self.all_details().await?;
         let notes = self.all_notes().await?;
         let saved_views = self.all_saved_views().await?;
+        let history = self.all_history().await?;
         let share_links = self.all_share_links().await?;
         let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
         trash.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
@@ -2245,6 +2266,7 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            history,
             share_links,
         })
     }
@@ -2356,6 +2378,8 @@ impl MetaStore {
             self.import_saved_views_locked(&snapshot.saved_views)
                 .await?;
         }
+        self.import_history_locked(&snapshot.history, live_hashes)
+            .await?;
         self.import_share_links_locked(&snapshot.share_links, live_hashes)
             .await?;
         self.import_trash_locked(&snapshot.trash, live_hashes).await
