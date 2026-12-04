@@ -538,6 +538,9 @@ async fn upload(
                     filename_for_history.as_deref().unwrap_or(""),
                 )
                 .await;
+                // Ingest scheduled its snapshot before this event was written,
+                // so schedule another that carries it.
+                state.replicate_metadata();
             }
             Redirect::to(&format!("/documents/{}", outcome.hash_hex())).into_response()
         }
