@@ -62,6 +62,11 @@ pub mod search;
 #[cfg(feature = "matching")]
 pub mod matching;
 
+/// Area orientation: `CausalEdge64` bits 43..45 from a document's layout,
+/// through an `ogar_doc_ir::area` map.
+#[cfg(feature = "areas")]
+pub mod areas;
+
 /// paperless-ngx's AUTO matching tier as association rules mined over the
 /// archive: suggestions with a NARS truth, never applied on their own.
 #[cfg(feature = "auto-match")]

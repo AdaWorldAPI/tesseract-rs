@@ -200,6 +200,9 @@ matching = ["dep:regex"]
 # matching tier as integer association rules mined over the archive — see
 # `auto_match.rs`.
 auto-match = ["dep:lance-graph-arm-discovery", "dep:causal-edge", "dep:lance-graph-planner"]
+# Area orientation: CausalEdge64 bits 43..45 written from an
+# `ogar_doc_ir::area` map (a DIN 5008 letter is one map) — see `areas.rs`.
+areas = ["dep:causal-edge"]
 
 # The probes are the evidence for the `token` claims, so they are built with
 # it and cannot be built without it.
