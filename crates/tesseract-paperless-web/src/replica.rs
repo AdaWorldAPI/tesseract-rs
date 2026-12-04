@@ -1115,6 +1115,20 @@ pub async fn restore(
     store: &LanceStore,
     blobs: &Arc<BlobStore>,
 ) -> Result<RestoreReport, ReplicaError> {
+    restore_with(replica, store, blobs, &|p| {
+        std::fs::remove_file(p).map_err(local)
+    })
+    .await
+}
+
+/// [`restore`], with the removal of the marker passed in, so a test can
+/// stop the end of a restore at that point.
+async fn restore_with(
+    replica: &Replica,
+    store: &LanceStore,
+    blobs: &Arc<BlobStore>,
+    remove_marker: &(dyn Fn(&Path) -> Result<(), ReplicaError> + Sync),
+) -> Result<RestoreReport, ReplicaError> {
     let marker = blobs.root().join(RESTORE_MARKER);
     let pinned = blobs.root().join(RESTORE_SNAPSHOT);
     // A first restore (empty archive) imports the metadata of every local
@@ -1346,7 +1360,7 @@ pub async fn restore(
     // Marker first, then the pin: while the marker exists the pin stays
     // authoritative, so an interruption between the two can never make a
     // resumed restore read a newer snapshot.
-    std::fs::remove_file(&marker).map_err(local)?;
+    remove_marker(&marker)?;
     remove_if_present(&pinned)?;
     // The rejection list outlives the marker: a restore interrupted while the
     // marker exists resumes with it. With no hold left, nothing needs it.
@@ -2537,6 +2551,78 @@ mod tests {
         assert!(restore(&r, &dst.store, &dst.blobs).await.is_err());
         assert_eq!(dmeta.custom_fields().await.expect("fields"), Vec::new());
         assert!(!dst.blobs.root().join(HOLD_REJECTED).exists());
+    }
+
+    /// A first restore whose cleanup stops before it removes the marker
+    /// keeps its rejection list, and the resumed restore uses it. The
+    /// snapshot's path and field id 0 "Review"/"Notiz" clash with local id 1,
+    /// so both are rejected, and local id 0 keeps "Other"/"Andere" through
+    /// the stop and the resume. Disable: remove the list before the marker.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cleanup_stopped_before_the_marker_keeps_the_list() {
+        let bucket = Arc::new(MemoryStore::default());
+        let r = replica(&bucket);
+        let src = local().await;
+        add(&src, b"stopped cleanup", "a.png", 1, true).await;
+        let meta = src.store.meta();
+        meta.create_storage_path("Review", "{title}", 1)
+            .await
+            .expect("path");
+        meta.create_custom_field("Notiz", FieldType::Text, 1)
+            .await
+            .expect("field");
+        r.replicate(&src.store, &src.blobs, &no_lock)
+            .await
+            .expect("replicate");
+
+        let dst = local().await;
+        let dmeta = dst.store.meta();
+        dmeta
+            .create_storage_path("Other", "{title}", 1)
+            .await
+            .expect("path");
+        dmeta
+            .create_storage_path("Review", "{title}", 1)
+            .await
+            .expect("path");
+        dmeta
+            .create_custom_field("Andere", FieldType::Text, 1)
+            .await
+            .expect("field");
+        dmeta
+            .create_custom_field("Notiz", FieldType::Text, 1)
+            .await
+            .expect("field");
+        let stop = |_: &Path| -> Result<(), ReplicaError> {
+            Err(ReplicaError::Invalid("stopped before the marker".into()))
+        };
+        assert!(restore_with(&r, &dst.store, &dst.blobs, &stop)
+            .await
+            .is_err());
+        let root = dst.blobs.root();
+        assert!(root.join(RESTORE_MARKER).exists());
+        let list = std::fs::read_to_string(root.join(HOLD_REJECTED)).expect("list kept");
+        assert_eq!(list, "path 0\nfield 0\n");
+
+        restore(&r, &dst.store, &dst.blobs).await.expect("resume");
+        let paths: Vec<String> = dmeta
+            .storage_paths()
+            .await
+            .expect("paths")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let fields: Vec<String> = dmeta
+            .custom_fields()
+            .await
+            .expect("fields")
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(paths, vec!["Other".to_string(), "Review".to_string()]);
+        assert_eq!(fields, vec!["Andere".to_string(), "Notiz".to_string()]);
+        assert!(!root.join(RESTORE_MARKER).exists());
+        assert!(!root.join(HOLD_REJECTED).exists());
     }
 
     /// A first restore that skipped every record leaves a hold and an empty
