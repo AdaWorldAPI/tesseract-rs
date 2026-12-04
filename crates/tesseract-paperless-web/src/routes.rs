@@ -20,8 +20,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, SavedViewRow, Source,
-    MAX_TITLE_CHARS,
+    AssignmentRow, DefinitionRow, DetailsRow, HistoryAction, HistoryEvent, HistoryRow, MetaError,
+    MetaKind, SavedViewRow, Source, MAX_TITLE_CHARS,
 };
 use tesseract_paperless::auto_match::{certification, expectation_percent, Cue};
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
@@ -498,6 +498,7 @@ async fn upload(
         Err(e) => return page_error(e),
     };
     println!("ingest: document language {}", uploaded.lang.as_str());
+    let filename_for_history = filename.clone();
     // Whether the caller may see a document these bytes already belong to is
     // decided inside ingest, under that document's hash lock and before
     // anything is changed, so a concurrent move to another customer cannot
@@ -515,6 +516,16 @@ async fn upload(
     {
         Ok(outcome) => {
             log_ingest_outcome(&outcome);
+            if let IngestOutcome::Stored { hash_hex, .. } = &outcome {
+                record(
+                    &state,
+                    caller.as_ref(),
+                    hash_hex,
+                    HistoryAction::Created,
+                    filename_for_history.as_deref().unwrap_or(""),
+                )
+                .await;
+            }
             Redirect::to(&format!("/documents/{}", outcome.hash_hex())).into_response()
         }
         Err(IngestError::Hidden) => page_error(
@@ -1538,11 +1549,53 @@ struct DocumentDetailTemplate {
     customer_choices: Option<Vec<String>>,
     /// The document's notes, newest first (paperless-ngx's order).
     notes: Vec<NoteView>,
+    /// What was done to the document, newest first.
+    history: Vec<HistoryView>,
     /// The next newer and next older document the caller may see, in archive
     /// order (paperless-ngx's previous / next).
     newer: Option<String>,
     older: Option<String>,
     error: Option<String>,
+}
+
+/// One history row, for display.
+struct HistoryView {
+    /// The time as `YYYY-MM-DD HH:MM:SS UTC`.
+    when: String,
+    /// Who, or an em dash.
+    actor: String,
+    /// What, as English interface text.
+    action: &'static str,
+    detail: String,
+}
+
+impl HistoryView {
+    fn of(r: HistoryRow) -> Self {
+        Self {
+            when: format_unix_ms(r.at_ms),
+            actor: r.actor.unwrap_or_else(|| "\u{2014}".to_string()),
+            action: history_label(r.action),
+            detail: r.detail,
+        }
+    }
+}
+
+/// The interface text for a history action (German in `i18n`).
+fn history_label(a: HistoryAction) -> &'static str {
+    match a {
+        HistoryAction::Created => "Document added",
+        HistoryAction::DetailsChanged => "Details changed",
+        HistoryAction::Assigned => "Assigned",
+        HistoryAction::Unassigned => "Removed",
+        HistoryAction::SuggestionAccepted => "Suggestion accepted",
+        HistoryAction::Reviewed => "Marked reviewed",
+        HistoryAction::Unreviewed => "Marked unreviewed",
+        HistoryAction::CustomerChanged => "Customer changed",
+        HistoryAction::NoteAdded => "Note added",
+        HistoryAction::NoteDeleted => "Note deleted",
+        HistoryAction::Trashed => "Moved to the trash",
+        HistoryAction::Restored => "Restored from the trash",
+    }
 }
 
 /// One note, for display.
@@ -1749,6 +1802,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         customer: None,
         customer_choices: None,
         notes: Vec::new(),
+        history: Vec::new(),
         newer: None,
         older: None,
         error: Some(error.into()),
@@ -1868,6 +1922,15 @@ async fn document_detail_page(
             ))
         }
     };
+    let history: Vec<HistoryView> = match meta.history_for(&hash).await {
+        Ok(rows) => rows.into_iter().map(HistoryView::of).collect(),
+        Err(e) => {
+            return render(&not_found_detail(
+                &hash,
+                format!("archive metadata read failed: {e}"),
+            ))
+        }
+    };
     // Every per-document metadata read is done: release the lock before the
     // archive-wide neighbour scan and the render, which need not hold it.
     drop(held);
@@ -1928,6 +1991,7 @@ async fn document_detail_page(
         customer,
         customer_choices: scope.choices(),
         notes,
+        history,
         newer,
         older,
         error: None,
@@ -2500,6 +2564,7 @@ async fn document_delete(
         .trash(&hash, now_unix_ms(), view_owner(caller.as_ref()))
         .await
         .map_err(|e| meta_fail(&e))?;
+    record(&state, caller.as_ref(), &hash, HistoryAction::Trashed, "").await;
     state.replicate_metadata();
     Ok(Redirect::to("/documents"))
 }
@@ -2518,6 +2583,7 @@ async fn trash_restore(
         .restore(&hash)
         .await
         .map_err(|e| store_fail(&e))?;
+    record(&state, caller.as_ref(), &hash, HistoryAction::Restored, "").await;
     state.replicate_metadata();
     Ok(Redirect::to(&format!("/documents/{hash}")))
 }
@@ -2830,6 +2896,8 @@ async fn document_assign(
         .assign(&hash, kind, f.definition_id, Source::Manual, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    let detail = definition_detail(&state, kind, f.definition_id).await;
+    record(&state, caller.as_ref(), &hash, HistoryAction::Assigned, &detail).await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -2854,6 +2922,8 @@ async fn document_unassign(
         .unassign(&hash, kind, f.definition_id)
         .await
         .map_err(|e| store_fail(&e))?;
+    let detail = definition_detail(&state, kind, f.definition_id).await;
+    record(&state, caller.as_ref(), &hash, HistoryAction::Unassigned, &detail).await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -2990,6 +3060,18 @@ async fn documents_bulk(
             .await
             .map_err(|e| meta_fail(&e))?,
     }
+    let (action, detail) = match req.action {
+        BulkAction::Assign(kind, id) => (
+            HistoryAction::Assigned,
+            definition_detail(&state, kind, id).await,
+        ),
+        BulkAction::Remove(kind, id) => (
+            HistoryAction::Unassigned,
+            definition_detail(&state, kind, id).await,
+        ),
+        BulkAction::Trash => (HistoryAction::Trashed, String::new()),
+    };
+    record_many(&state, caller.as_ref(), &req.hashes, action, &detail).await;
     drop(held);
     state.replicate_metadata();
     Ok(Redirect::to(&req.back))
@@ -3023,6 +3105,15 @@ async fn document_accept(
         )
         .await
         .map_err(|e| meta_fail(&e))?;
+    let detail = definition_detail(&state, kind, f.definition_id).await;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::SuggestionAccepted,
+        &detail,
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3064,6 +3155,12 @@ async fn document_review(
             ))
         }
     }
+    let action = if f.reviewed == "true" {
+        HistoryAction::Reviewed
+    } else {
+        HistoryAction::Unreviewed
+    };
+    record(&state, caller.as_ref(), &hash, action, "").await;
     drop(held);
     // The review flag is written: copy it before either redirect, so a failed
     // inbox lookup below cannot skip the copy.
@@ -3111,6 +3208,14 @@ async fn document_customer(
         .set_customer(&hash, customer, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::CustomerChanged,
+        customer.unwrap_or("\u{2014}"),
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3182,6 +3287,14 @@ async fn document_details(
         .set_details(&hash, Some(title), created, asn, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    let shown = |v: Option<String>| v.unwrap_or_else(|| "\u{2014}".to_string());
+    let detail = format!(
+        "title: {}; created: {}; ASN: {}",
+        shown(Some(title.to_string()).filter(|t| !t.is_empty())),
+        shown(created.map(str::to_string)),
+        shown(asn.map(|n| n.to_string())),
+    );
+    record(&state, caller.as_ref(), &hash, HistoryAction::DetailsChanged, &detail).await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3225,6 +3338,7 @@ async fn note_add(
         .add_note(&hash, &f.text, author, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    record(&state, caller.as_ref(), &hash, HistoryAction::NoteAdded, f.text.trim()).await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3257,6 +3371,14 @@ async fn note_delete(
     if !removed {
         return Err(no_note());
     }
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::NoteDeleted,
+        &format!("note {note_id}"),
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3301,6 +3423,68 @@ async fn asn_redirect(
 /// The owner a saved view is stored under: the caller's subject, `None`
 /// without sign-in. A view is listed, opened and deleted only for the owner it
 /// was saved under.
+/// Record one change in a document's history (see [`record_many`]).
+async fn record(
+    state: &AppState,
+    caller: Option<&Extension<Caller>>,
+    hash: &str,
+    action: HistoryAction,
+    detail: &str,
+) {
+    record_many(state, caller, &[hash.to_string()], action, detail).await;
+}
+
+/// Record the same change on several documents, in one write. Best effort:
+/// the change itself is already written, so a failed history write is logged
+/// rather than turned into an error for a change that did happen.
+async fn record_many(
+    state: &AppState,
+    caller: Option<&Extension<Caller>>,
+    hashes: &[String],
+    action: HistoryAction,
+    detail: &str,
+) {
+    let actor = view_owner(caller);
+    let events: Vec<HistoryEvent<'_>> = hashes
+        .iter()
+        .map(|h| HistoryEvent {
+            hash: h,
+            actor,
+            action,
+            detail,
+        })
+        .collect();
+    if let Err(e) = state
+        .store
+        .meta()
+        .record_history(&events, now_unix_ms())
+        .await
+    {
+        eprintln!(
+            "history: {} on {} document(s) not recorded: {e}",
+            action.as_str(),
+            hashes.len()
+        );
+    }
+}
+
+/// `<kind>: <definition name>` for the history; the id when the name cannot be
+/// read.
+async fn definition_detail(state: &AppState, kind: MetaKind, id: u32) -> String {
+    let name = match state.store.meta().definitions().await {
+        Ok(defs) => defs
+            .into_iter()
+            .find(|d| d.kind == kind && d.definition_id == id)
+            .map(|d| d.name),
+        Err(_) => None,
+    };
+    format!(
+        "{}: {}",
+        kind.as_str(),
+        name.unwrap_or_else(|| format!("#{id}"))
+    )
+}
+
 fn view_owner(caller: Option<&Extension<Caller>>) -> Option<&str> {
     caller.map(|c| c.0.subject.as_str())
 }
@@ -7924,6 +8108,96 @@ mod tests {
         };
         assert!(at("Zulu invoice") < at("Mike.png"));
         assert!(at("Mike.png") < at("alpha letter"));
+    }
+
+    // ---- history -------------------------------------------------------------
+
+    /// Assigning a correspondent and adding a note each leave a history row
+    /// naming the caller, newest first, and the page shows both with the
+    /// definition's name. Disable: drop the `record` call in `document_assign`
+    /// or in `note_add`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assign_and_note_are_recorded_and_shown_newest_first() {
+        let h = harness().await;
+        let hash = seed(&h, b"history page").await;
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Correspondent, "Stadtwerke", 1)
+            .await
+            .expect("def");
+        let before = meta.history_for(&hash).await.expect("before").len();
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    &format!("/documents/{hash}/assign"),
+                    "kind=correspondent&definition_id=0",
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, _) = send(
+            &h,
+            post_form(&format!("/documents/{hash}/notes"), "text=bitte+pruefen"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let rows = meta.history_for(&hash).await.expect("history");
+        assert_eq!(rows.len(), before + 2, "{rows:?}");
+        assert_eq!(rows[0].action, HistoryAction::NoteAdded);
+        assert_eq!(rows[0].detail, "bitte pruefen");
+        assert_eq!(rows[0].actor, None);
+        assert_eq!(rows[1].action, HistoryAction::Assigned);
+        assert_eq!(rows[1].detail, "correspondent: Stadtwerke");
+        assert_eq!(rows[1].actor.as_deref(), Some("oidc:t"));
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let at = |needle: &str| {
+            page.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing: {page}"))
+        };
+        // German is the default interface language.
+        assert!(at("Notiz hinzugefügt") < at("Zugewiesen"));
+        assert!(at("Zugewiesen") < at("correspondent: Stadtwerke"));
+    }
+
+    /// A bulk assign records one row per selected document and none on an
+    /// unselected one. Disable: record only `req.hashes[0]` in
+    /// `documents_bulk`, or drop the `record_many` call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_assign_records_history_per_selected_document() {
+        let h = harness().await;
+        let (d1, d2, d3) = (
+            seed(&h, b"h1").await,
+            seed(&h, b"h2").await,
+            seed(&h, b"h3").await,
+        );
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag");
+        let assigned = |rows: Vec<HistoryRow>| {
+            rows.into_iter()
+                .filter(|r| r.action == HistoryAction::Assigned)
+                .count()
+        };
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                "/documents/bulk",
+                &bulk_body(&[&d1, &d2], "action=assign&target=tag:0"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(assigned(meta.history_for(&d1).await.expect("d1")), 1);
+        assert_eq!(assigned(meta.history_for(&d2).await.expect("d2")), 1);
+        assert_eq!(
+            assigned(meta.history_for(&d3).await.expect("d3")),
+            0,
+            "not selected"
+        );
     }
 
     // ---- notes ---------------------------------------------------------------

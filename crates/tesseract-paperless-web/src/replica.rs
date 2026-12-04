@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
     AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow,
-    SavedViewRow, Source, TrashRow,
+    HistoryAction, HistoryRow, SavedViewRow, Source, TrashRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -195,6 +195,20 @@ pub struct SnapshotFile {
     /// trash existed, which then restores with none.
     #[serde(default)]
     trash: Vec<TrashJson>,
+    /// Each document's history. Absent in a snapshot written before
+    /// history existed, which then restores with none.
+    #[serde(default)]
+    history: Vec<HistoryJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HistoryJson {
+    entry_id: u64,
+    content_sha256_hex: String,
+    at_ms: i64,
+    actor: Option<String>,
+    action: String,
+    detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +339,18 @@ impl SnapshotFile {
                     trashed_by: t.trashed_by.clone(),
                 })
                 .collect(),
+            history: s
+                .history
+                .iter()
+                .map(|h| HistoryJson {
+                    entry_id: h.entry_id,
+                    content_sha256_hex: h.content_sha256_hex.clone(),
+                    at_ms: h.at_ms,
+                    actor: h.actor.clone(),
+                    action: h.action.as_str().to_string(),
+                    detail: h.detail.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -423,6 +449,22 @@ impl SnapshotFile {
                     trashed_by: t.trashed_by.clone(),
                 })
                 .collect(),
+            history: self
+                .history
+                .iter()
+                .map(|h| {
+                    Ok(HistoryRow {
+                        entry_id: h.entry_id,
+                        content_sha256_hex: h.content_sha256_hex.clone(),
+                        at_ms: h.at_ms,
+                        actor: h.actor.clone(),
+                        action: HistoryAction::parse(&h.action).ok_or_else(|| {
+                            ReplicaError::Invalid(format!("history action {}", h.action))
+                        })?,
+                        detail: h.detail.clone(),
+                    })
+                })
+                .collect::<Result<_, ReplicaError>>()?,
         })
     }
 }

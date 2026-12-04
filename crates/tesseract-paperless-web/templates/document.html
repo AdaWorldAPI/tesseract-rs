@@ -149,6 +149,22 @@
     </form>
   </div>
 
+  <div class="card" id="history">
+    <h2>{{ self.t("History") }}</h2>
+    {% if history.is_empty() %}
+    <p class="none">{{ self.t("Nothing recorded yet.") }}</p>
+    {% else %}
+    <ul class="notes">
+      {% for e in history %}
+      <li>
+        <p class="note-text"><strong>{{ self.t(e.action) }}</strong>{% if !e.detail.is_empty() %} &middot; {{ e.detail }}{% endif %}</p>
+        <div class="note-foot"><span>{{ e.actor }} &middot; {{ e.when }}</span></div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+
   <div class="card">
     <h2>{{ self.t("Metadata") }}</h2>
     <div class="customer">
