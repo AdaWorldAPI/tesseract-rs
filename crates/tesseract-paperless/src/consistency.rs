@@ -71,8 +71,10 @@ use deepnsm_v2::lexical::{load_word_forms_csv, LexicalEvidence};
 use deepnsm_v2::vocab::WordId;
 use deepnsm_v2::{Nsm, PaletteVocab};
 
+use lance_graph_thought_git::resolve::{decide, Decision};
+use lance_graph_thought_git::slots::{Eviction, SlotPool};
 use tesseract_ogar::correction::{suggest, CorrectionPolicy, Lexicon};
-pub use tesseract_ogar::reasoning::{CausalEdge64, CausalMask, MAX_W_SLOTS};
+pub use tesseract_ogar::reasoning::{CausalEdge64, CausalMask};
 use tesseract_ogar::reasoning::{ReasoningError, SentenceReasoner};
 use tesseract_ogar::sentences::{assemble_sentences, AssembledSentence};
 #[cfg(test)]
@@ -115,10 +117,10 @@ pub struct GraphTriple {
     /// `None` only when the triple is intransitive (`object` is also
     /// `None`) — never a missing-but-expected value.
     pub object_conf: Option<f32>,
-    /// This triple's belief: F/C from [`triple_truth_u8`], the Pearl mask
-    /// (`SPO` transitive, `SP` intransitive) and the triple's position in its
-    /// sentence as the W slot. S/P/O bytes and Epi5 stay 0 — see
-    /// [`tesseract_ogar::reasoning::ResolvedTriple`] for why.
+    /// This triple's belief: F/C from [`triple_truth_u8`] and the Pearl mask
+    /// of an observation (`SO` transitive, `S` intransitive). W is main (0):
+    /// an extracted fact is not a live thought. S/P/O bytes and Epi5 stay 0 —
+    /// see [`tesseract_ogar::reasoning::ResolvedTriple`] for why.
     pub edge: CausalEdge64,
 }
 
@@ -193,10 +195,16 @@ pub struct ConsistencyCorrection {
     /// Same, for `lexical_candidate`. `None` for the same reason, or if
     /// there is no candidate.
     pub context_similarity_candidate: Option<f32>,
-    /// `true` only when a candidate exists AND its context similarity
-    /// strictly exceeds the original's by [`GraphEngine::ENDORSE_MARGIN`] —
-    /// the graph layer's OWN verdict, independent of whether the lexical
-    /// layer proposed anything.
+    /// The two lanes' beliefs, each a `CausalEdge64` whose W is its
+    /// thought-git lane: `.0` keeps the OCR text, `.1` takes the candidate.
+    /// F is the context similarity (clamped to 0..1, as a byte), C the
+    /// evidence count of that similarity. `None` where the word has no
+    /// trained code (no evidence) or there is no candidate.
+    pub beliefs: (Option<CausalEdge64>, Option<CausalEdge64>),
+    /// `true` only when the divergence resolver lands the candidate's lane:
+    /// it is strictly ahead of keeping the OCR text and its own belief
+    /// leans for it (context similarity above ½). The graph layer's OWN
+    /// verdict, independent of whether the lexical layer proposed anything.
     pub endorsed: bool,
 }
 
@@ -332,17 +340,12 @@ struct TaggedSentence {
 }
 
 impl GraphEngine {
-    /// A candidate must beat the original's context similarity by at least
-    /// this much to be endorsed. Policy pin: large enough that float noise
-    /// on an already-close pair cannot flip a verdict, small enough not to
-    /// bury genuine recoveries. Re-measure against real corpora before
-    /// treating this as tuned.
-    pub const ENDORSE_MARGIN: f32 = 0.02;
-
-    /// The absolute bar a lexical candidate's context similarity must clear
-    /// to be endorsed when the ORIGINAL recognized text has no code (the
-    /// common OCR-garbage case — see `recover`'s endorse logic). **A
-    /// PROVISIONAL pin, not a tuned threshold**: measured on exactly 4 real
+    /// The bar a lane's context similarity must clear before its value can
+    /// land. It is not a separate knob: the divergence resolver lands a value
+    /// only when its belief's expectation exceeds ½, and a belief's F is the
+    /// similarity as a byte, so the bar is ½ by construction. Kept as a
+    /// constant because the measurement that grounded it still holds. **A
+    /// PROVISIONAL bar, not a tuned threshold**: measured on exactly 4 real
     /// word pairs from `corpus/pages/page_01.gt.txt` against the real
     /// KJV-trained codebook (`examples/graph_recovery_demo.rs`) — genuinely
     /// topically related noun pairs scored 0.61-0.69 ("dawn"/"morning",
@@ -406,37 +409,36 @@ impl GraphEngine {
         self.nsm.word_similarity(a, b)
     }
 
-    /// Whether a candidate correction is endorsed, given the ORIGINAL
-    /// recognized text's context similarity and the CANDIDATE's — the pure
-    /// decision [`Self::recover`] applies per role-filler, factored out for
-    /// direct testing.
-    ///
-    /// Two routes, not one — found by running this against a real simulated
-    /// corruption (`examples/graph_recovery_demo.rs`) and measuring the
-    /// FIRST version's behaviour: it required BOTH similarities to exist,
-    /// which structurally excludes the single strongest evidence case —
-    /// genuinely garbled non-word OCR output (no code, so
-    /// `original` is always `None`) where the lexical layer already found a
-    /// real, contextually-fitting candidate. That is the common "confident
-    /// and wrong" OCR failure mode this repo's own findings document
-    /// repeatedly, and the original rule could never confirm it.
+    /// A lane's belief from a context similarity: F is the similarity as a
+    /// byte (`sim · 255`, rounded; below 0 reads 0, above 1 reads 255), C the
+    /// evidence count `n` as `n·255/(n+1)`. The one place the similarity's
+    /// float becomes integers.
     #[must_use]
-    fn decide_endorse(original: Option<f32>, candidate: Option<f32>) -> bool {
-        match (original, candidate) {
-            // Both real words with codes: OCR confused one real word for
-            // another (e.g. "hen"/"ten") — endorse only on a STRICT
-            // comparative win.
-            (Some(o), Some(c)) => c > o + Self::ENDORSE_MARGIN,
-            // The recognized text is not itself a real word (the common
-            // case for genuine OCR garbage) but the lexical candidate IS,
-            // and clears an ABSOLUTE plausibility bar against the
-            // sentence's own context — endorse on the candidate's own
-            // strength, since there is no original-side signal to compare
-            // against.
-            (None, Some(c)) => c >= Self::ABSOLUTE_ENDORSE_THRESHOLD,
-            // No signal at all either direction: decline.
-            _ => false,
-        }
+    fn similarity_belief(sim: f32, n: u32) -> CausalEdge64 {
+        let mut e = CausalEdge64(0);
+        // A float-to-int `as` saturates at 0 and 255 and maps NaN to 0.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        e.set_frequency_u8((sim * 255.0).round() as u8);
+        e.set_confidence_u8(u8::try_from(n.saturating_mul(255) / (n + 1)).unwrap_or(u8::MAX));
+        e
+    }
+
+    /// Whether the candidate's lane wins: the divergence resolver over two
+    /// offers, "keep the OCR text" (`original`) and "take the candidate"
+    /// (`candidate`), each with its lane's belief (`None`: no evidence).
+    /// Called only when the lexical layer proposed a candidate.
+    ///
+    /// The candidate lands when it is strictly ahead and its own belief leans
+    /// for it. That covers both cases the earlier two-route rule handled
+    /// separately: a garbled original (no code, no belief) loses to any
+    /// candidate whose similarity is above ½, and between two real words the
+    /// stronger similarity wins, provided it is above ½ itself.
+    #[must_use]
+    fn decide_endorse(original: Option<CausalEdge64>, candidate: Option<CausalEdge64>) -> bool {
+        matches!(
+            decide([(false, 0u8, original), (true, 1u8, candidate)]),
+            Decision::Lands { value: true, .. }
+        )
     }
 
     /// The plain Levenshtein/frequency correction [`Self::recover`] uses as
@@ -631,8 +633,7 @@ impl GraphEngine {
 
                 let triples: Vec<GraphTriple> = spos
                     .into_iter()
-                    .enumerate()
-                    .map(|(slot, spo)| {
+                    .map(|spo| {
                         let subject = self.nsm.vocab.word(spo.subject).unwrap_or("").to_string();
                         let predicate =
                             self.nsm.vocab.word(spo.predicate).unwrap_or("").to_string();
@@ -658,7 +659,6 @@ impl GraphEngine {
                         let edge = triple_edge(
                             triple_truth_u8(&role_confs, tokens_in_vocab, tokens_total),
                             object.is_some(),
-                            slot,
                         );
 
                         GraphTriple {
@@ -716,7 +716,7 @@ impl GraphEngine {
                     let lexical_candidate =
                         suggest(text, &self.lexicon, &self.policy).map(|(c, _dist)| c);
 
-                    let sim_against = |word: &str| -> Option<f32> {
+                    let sim_against = |word: &str| -> Option<(f32, u32)> {
                         if context.is_empty() {
                             return None;
                         }
@@ -728,17 +728,28 @@ impl GraphEngine {
                                 n += 1;
                             }
                         }
-                        (n > 0).then_some(total / n as f32)
+                        (n > 0).then_some((total / n as f32, n))
                     };
 
-                    let context_similarity_original = sim_against(text);
-                    let context_similarity_candidate =
-                        lexical_candidate.as_deref().and_then(sim_against);
+                    let original_sim = sim_against(text);
+                    let candidate_sim = lexical_candidate.as_deref().and_then(sim_against);
 
-                    let endorsed = Self::decide_endorse(
-                        context_similarity_original,
-                        context_similarity_candidate,
-                    );
+                    // Two thought-git lanes: keep the OCR text, or take the
+                    // candidate. Each lane's belief carries its own W.
+                    let mut pool = SlotPool::new(Eviction::Fifo);
+                    let lane_belief =
+                        |pool: &mut SlotPool, thought: u32, sim: Option<(f32, u32)>| {
+                            let (slot, _) = pool.branch(thought, None).ok()?;
+                            let (s, n) = sim?;
+                            pool.set_edge(slot, Self::similarity_belief(s, n)).ok()?;
+                            pool.edge(slot).ok()
+                        };
+                    let keep = lane_belief(&mut pool, 0, original_sim);
+                    let fix = lexical_candidate
+                        .as_ref()
+                        .and_then(|_| lane_belief(&mut pool, 1, candidate_sim));
+
+                    let endorsed = lexical_candidate.is_some() && Self::decide_endorse(keep, fix);
 
                     corrections.push(ConsistencyCorrection {
                         line_indices: triple.line_indices.clone(),
@@ -746,8 +757,9 @@ impl GraphEngine {
                         original: text.to_string(),
                         original_conf: conf,
                         lexical_candidate,
-                        context_similarity_original,
-                        context_similarity_candidate,
+                        context_similarity_original: original_sim.map(|(s, _)| s),
+                        context_similarity_candidate: candidate_sim.map(|(s, _)| s),
+                        beliefs: (keep, fix),
                         endorsed,
                     });
                 }
@@ -794,21 +806,18 @@ pub fn triple_truth_u8(
     (f, c)
 }
 
-/// A triple's edge: F/C, the Pearl mask by transitivity, W = `slot` (slots
-/// past [`MAX_W_SLOTS`] keep 0, W being six bits).
-fn triple_edge((f, c): (u8, u8), transitive: bool, slot: usize) -> CausalEdge64 {
+/// A triple's edge: F/C and the Pearl mask of an observation, `SO`
+/// (association) when transitive, `S` when intransitive. W stays main (0).
+fn triple_edge((f, c): (u8, u8), transitive: bool) -> CausalEdge64 {
     let mut e = CausalEdge64(0);
     e.set_frequency_u8(f);
     e.set_confidence_u8(c);
     e.set_causal_mask(if transitive {
-        CausalMask::SPO
+        CausalMask::SO
     } else {
-        CausalMask::SP
+        CausalMask::S
     });
-    let w = u8::try_from(slot)
-        .ok()
-        .filter(|&w| usize::from(w) < MAX_W_SLOTS);
-    e.with_w_slot(w.unwrap_or(0))
+    e
 }
 
 #[cfg(test)]
@@ -841,16 +850,11 @@ mod tests {
     }
 
     #[test]
-    fn triple_edge_names_its_slot_and_mask() {
-        let e = triple_edge((200, 100), true, 2);
+    fn a_triple_is_an_observation_in_main() {
+        let e = triple_edge((200, 100), true);
         assert_eq!((e.frequency_u8(), e.confidence_u8()), (200, 100));
-        assert_eq!((e.w_slot(), e.causal_mask()), (2, CausalMask::SPO));
-        assert_eq!(triple_edge((0, 0), false, 0).causal_mask(), CausalMask::SP);
-        assert_eq!(
-            triple_edge((0, 0), true, MAX_W_SLOTS).w_slot(),
-            0,
-            "past 63 keeps 0"
-        );
+        assert_eq!((e.w_slot(), e.causal_mask()), (0, CausalMask::SO));
+        assert_eq!(triple_edge((0, 0), false).causal_mask(), CausalMask::S);
         assert_eq!(e.epistemic_raw5(), 0, "OCR plus a parse certifies nothing");
     }
 
@@ -905,66 +909,67 @@ mod tests {
         assert_eq!(GraphEngine::map_pos(V1Pos::Pronoun, "he"), V2Pos::Noun);
     }
 
-    // ── decide_endorse: two routes, plus the gap the second route closes ──
+    // ── decide_endorse: the divergence resolver over two lanes ──
     //
-    // Disable table (each verified red-then-green by hand while writing
-    // these): reverting to the single `(Some(o), Some(c)) if c > o +
-    // MARGIN` arm (deleting the `(None, Some(c))` route) fails
-    // `endorses_a_garbled_original_on_absolute_candidate_strength` — it is
-    // exactly the case that route exists for. Lowering
-    // `ABSOLUTE_ENDORSE_THRESHOLD` to `0.0` fails
-    // `declines_a_garbled_original_below_the_absolute_bar` (a weak, barely-
-    // related candidate would wrongly endorse). Deleting the whole function
-    // (hardcoding `true`) fails `declines_when_neither_side_has_a_code`.
+    // "Keep the OCR text" and "take the candidate" are two thought-git lanes;
+    // `lance_graph_thought_git::resolve::decide` lands the one strictly ahead
+    // whose belief leans for it (similarity above ½).
 
-    #[test]
-    fn endorses_a_comparative_win_when_both_sides_have_codes() {
-        assert!(GraphEngine::decide_endorse(
-            Some(0.30),
-            Some(0.30 + GraphEngine::ENDORSE_MARGIN + 0.001)
-        ));
+    #[allow(clippy::unnecessary_wraps)] // reads as the `Option` belief `decide_endorse` takes
+    fn b(sim: f32) -> Option<CausalEdge64> {
+        Some(GraphEngine::similarity_belief(sim, 2))
     }
 
     #[test]
-    fn declines_a_comparative_non_win_when_both_sides_have_codes() {
-        // Candidate is HIGHER but not by more than the margin — must not
-        // flip on noise-scale differences.
+    fn similarity_becomes_integer_bytes_once() {
+        let e = GraphEngine::similarity_belief(0.688, 3);
+        assert_eq!((e.frequency_u8(), e.confidence_u8()), (175, 191));
+        assert_eq!(GraphEngine::similarity_belief(-0.4, 1).frequency_u8(), 0);
+        assert_eq!(
+            GraphEngine::similarity_belief(f32::NAN, 1).frequency_u8(),
+            0
+        );
+        assert_eq!(GraphEngine::similarity_belief(2.0, 1).frequency_u8(), 255);
+    }
+
+    #[test]
+    fn the_stronger_real_word_wins_when_both_lean_for_it() {
+        assert!(GraphEngine::decide_endorse(b(0.55), b(0.70)));
+        assert!(!GraphEngine::decide_endorse(b(0.70), b(0.55)));
+    }
+
+    #[test]
+    fn a_candidate_that_does_not_fit_its_context_stays_unendorsed() {
+        // Ahead of the original, but its own fit is below ½: the resolver
+        // leaves the conflict open rather than correcting into a poor fit.
+        // (The earlier rule endorsed this on a 0.02 margin alone.)
+        assert!(!GraphEngine::decide_endorse(b(0.30), b(0.33)));
+    }
+
+    #[test]
+    fn endorses_a_garbled_original_on_the_candidates_own_fit() {
+        // "grasz" (no code, no belief) -> "grass" (sim 0.688 to "garden",
+        // measured on the real codebook): the candidate's lane lands.
+        assert!(GraphEngine::decide_endorse(None, b(0.688)));
+    }
+
+    #[test]
+    fn declines_a_garbled_original_below_the_half_bar() {
         assert!(!GraphEngine::decide_endorse(
-            Some(0.30),
-            Some(0.30 + GraphEngine::ENDORSE_MARGIN - 0.001)
+            None,
+            b(GraphEngine::ABSOLUTE_ENDORSE_THRESHOLD - 0.05)
         ));
-        // Candidate is actually WORSE than the original.
-        assert!(!GraphEngine::decide_endorse(Some(0.50), Some(0.20)));
-    }
-
-    #[test]
-    fn endorses_a_garbled_original_on_absolute_candidate_strength() {
-        // The route this session's own real-corruption demo found missing:
-        // "grasz" (garbage, no code) -> lexical candidate "grass" (real
-        // word, sim 0.688 to "garden" in the same sentence, measured on the
-        // real trained codebook) must be endorsed even though the original
-        // has no comparable score at all.
         assert!(GraphEngine::decide_endorse(
             None,
-            Some(GraphEngine::ABSOLUTE_ENDORSE_THRESHOLD + 0.05)
-        ));
-    }
-
-    #[test]
-    fn declines_a_garbled_original_below_the_absolute_bar() {
-        assert!(!GraphEngine::decide_endorse(
-            None,
-            Some(GraphEngine::ABSOLUTE_ENDORSE_THRESHOLD - 0.05)
+            b(GraphEngine::ABSOLUTE_ENDORSE_THRESHOLD + 0.05)
         ));
     }
 
     #[test]
     fn declines_when_neither_side_has_a_code() {
         assert!(!GraphEngine::decide_endorse(None, None));
-        // Original coincidentally has a code but the lexical layer proposed
-        // nothing (correction.rs itself declined) — never endorse from a
-        // one-sided original-only signal.
-        assert!(!GraphEngine::decide_endorse(Some(0.9), None));
+        // The original has a code, the candidate none: keeping the text wins.
+        assert!(!GraphEngine::decide_endorse(b(0.9), None));
     }
 
     /// The committed v1 COCA vocabulary in the sibling lance-graph checkout.
@@ -1312,15 +1317,15 @@ mod tests {
              tagging/lookup wiring is broken, not that the text is unparseable"
         );
 
-        // Every triple's edge carries its own sentence's truth bytes and its
-        // position as the W slot.
+        // Every triple's edge carries its own sentence's truth bytes and sits
+        // in main.
         for g in &results {
-            for (i, t) in g.triples.iter().enumerate() {
+            for t in &g.triples {
                 let mut confs = vec![t.subject_conf, t.predicate_conf];
                 confs.extend(t.object_conf);
                 let (f, c) = triple_truth_u8(&confs, g.tokens_in_vocab, g.tokens_total);
                 assert_eq!((t.edge.frequency_u8(), t.edge.confidence_u8()), (f, c));
-                assert_eq!(usize::from(t.edge.w_slot()), i);
+                assert_eq!(t.edge.w_slot(), 0);
             }
         }
 

@@ -4936,3 +4936,33 @@ Measured with `examples/ruled_tables_ab`:
     `Versicherungsnehmer. Uwe Unglück`; before: `Schadenunusachee —.,1,$turm`).
   - Some lines read worse (`Stellun nahme`), and one signature line moved in
     reading order.
+
+## ★ consistency.rs decides corrections with the thought-git divergence resolver (2026-12-04)
+
+`recover()` used to endorse a correction with a two-route rule: a strict
+`+0.02` win when both words have codes, or an absolute `0.5` bar when the OCR
+text has none. Now "keep the OCR text" and "take the candidate" are two real
+thought-git lanes (`SlotPool` branches). Each lane's belief is a `CausalEdge64`
+with its lane in W, F the context similarity as a byte, and C the evidence count.
+`lance_graph_thought_git::resolve::decide` lands whichever lane is strictly ahead
+and leans for its value (expectation above ½). `ConsistencyCorrection::beliefs`
+carries both edges.
+
+- **Garbled original**: unchanged. A no-code original has no belief, so the
+  candidate lands exactly when its similarity is above ½, the old absolute bar.
+- **Two real words**: stricter than before. The winner must also fit its
+  context (similarity above ½). The old rule endorsed 0.30 → 0.33 on the margin
+  alone; the resolver leaves that conflict open. The `0.02` margin is gone;
+  byte quantisation (about 0.004) is the new granularity.
+- **Facts sit in main**: extracted triples carry W = 0 and the Pearl mask of an
+  observation (`SO` transitive, `S` intransitive). They no longer carry a
+  position in W or the counterfactual `SPO` / confounder `SP` claim.
+
+Disable runs: forcing the candidate whenever one exists fails three resolver
+tests; restoring `SPO` fails `a_triple_is_an_observation_in_main`. Removing a
+`clamp(0, 1)` before the byte cast stayed green, because Rust's float-to-int `as`
+already saturates and maps NaN to 0, so the clamp was removed as redundant.
+
+Not measured: the real-page effect on `page_01`. The cam96 codebook assets are
+not in this container; CI's `ocr+token` line fetches them and runs
+`analyze_extracts_real_triples_from_a_recognized_page`.
