@@ -2795,7 +2795,7 @@ mod tests {
             .assign_many(&hs(&["h1", "h2"]), MetaKind::Tag, 0, Source::Manual, 2)
             .await;
         assert!(matches!(r, Err(MetaError::UnknownDefinition { .. })));
-        assert!(s.all_assignments().await.expect("all").is_empty());
+        assert_eq!(s.all_assignments().await.expect("all"), Vec::new());
     }
 
     /// Disable: drop the definition-id clause (h1 also loses tag 0).
@@ -3832,8 +3832,8 @@ mod tests {
         .expect("batch");
         db.create_table(SAVED_VIEWS_TABLE, batch)
             .execute()
-        .await
-        .expect("old table");
+            .await
+            .expect("old table");
         let s = MetaStore::open(&db).await.expect("open migrates");
         let rows = s.saved_views_for(Some("anna")).await.expect("read");
         assert_eq!(rows.len(), 1);
@@ -3843,7 +3843,13 @@ mod tests {
             .await
             .expect("update")
             .expect("own");
-        assert!(s.saved_view(7).await.expect("read").expect("row").in_sidebar);
+        assert!(
+            s.saved_view(7)
+                .await
+                .expect("read")
+                .expect("row")
+                .in_sidebar
+        );
     }
 
     /// A view is deleted only by its own owner: another owner's delete and an

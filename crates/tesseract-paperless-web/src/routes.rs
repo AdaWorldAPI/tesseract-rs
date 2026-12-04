@@ -1390,14 +1390,15 @@ async fn select_listed(
     // so a hit they would keep is never cut before them.
     let st = state.clone();
     let q_for_search = query.to_string();
-    let results =
-        match tokio::task::spawn_blocking(move || st.search.search_every_match(&q_for_search))
-            .await
-        {
-            Ok(Ok(results)) => results,
-            Ok(Err(e)) => return Err(format!("search failed: {e}")),
-            Err(e) => return Err(format!("search task failed: {e}")),
-        };
+    let results = match tokio::task::spawn_blocking(move || {
+        st.search.search_every_match(&q_for_search)
+    })
+    .await
+    {
+        Ok(Ok(results)) => results,
+        Ok(Err(e)) => return Err(format!("search failed: {e}")),
+        Err(e) => return Err(format!("search task failed: {e}")),
+    };
     // Each hit is joined back to its archive row for the metadata the index
     // does not carry. A hit with no row is another customer's document
     // (dropped by the scope above) or, for a caller who sees everything, a
@@ -3574,7 +3575,11 @@ fn parse_view_query(raw: &str) -> Option<(String, ListFilter)> {
     if !problems.is_empty() {
         return None;
     }
-    let text = q.q.as_deref().map(str::trim).unwrap_or_default().to_string();
+    let text =
+        q.q.as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
     Some((text, filter))
 }
 
@@ -9284,7 +9289,6 @@ mod tests {
         }
     }
 
-
     // ---- saved views management ---------------------------------------------
 
     /// The owner renames a view and sets its flags on `/views`; another
@@ -9385,14 +9389,20 @@ mod tests {
             .await
             .expect("view");
         let (_, _, page) = send(&h, get_req("/dashboard")).await;
-        assert!(!page.contains("Stromrechnungen"), "not on the dashboard yet");
+        assert!(
+            !page.contains("Stromrechnungen"),
+            "not on the dashboard yet"
+        );
         meta.update_saved_view(None, v.view_id, "Stromrechnungen", true, false)
             .await
             .expect("update");
         let (_, _, page) = send(&h, get_req("/dashboard")).await;
         assert!(page.contains("Stromrechnungen"), "{page}");
         // The inbox card links with `?from=inbox`; the widget links plainly.
-        assert!(page.contains(&format!("href=\"/documents/{tagged}\"")), "{page}");
+        assert!(
+            page.contains(&format!("href=\"/documents/{tagged}\"")),
+            "{page}"
+        );
         assert!(!page.contains(&format!("href=\"/documents/{other}\"")));
     }
 
