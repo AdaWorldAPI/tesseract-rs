@@ -91,8 +91,15 @@ fn main() {
             for (x, y) in a.lines().zip(b.lines()).filter(|(x, y)| x != y) {
                 println!("  - {x}\n  + {y}");
             }
-            if a.lines().count() != b.lines().count() {
-                println!("  lines off={} on={}", a.lines().count(), b.lines().count());
+            let (na, nb) = (a.lines().count(), b.lines().count());
+            for x in a.lines().skip(nb) {
+                println!("  - {x}");
+            }
+            for y in b.lines().skip(na) {
+                println!("  + {y}");
+            }
+            if na != nb {
+                println!("  lines off={na} on={nb}");
             }
         }
     }

@@ -596,10 +596,14 @@ fn document_json(rel: &str, opts: tesseract_ocr::DocumentOptions) -> Option<Stri
         eprintln!("skipping: {rel} absent");
         return None;
     }
-    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&std::fs::read(&p).ok()?).ok()?;
+    // Only a missing model or fixture skips; any failure past that point is a
+    // real failure, never a silent pass.
+    let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes)
+        .unwrap_or_else(|e| panic!("parse {rel}: {e:?}"));
     let doc = r
         .recognize_document_with_options(&grey, w, h, dict.as_ref(), None, opts)
-        .ok()?;
+        .unwrap_or_else(|e| panic!("recognize {rel}: {e:?}"));
     Some(doc.json)
 }
 
