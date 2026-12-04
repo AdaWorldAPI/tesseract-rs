@@ -144,6 +144,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/lang", get(crate::i18n::switch))
         .route("/upload", post(upload))
         .route("/documents", get(documents))
+        .route("/documents/bulk", post(documents_bulk))
         .route("/documents/:hash", get(document_detail))
         .route("/documents/:hash/original", get(document_original))
         .route("/documents/:hash/preview", get(document_preview))
@@ -753,6 +754,13 @@ struct FilterView {
     /// The same search and order with every filter cleared.
     reset_href: String,
     preview: Option<PreviewView>,
+    /// The bulk edit targets: every definition that is not retired, by kind.
+    bulk_correspondents: Vec<Choice>,
+    bulk_document_types: Vec<Choice>,
+    bulk_tags: Vec<Choice>,
+    /// The list's query string with its page, carried by the bulk form so the
+    /// list it returns to is the one it was sent from.
+    bulk_back: String,
 }
 
 /// The order of the document list.
@@ -1097,6 +1105,16 @@ impl FilterView {
                 .find(|d| d.kind == MetaKind::Tag && d.definition_id == id)
                 .map_or_else(|| format!("#{id}"), |d| d.name.clone())
         };
+        let active = |kind: MetaKind| -> Vec<Choice> {
+            defs.iter()
+                .filter(|d| d.kind == kind && !d.retired)
+                .map(|d| Choice {
+                    id: d.definition_id,
+                    name: d.name.clone(),
+                    selected: false,
+                })
+                .collect()
+        };
         let active_tags = f
             .tags
             .iter()
@@ -1138,6 +1156,10 @@ impl FilterView {
                 },
             ),
             preview: None,
+            bulk_correspondents: active(MetaKind::Correspondent),
+            bulk_document_types: active(MetaKind::DocumentType),
+            bulk_tags: active(MetaKind::Tag),
+            bulk_back: String::new(),
         }
     }
 }
@@ -1288,6 +1310,13 @@ async fn documents(
         &base,
     );
     let page = pager.page;
+    view.bulk_back = if page > 1 {
+        format!("{base}page={page}")
+            .trim_start_matches("/documents?")
+            .to_string()
+    } else {
+        view.filter_query.clone()
+    };
     let documents = selected
         .into_iter()
         .skip((page - 1) * PAGE_SIZE)
@@ -2862,6 +2891,143 @@ async fn document_unassign(
         .map_err(|e| store_fail(&e))?;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+// ---- bulk edit ---------------------------------------------------------------
+
+/// Most documents one bulk edit may name: two list pages.
+const BULK_MAX: usize = 2 * PAGE_SIZE;
+
+/// What a bulk edit does to every selected document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkAction {
+    /// Assign a definition manually; a single-valued kind replaces.
+    Assign(MetaKind, u32),
+    /// Remove one definition.
+    Remove(MetaKind, u32),
+    /// Move to the trash.
+    Trash,
+}
+
+/// A parsed bulk edit form.
+#[derive(Debug, PartialEq, Eq)]
+struct BulkRequest {
+    /// The selected documents, sorted and without duplicates: the order the
+    /// hash locks are taken in, so two overlapping bulk edits cannot deadlock.
+    hashes: Vec<String>,
+    action: BulkAction,
+    /// Where to go afterwards: the list with the caller's search and filters.
+    back: String,
+}
+
+/// Parse the bulk form: `hash` once per selected document, `action`
+/// (`assign`, `remove` or `trash`), `target` (`<kind>:<id>`, for assign and
+/// remove) and `back` (the list's query string). Everything is checked before
+/// anything is locked or written.
+fn parse_bulk(body: &[u8]) -> Result<BulkRequest, String> {
+    let mut hashes = Vec::new();
+    let (mut action, mut target, mut back) = (None, None, String::new());
+    for (k, v) in url::form_urlencoded::parse(body) {
+        match k.as_ref() {
+            "hash" => {
+                if ContentSha256::from_hex(&v).is_none() {
+                    return Err(format!("not a document hash: {v:?}"));
+                }
+                hashes.push(v.into_owned());
+            }
+            "action" => action = Some(v.into_owned()),
+            "target" => target = Some(v.into_owned()),
+            "back" => back = v.into_owned(),
+            _ => {}
+        }
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    if hashes.is_empty() {
+        return Err("select at least one document".into());
+    }
+    if hashes.len() > BULK_MAX {
+        return Err(format!("select at most {BULK_MAX} documents at once"));
+    }
+    let target = || -> Result<(MetaKind, u32), String> {
+        let t = target
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or("choose what to assign or remove")?;
+        let (kind, id) = t
+            .split_once(':')
+            .ok_or_else(|| format!("bad target {t:?}"))?;
+        let kind = MetaKind::parse(kind).ok_or_else(|| format!("unknown kind {kind:?}"))?;
+        let id = id
+            .parse()
+            .map_err(|_| format!("bad definition id {id:?}"))?;
+        Ok((kind, id))
+    };
+    let action = match action.as_deref() {
+        Some("assign") => {
+            let (k, id) = target()?;
+            BulkAction::Assign(k, id)
+        }
+        Some("remove") => {
+            let (k, id) = target()?;
+            BulkAction::Remove(k, id)
+        }
+        Some("trash") => BulkAction::Trash,
+        other => return Err(format!("unknown action {other:?}")),
+    };
+    // `back` is appended to a fixed path, so only query-string characters are
+    // allowed: no scheme, host, path or header break can be smuggled in.
+    let query_char = |c: char| c.is_ascii_alphanumeric() || "%&=+._~-,".contains(c);
+    if back.len() > 2048 || !back.chars().all(query_char) {
+        return Err("bad return address".into());
+    }
+    let back = if back.is_empty() {
+        "/documents".to_string()
+    } else {
+        format!("/documents?{back}")
+    };
+    Ok(BulkRequest {
+        hashes,
+        action,
+        back,
+    })
+}
+
+/// Bulk edit from the document list: assign or remove one definition on every
+/// selected document, or move them all to the trash. Every document is checked
+/// under its hash lock before anything is written, so one document the caller
+/// may not see (another customer's, trashed, unknown) refuses the whole batch
+/// with the same 404 a single-document action gives, and changes nothing.
+/// The write is one batch per table, not one per document.
+async fn documents_bulk(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    body: axum::body::Bytes,
+) -> Result<Redirect, Response> {
+    let req = parse_bulk(&body).map_err(|m| fail(StatusCode::BAD_REQUEST, m))?;
+    let scope = scope_of(&state, caller.as_ref());
+    let mut held = Vec::with_capacity(req.hashes.len());
+    for hash in &req.hashes {
+        held.push(lock_visible(&state, &scope, hash, Lifecycle::Live).await?);
+    }
+    let meta = state.store.meta();
+    match req.action {
+        BulkAction::Assign(kind, id) => meta
+            .assign_many(&req.hashes, kind, id, Source::Manual, now_unix_ms())
+            .await
+            .map_err(|e| meta_fail(&e))?,
+        BulkAction::Remove(kind, id) => meta
+            .unassign_many(&req.hashes, kind, id)
+            .await
+            .map_err(|e| store_fail(&e))?,
+        BulkAction::Trash => meta
+            .trash_many(&req.hashes, now_unix_ms(), view_owner(caller.as_ref()))
+            .await
+            .map_err(|e| meta_fail(&e))?,
+    }
+    drop(held);
+    state.replicate_metadata();
+    Ok(Redirect::to(&req.back))
 }
 
 /// Accept an AUTO suggestion: exactly one `AutoAccepted` assignment and
@@ -9121,15 +9287,6 @@ mod tests {
 
     // ---- saved views management ---------------------------------------------
 
-    /// `req` as sent by a signed-in caller with this subject and no grants.
-    fn as_subject(mut req: Request<Body>, subject: &str) -> Request<Body> {
-        req.extensions_mut().insert(Caller {
-            subject: subject.to_string(),
-            grants: Vec::new(),
-        });
-        req
-    }
-
     /// The owner renames a view and sets its flags on `/views`; another
     /// signed-in caller gets a 404 for the same id and changes nothing.
     /// Disable: pass `None` as the owner in `view_update`.
@@ -9237,5 +9394,220 @@ mod tests {
         // The inbox card links with `?from=inbox`; the widget links plainly.
         assert!(page.contains(&format!("href=\"/documents/{tagged}\"")), "{page}");
         assert!(!page.contains(&format!("href=\"/documents/{other}\"")));
+    }
+
+    // ---- bulk edit ----------------------------------------------------------
+
+    fn bulk_body(hashes: &[&str], rest: &str) -> String {
+        let mut parts: Vec<String> = hashes.iter().map(|h| format!("hash={h}")).collect();
+        parts.push(rest.to_string());
+        parts.join("&")
+    }
+
+    /// The parser refuses before anything is locked: no selection, a bad
+    /// hash, a missing target, an unknown action, a return address that
+    /// leaves `/documents`. Duplicates collapse and the hashes come out
+    /// sorted, the lock order.
+    #[test]
+    fn parse_bulk_checks_every_field_first() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let ok = parse_bulk(
+            bulk_body(
+                &[&b, &a, &b],
+                "action=assign&target=tag:3&back=tags%3D1%2C2%26page%3D2",
+            )
+            .as_bytes(),
+        )
+        .expect("valid");
+        assert_eq!(ok.hashes, vec![a.clone(), b.clone()]);
+        assert_eq!(ok.action, BulkAction::Assign(MetaKind::Tag, 3));
+        assert_eq!(ok.back, "/documents?tags=1,2&page=2");
+        let trash = parse_bulk(bulk_body(&[&a], "action=trash").as_bytes()).expect("trash");
+        assert_eq!(
+            (trash.action, trash.back.as_str()),
+            (BulkAction::Trash, "/documents")
+        );
+        for bad in [
+            "action=trash".to_string(),
+            bulk_body(&["nothex"], "action=trash"),
+            bulk_body(&[&a.to_uppercase()], "action=trash"),
+            bulk_body(&[&a], "action=assign"),
+            bulk_body(&[&a], "action=remove&target=folder:1"),
+            bulk_body(&[&a], "action=remove&target=tag:x"),
+            bulk_body(&[&a], "action=rename&target=tag:1"),
+            bulk_body(&[&a], "action=trash&back=%2F%2Fevil.example"),
+            bulk_body(&[&a], "action=trash&back=x%0D%0ALocation:%20/"),
+        ] {
+            assert!(parse_bulk(bad.as_bytes()).is_err(), "accepted {bad}");
+        }
+        let many: Vec<String> = (0..=BULK_MAX).map(|i| format!("{i:064x}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(parse_bulk(bulk_body(&many, "action=trash").as_bytes()).is_err());
+    }
+
+    /// Bulk assign through HTTP: every selected document gets the
+    /// correspondent, an unselected one keeps its own, and the redirect keeps
+    /// the list's query. Disable: assign only `req.hashes[0]`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_assign_files_every_selected_document() {
+        let h = harness().await;
+        let (d1, d2, d3) = (
+            seed(&h, b"b1").await,
+            seed(&h, b"b2").await,
+            seed(&h, b"b3").await,
+        );
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Correspondent, "Old", 1)
+            .await
+            .expect("old");
+        meta.create_definition(MetaKind::Correspondent, "New", 1)
+            .await
+            .expect("new");
+        meta.assign(&d3, MetaKind::Correspondent, 0, Source::Manual, 1)
+            .await
+            .expect("d3");
+        let (status, loc, _) = send(
+            &h,
+            post_form(
+                "/documents/bulk",
+                &bulk_body(
+                    &[&d1, &d2],
+                    "action=assign&target=correspondent:1&back=q%3Dstrom%26page%3D2",
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/documents?q=strom&page=2"));
+        let corr = |rows: Vec<AssignmentRow>| -> Vec<u32> {
+            rows.into_iter()
+                .filter(|r| r.kind == MetaKind::Correspondent)
+                .map(|r| r.definition_id)
+                .collect()
+        };
+        assert_eq!(corr(meta.assignments_for(&d1).await.expect("d1")), vec![1]);
+        assert_eq!(corr(meta.assignments_for(&d2).await.expect("d2")), vec![1]);
+        assert_eq!(
+            corr(meta.assignments_for(&d3).await.expect("d3")),
+            vec![0],
+            "not selected"
+        );
+    }
+
+    /// Bulk remove and bulk trash. Disable: map `remove` to `Assign`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_remove_and_trash() {
+        let h = harness().await;
+        let (d1, d2) = (seed(&h, b"r1").await, seed(&h, b"r2").await);
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag");
+        for d in [&d1, &d2] {
+            meta.assign(d, MetaKind::Tag, 0, Source::Manual, 1)
+                .await
+                .expect("tag");
+        }
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                "/documents/bulk",
+                &bulk_body(&[&d1, &d2], "action=remove&target=tag:0"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(meta.all_assignments().await.expect("all").is_empty());
+        let (status, _, _) = send(
+            &h,
+            post_form("/documents/bulk", &bulk_body(&[&d1, &d2], "action=trash")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(meta.is_trashed(&d1).await.expect("d1") && meta.is_trashed(&d2).await.expect("d2"));
+        // A trashed document is not live: a second bulk edit naming it is a 404.
+        let (status, _, _) = send(
+            &h,
+            post_form("/documents/bulk", &bulk_body(&[&d1], "action=trash")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Under a customer policy, one document of another customer in the
+    /// selection refuses the whole batch with the 404 a single action gives,
+    /// and the caller's own document is not changed either.
+    /// Disable: skip `lock_visible` in `documents_bulk` (the foreign
+    /// document is filed), or check after writing (the own one is filed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_edit_with_a_foreign_document_changes_nothing() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, _) = three_customers(&h).await;
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag");
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    "/documents/bulk",
+                    &bulk_body(&[&k01, &k02], "action=assign&target=tag:0"),
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(meta.all_assignments().await.expect("all").is_empty());
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    "/documents/bulk",
+                    &bulk_body(&[&k01], "action=assign&target=tag:0"),
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "its own document alone is allowed"
+        );
+        assert_eq!(meta.assignments_for(&k01).await.expect("k01").len(), 1);
+    }
+
+    /// The list offers the bulk form and a checkbox per document; the inbox
+    /// offers neither. Retired definitions are not offered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_offers_bulk_edit() {
+        let h = harness().await;
+        let d = seed(&h, b"l1").await;
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Tag, "Aktiv", 1)
+            .await
+            .expect("a");
+        meta.create_definition(MetaKind::Tag, "Alt", 1)
+            .await
+            .expect("b");
+        meta.retire_definition(MetaKind::Tag, 1)
+            .await
+            .expect("retire");
+        let (_, _, list) = send(&h, get_req("/documents")).await;
+        assert!(list.contains(r#"action="/documents/bulk""#), "no bulk form");
+        assert!(list.contains(&format!(r#"form="bulk" name="hash" value="{d}""#)));
+        assert!(list.contains(r#"value="tag:0""#));
+        assert!(
+            !list.contains(r#"value="tag:1""#),
+            "a retired tag is offered"
+        );
+        let (_, _, inbox) = send(&h, get_req("/inbox")).await;
+        assert!(
+            !inbox.contains("/documents/bulk"),
+            "the inbox has no bulk edit"
+        );
     }
 }

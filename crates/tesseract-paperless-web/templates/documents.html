@@ -47,6 +47,10 @@
   nav.pager { display: flex; gap: 1rem; align-items: center; justify-content: center; margin-top: 1rem; }
   nav.pager a { font-weight: 600; text-decoration: none; }
   .empty { color: var(--brand-muted); padding: 2rem 0; text-align: center; }
+  form.bulk { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 0 0 .8rem; }
+  form.bulk select { padding: .4rem; border-radius: var(--brand-radius-sm); border: 1px solid var(--brand-border); background: var(--brand-card-bg); color: var(--brand-fg); font-size: .9rem; }
+  form.bulk button { padding: .4rem .9rem; font-weight: 600; border: 0; border-radius: var(--brand-radius-sm); cursor: pointer; background: var(--brand-accent); color: var(--brand-on-accent); }
+  li.doc label.pick { float: right; font-size: .8rem; color: var(--brand-muted); display: inline-flex; gap: .3rem; align-items: center; }
   .saved-views { margin-bottom: 1.25rem; }
   .saved-views h2 { font-size: 1rem; margin: 0 0 .4rem; }
   .saved-views ul { list-style: none; margin: 0 0 .6rem; padding: 0; }
@@ -169,9 +173,29 @@
   <p class="empty">{{ self.t("No documents yet.") }} <a href="/">{{ self.t("Ingest one") }}</a>.</p>
   {% endif %}
   {% else %}
+  {% if nav != "inbox" %}
+  <form id="bulk" class="bulk" action="/documents/bulk" method="post">
+    <input type="hidden" name="back" value="{{ filters.bulk_back }}">
+    <label class="note" for="bulk-action">{{ self.t("Selected documents") }}</label>
+    <select id="bulk-action" name="action">
+      <option value="assign">{{ self.t("Assign") }}</option>
+      <option value="remove">{{ self.t("Remove") }}</option>
+      <option value="trash">{{ self.t("Move to trash") }}</option>
+    </select>
+    <label class="note" for="bulk-target" hidden>{{ self.t("Correspondent, document type or tag") }}</label>
+    <select id="bulk-target" name="target">
+      <option value="">{{ self.t("Correspondent, document type or tag") }}</option>
+      {% if !filters.bulk_correspondents.is_empty() %}<optgroup label="{{ self.t("Correspondent") }}">{% for c in filters.bulk_correspondents %}<option value="correspondent:{{ c.id }}">{{ c.name }}</option>{% endfor %}</optgroup>{% endif %}
+      {% if !filters.bulk_document_types.is_empty() %}<optgroup label="{{ self.t("Document type") }}">{% for c in filters.bulk_document_types %}<option value="document_type:{{ c.id }}">{{ c.name }}</option>{% endfor %}</optgroup>{% endif %}
+      {% if !filters.bulk_tags.is_empty() %}<optgroup label="{{ self.t("Tags") }}">{% for c in filters.bulk_tags %}<option value="tag:{{ c.id }}">{{ c.name }}</option>{% endfor %}</optgroup>{% endif %}
+    </select>
+    <button type="submit">{{ self.t("Apply to selected") }}</button>
+  </form>
+  {% endif %}
   <ul class="docs">
     {% for d in documents %}
     <li class="doc">
+      {% if nav != "inbox" %}<label class="pick"><input type="checkbox" form="bulk" name="hash" value="{{ d.hash_hex }}"> {{ self.t("Select") }}</label>{% endif %}
       <a class="title" href="/documents/{{ d.hash_hex }}{% if nav == "inbox" %}?from=inbox{% endif %}">{{ d.filename }}</a>
       {% if !d.preview_href.is_empty() %}<a class="preview-link" href="{{ d.preview_href }}">{{ self.t("Preview") }}</a>{% endif %}
       {% if let Some(html) = d.snippet_html %}
