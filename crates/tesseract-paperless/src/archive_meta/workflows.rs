@@ -495,6 +495,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "matching")]
     fn row(id: u32, order: i32, actions: Vec<WorkflowAction>) -> WorkflowRow {
         WorkflowRow {
             workflow_id: id,
