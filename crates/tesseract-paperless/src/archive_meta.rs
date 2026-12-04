@@ -128,6 +128,12 @@ use lancedb::{Connection, Table};
 
 use crate::store::StoreError;
 
+mod share_links;
+pub use share_links::{
+    valid_share_slug, ShareFileVersion, ShareLinkRow, MAX_SHARE_SLUG_CHARS, MIN_SHARE_SLUG_CHARS,
+    SHARE_LINKS_TABLE,
+};
+
 /// Definitions table name.
 pub const TAXONOMY_TABLE: &str = "taxonomy";
 /// Assignments table name.
@@ -431,6 +437,9 @@ pub struct MetaSnapshot {
     /// Every document in the trash, sorted by hash. A snapshot taken before
     /// the trash existed has none.
     pub trash: Vec<TrashRow>,
+    /// Every share link, oldest first. A snapshot taken before share links
+    /// existed has none.
+    pub share_links: Vec<ShareLinkRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -482,6 +491,9 @@ pub enum MetaError {
     /// A saved-view name or query [`MetaStore::add_saved_view`] refuses; the
     /// text names the problem.
     InvalidView(&'static str),
+    /// A share link [`MetaStore::add_share_link`] refuses; the text names the
+    /// problem.
+    InvalidShareLink(&'static str),
 }
 
 impl core::fmt::Display for MetaError {
@@ -509,6 +521,7 @@ impl core::fmt::Display for MetaError {
             Self::InvalidDetails(what) => write!(f, "invalid {what}"),
             Self::InvalidNote(what) => write!(f, "invalid note: {what}"),
             Self::InvalidView(what) => write!(f, "invalid saved view: {what}"),
+            Self::InvalidShareLink(what) => write!(f, "invalid share link: {what}"),
         }
     }
 }
@@ -1009,6 +1022,7 @@ pub struct MetaStore {
     notes: Table,
     saved_views: Table,
     trash: Table,
+    share_links: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -1044,6 +1058,8 @@ impl MetaStore {
                 .await?;
         }
         let trash = open_or_create(db, TRASH_TABLE, trash_schema()).await?;
+        let share_links =
+            open_or_create(db, SHARE_LINKS_TABLE, share_links::share_links_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -1053,6 +1069,7 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            share_links,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -2191,6 +2208,7 @@ impl MetaStore {
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
         self.trash.delete(&predicate).await?;
+        self.share_links.delete(&predicate).await?;
         Ok(())
     }
 
@@ -2272,6 +2290,14 @@ impl MetaStore {
             .map(|t| t.content_sha256_hex.as_str())
             .collect();
         delete_hashes(&self.trash, &dead_trash).await?;
+        // Links of documents that are gone are swept too, uncounted like trash.
+        let link_rows = self.all_share_links().await?;
+        let dead_links: HashSet<&str> = link_rows
+            .iter()
+            .map(|l| l.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        self.drop_share_links_locked(&dead_links).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
@@ -2298,6 +2324,7 @@ impl MetaStore {
         let details = self.all_details().await?;
         let notes = self.all_notes().await?;
         let saved_views = self.all_saved_views().await?;
+        let share_links = self.all_share_links().await?;
         let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
         trash.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
         Ok(MetaSnapshot {
@@ -2309,6 +2336,7 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            share_links,
         })
     }
 
@@ -2419,6 +2447,8 @@ impl MetaStore {
             self.import_saved_views_locked(&snapshot.saved_views)
                 .await?;
         }
+        self.import_share_links_locked(&snapshot.share_links, live_hashes)
+            .await?;
         self.import_trash_locked(&snapshot.trash, live_hashes).await
     }
 }
