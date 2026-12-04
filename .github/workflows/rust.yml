@@ -220,6 +220,12 @@ jobs:
       run: cargo clippy -p tesseract-paperless --features matching --all-targets -- -D warnings
     # AUTO matching tier: association rules mined over the archive
     # (lance-graph-arm-discovery, zero-dep sibling).
+    - name: Test (paperless, areas)
+      working-directory: tesseract-rs
+      run: cargo test -p tesseract-paperless --features areas --verbose
+    - name: Clippy (paperless, areas)
+      working-directory: tesseract-rs
+      run: cargo clippy -p tesseract-paperless --features areas --all-targets -- -D warnings
     - name: Test (paperless, auto-match)
       working-directory: tesseract-rs
       run: cargo test -p tesseract-paperless --features auto-match --verbose
