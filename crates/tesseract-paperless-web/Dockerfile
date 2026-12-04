@@ -20,7 +20,7 @@
 # lance-graph source tree through the build (to resolve `tesseract-ogar`,
 # `ogar-doc-ir`, `ogar-from-docv1`, `lance-graph-contract`), not because it
 # links any new native OCR library. `ingest.rs` also runs `tesseract-ogar`'s
-# sentence-assembly + deepnsm SPO/`NarsTruth` reasoning layer over every
+# sentence-assembly + deepnsm SPO/`CausalEdge64` reasoning layer over every
 # recognized document (a SECOND `RecognizePageWords` pass alongside the
 # `RecognizeDocument` call, using the SAME decoded grey buffer), storing the
 # result as `spo_json` and rendering it on the document detail page —
@@ -146,7 +146,7 @@ COPY --from=builder /usr/local/bin/tesseract-paperless-web /app/tesseract-paperl
 # The eng model (~4 MB): eng.lstm + unicharset + recoder + the three DAWGs.
 COPY --from=builder /src/tesseract-rs/corpus/model /app/model
 # deepnsm's 4,096-word COCA vocabulary CSVs — the reasoning layer's SPO/
-# `NarsTruth` extraction ingest.rs runs alongside recognition (same file
+# `CausalEdge64` extraction ingest.rs runs alongside recognition (same file
 # tesseract-ogar's own Dockerfile already copies for its ocr_demo). Absence
 # here is NOT a build failure -- `AppState::load` degrades to
 # `reasoner: None` and archiving proceeds with `spo_json: None` -- this COPY

@@ -142,7 +142,7 @@ fn main() {
          a low score flags handwriting / low-res / non-printed input instead of returning it silently.)"
     );
 
-    // ── 6. reasoning layer — sentence assembly + deepnsm SPO + NarsTruth ─────
+    // ── 6. reasoning layer — sentence assembly + deepnsm SPO + CausalEdge64 ─
     // Not part of the OGAR-declared capability table above (see
     // `reasoning.rs`'s module docs for why): a plain post-processing step a
     // caller reaches for AFTER `recognize_page_words`, using the typed
@@ -192,10 +192,8 @@ fn main() {
         .expect("load the deepnsm vocabulary");
     for belief in reasoner.analyze(sentences) {
         println!(
-            "  [{:>5.1} conf, {:.0}% coverage] {}",
-            belief.sentence.mean_conf,
-            belief.coverage * 100.0,
-            belief.sentence.text
+            "  [{:>5.1} conf, {}/{} tokens resolved] {}",
+            belief.sentence.mean_conf, belief.resolved, belief.tokens, belief.sentence.text
         );
         for t in &belief.triples {
             match &t.object {
@@ -204,8 +202,9 @@ fn main() {
             }
         }
         println!(
-            "      belief: frequency={:.2} confidence={:.2}",
-            belief.truth.frequency, belief.truth.confidence
+            "      belief: frequency={}/255 confidence={}/255",
+            belief.edge.frequency_u8(),
+            belief.edge.confidence_u8()
         );
     }
 }

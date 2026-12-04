@@ -1,5 +1,5 @@
 //! The reasoning layer over assembled sentences: `deepnsm`'s SPO extraction
-//! plus a [`NarsTruth`] belief per sentence.
+//! plus a [`CausalEdge64`] belief per sentence and per triple.
 //!
 //! **Not a 15th OGAR capability.** `OcrRequest`/`OcrResponse`'s
 //! exhaustiveness fuse (see the crate root docs) ties `COVERED_CAPABILITIES`
@@ -17,8 +17,10 @@
 //! reaching lance-graph's reasoning surface splits into three pieces, only
 //! two of which are cheap:
 //!
-//! - **[`NarsTruth`]** — zero-dep contract crate, already a
-//!   `tesseract-ogar` dependency. Wired here.
+//! - **[`CausalEdge64`]** — the zero-dep `causal-edge` crate. Its F (bits
+//!   24..31) and C (bits 32..39) bytes ARE the NARS truth, so the belief is
+//!   computed in integers and stored there, never as an `f32` pair. Wired
+//!   here; see [`sentence_truth_u8`].
 //! - **Per-sentence SPO** (`deepnsm`'s 6-state PoS FSM → triples) — path
 //!   deps `ndarray` + `lance-graph-contract`, both already satisfied
 //!   transitively in this workspace. Wired here, via the LOW-level
@@ -66,7 +68,7 @@
 //! PoS pairs (noun/adjective, etc.), and deeper syntax (relative clauses,
 //! coordination) are all still unhandled — disambiguating those in general
 //! would need the surrounding tokens at a scale closer to a real PoS
-//! tagger. [`SentenceBelief::coverage`] is unaffected either way (the word
+//! tagger. [`SentenceBelief::resolved`] is unaffected either way (the word
 //! still counts as "resolved," under whichever PoS was chosen), so it stays
 //! a useful signal even when `triples` comes back empty for an unhandled
 //! case.
@@ -79,7 +81,7 @@ use deepnsm::pos::PoS;
 use deepnsm::spo::SpoTriple;
 use deepnsm::vocabulary::{Token, Vocabulary};
 
-pub use lance_graph_contract::exploration::NarsTruth;
+pub use causal_edge::{CausalEdge64, CausalMask};
 
 use crate::sentences::AssembledSentence;
 
@@ -99,6 +101,13 @@ impl std::error::Error for ReasoningError {}
 /// vocabulary ranks — see [`SpoTriple`]). `object` is `None` for an
 /// intransitive triple ([`SpoTriple::has_object`] false), never the literal
 /// sentinel word at rank [`deepnsm::spo::NO_ROLE`].
+///
+/// `edge` is the triple's [`CausalEdge64`]: the sentence's F/C, the Pearl
+/// mask (`SPO` transitive, `SP` intransitive) and the triple's position in
+/// its sentence as the W slot. The S/P/O bytes stay zero: they hold 8-bit
+/// palette indices, and `deepnsm`'s 12-bit ranks do not fit them, so the
+/// lemma text above is the triple's identity. Epi5 stays 0 (direct, open):
+/// OCR plus a parse certifies nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTriple {
     /// The subject's lemma.
@@ -107,54 +116,76 @@ pub struct ResolvedTriple {
     pub predicate: String,
     /// The object's lemma, or `None` for an intransitive triple.
     pub object: Option<String>,
+    /// The triple's edge — see the type docs.
+    pub edge: CausalEdge64,
 }
+
+/// Triples past this many in one sentence keep W slot 0: W is six bits.
+pub const MAX_W_SLOTS: usize = 64;
 
 /// One assembled sentence plus what the reasoning layer could extract from
 /// it: `deepnsm`'s SPO triples (resolved to lemma text), the FSM's token
-/// coverage, and a [`NarsTruth`] belief blending OCR confidence with that
-/// coverage — see [`sentence_nars_truth`].
-///
-/// No `PartialEq`: [`NarsTruth`] itself doesn't derive it (an upstream,
-/// zero-dep contract type this crate doesn't own).
-#[derive(Clone, Debug)]
+/// counts, and a [`CausalEdge64`] belief blending OCR confidence with token
+/// coverage — see [`sentence_truth_u8`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct SentenceBelief {
     /// The source sentence (text, bbox, contributing lines, OCR mean_conf).
     pub sentence: AssembledSentence,
     /// SPO triples the FSM parser resolved from this sentence's tokens.
     pub triples: Vec<ResolvedTriple>,
-    /// FSM token coverage ∈ [0, 1] — classified tokens / total tokens
-    /// (`deepnsm::parser::ParseResult::coverage`).
-    pub coverage: f32,
-    /// The belief this module attaches to the sentence — see
-    /// [`sentence_nars_truth`].
-    pub truth: NarsTruth,
+    /// Tokens the FSM classified (`ParseResult::resolved_tokens`).
+    pub resolved: usize,
+    /// All tokens of the sentence. Coverage is `resolved / tokens`, kept as
+    /// two counts so no float is stored.
+    pub tokens: usize,
+    /// The sentence's belief: F/C from [`sentence_truth_u8`], no Pearl mask,
+    /// W slot 0, Epi5 0. Each triple's own edge carries the same F/C.
+    pub edge: CausalEdge64,
 }
 
-/// Maps OCR confidence + parse coverage to a [`NarsTruth`] belief about a
-/// recognized-and-parsed sentence's reliability.
+/// Maps OCR confidence + parse coverage to the `(frequency, confidence)`
+/// bytes of a [`CausalEdge64`] — the belief about a recognized-and-parsed
+/// sentence's reliability. Integer arithmetic only.
 ///
 /// **This module's own construction, not a transcode of any Tesseract or
 /// NARS-canonical formula** — same footing as `structured.rs`'s `doc.v1` /
 /// `rectify.rs`'s heuristics: consumer-side synthesis over a proven
 /// substrate, documented as such rather than asserted as ground truth.
 ///
-/// - `frequency` — the plain mean of two independent [0,1] "is this
-///   trustworthy" signals: OCR mean word confidence (`mean_word_conf/100`)
-///   and FSM parse coverage. A simple average keeps neither signal
-///   dominating; a caller who wants to weight them differently should
-///   compute frequency itself and use [`NarsTruth::new`] directly.
-/// - `confidence` (the NARS evidence-weight sense — see
-///   [`NarsTruth::revision`]'s own use of `confidence/(1-confidence)` as a
-///   weight) — the standard NARS evidence discount `w/(w+1)` where `w` is
-///   the token count: more tokens observed in agreement is more evidence,
-///   asymptotically approaching but never reaching 1 (`NarsTruth::new`
-///   itself clamps confidence to `[0, 0.99]`).
+/// - `frequency` — the plain mean of two independent "is this trustworthy"
+///   signals on the 0..=255 scale: OCR mean word confidence
+///   (`pct * 255 / 100`) and FSM coverage (`resolved * 255 / tokens`). A
+///   simple average keeps neither signal dominating.
+/// - `confidence` — the NARS evidence discount `w * 255 / (w + 1)` with `w`
+///   the token count (the same `k = 1` form as
+///   `lance_graph_arm_discovery::arm_to_truth_u8`): more tokens is more
+///   evidence, approaching but never reaching 255.
+///
+/// `mean_word_conf` arrives as the OCR surface's percent value and is
+/// truncated to a whole percent once, here; nothing after that is a float.
+/// `resolved` is clamped to `tokens`.
 #[must_use]
-pub fn sentence_nars_truth(mean_word_conf: f32, coverage: f32, token_count: usize) -> NarsTruth {
-    let freq = ((mean_word_conf / 100.0).clamp(0.0, 1.0) + coverage.clamp(0.0, 1.0)) / 2.0;
-    let w = token_count as f32;
-    let conf = w / (w + 1.0);
-    NarsTruth::new(freq, conf)
+pub fn sentence_truth_u8(mean_word_conf: f32, resolved: usize, tokens: usize) -> (u8, u8) {
+    // A float-to-int `as` saturates and maps NaN to 0, so the clamp to 100
+    // is the only bound needed.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pct = (mean_word_conf as u32).min(100);
+    let ocr = pct * 255 / 100;
+    // No tokens: no coverage. resolved <= tokens keeps the quotient <= 255.
+    let cov = (resolved.min(tokens) * 255)
+        .checked_div(tokens)
+        .map_or(0, |q| u32::try_from(q).unwrap_or(255));
+    let f = u8::try_from((ocr + cov) / 2).unwrap_or(u8::MAX);
+    let c = u8::try_from(tokens.saturating_mul(255) / (tokens + 1)).unwrap_or(u8::MAX);
+    (f, c)
+}
+
+/// An edge carrying only F/C — the sentence-level belief.
+fn truth_edge(f: u8, c: u8) -> CausalEdge64 {
+    let mut e = CausalEdge64(0);
+    e.set_frequency_u8(f);
+    e.set_confidence_u8(c);
+    e
 }
 
 /// A surface form that has BOTH a noun reading and a verb reading in the
@@ -349,21 +380,33 @@ impl SentenceReasoner {
         }
     }
 
-    /// Resolve one [`SpoTriple`]'s vocabulary ranks to lemma text.
-    fn resolve_triple(&self, t: &SpoTriple) -> ResolvedTriple {
+    /// Resolve one [`SpoTriple`]'s vocabulary ranks to lemma text, and stamp
+    /// its edge: the sentence's F/C (`truth`), the Pearl mask, W = `slot`.
+    fn resolve_triple(&self, t: &SpoTriple, truth: CausalEdge64, slot: usize) -> ResolvedTriple {
+        let object = t
+            .has_object()
+            .then(|| self.vocab.word(t.object()).to_string());
+        let mut edge = truth;
+        edge.set_causal_mask(if object.is_some() {
+            CausalMask::SPO
+        } else {
+            CausalMask::SP
+        });
+        let w = u8::try_from(slot)
+            .ok()
+            .filter(|&w| usize::from(w) < MAX_W_SLOTS);
         ResolvedTriple {
             subject: self.vocab.word(t.subject()).to_string(),
             predicate: self.vocab.word(t.predicate()).to_string(),
-            object: t
-                .has_object()
-                .then(|| self.vocab.word(t.object()).to_string()),
+            object,
+            edge: edge.with_w_slot(w.unwrap_or(0)),
         }
     }
 
-    /// Run SPO extraction + [`sentence_nars_truth`] over every assembled
+    /// Run SPO extraction + [`sentence_truth_u8`] over every assembled
     /// sentence, in order. A sentence with zero resolvable tokens (e.g. an
     /// empty or all-OOV line) still produces a [`SentenceBelief`] — with an
-    /// empty `triples` list and `coverage: 0.0` — never silently dropped.
+    /// empty `triples` list and `resolved: 0` — never silently dropped.
     #[must_use]
     pub fn analyze(&self, sentences: Vec<AssembledSentence>) -> Vec<SentenceBelief> {
         sentences
@@ -372,18 +415,22 @@ impl SentenceReasoner {
                 let mut tokens = self.vocab.tokenize(&sentence.text);
                 self.disambiguate(&mut tokens);
                 let result = self.parser.parse_with_coverage(&tokens);
+                let resolved = result.resolved_tokens.len();
+                let (f, c) = sentence_truth_u8(sentence.mean_conf, resolved, tokens.len());
+                let edge = truth_edge(f, c);
                 let triples = result
                     .structure
                     .triples
                     .iter()
-                    .map(|t| self.resolve_triple(t))
+                    .enumerate()
+                    .map(|(i, t)| self.resolve_triple(t, edge, i))
                     .collect();
-                let truth = sentence_nars_truth(sentence.mean_conf, result.coverage, tokens.len());
                 SentenceBelief {
                     sentence,
                     triples,
-                    coverage: result.coverage,
-                    truth,
+                    resolved,
+                    tokens: tokens.len(),
+                    edge,
                 }
             })
             .collect()
@@ -396,49 +443,70 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn sentence_nars_truth_blends_ocr_conf_and_coverage() {
-        let t = sentence_nars_truth(100.0, 1.0, 3);
+    fn sentence_truth_u8_blends_ocr_conf_and_coverage() {
+        // Full OCR confidence and full coverage: both signals 255.
+        assert_eq!(sentence_truth_u8(100.0, 3, 3), (255, 191));
+        // 3 tokens -> c = 3 * 255 / 4 = 191 exactly.
+        assert_eq!(sentence_truth_u8(100.0, 3, 3).1, 191);
+        // 80 % OCR (204) and 1/2 coverage (127): mean 165.
+        assert_eq!(sentence_truth_u8(80.0, 1, 2).0, 165);
+    }
+
+    #[test]
+    fn sentence_truth_u8_confidence_increases_with_more_tokens() {
+        let few = sentence_truth_u8(80.0, 1, 1).1;
+        let many = sentence_truth_u8(80.0, 10, 10).1;
         assert!(
-            (t.frequency - 1.0).abs() < 1e-6,
-            "mean of two 1.0 signals must be 1.0, got {}",
-            t.frequency
+            many > few,
+            "more tokens must mean more evidence: {few} vs {many}"
         );
         assert!(
-            (t.confidence - 0.75).abs() < 1e-6,
-            "3 tokens -> w/(w+1) = 0.75, got {}",
-            t.confidence
+            sentence_truth_u8(80.0, 1000, 1000).1 < 255,
+            "never reaches 255"
         );
     }
 
     #[test]
-    fn sentence_nars_truth_confidence_increases_with_more_tokens() {
-        let few = sentence_nars_truth(80.0, 0.8, 1);
-        let many = sentence_nars_truth(80.0, 0.8, 10);
+    fn sentence_truth_u8_frequency_increases_with_word_conf() {
+        let low = sentence_truth_u8(40.0, 2, 4).0;
+        let high = sentence_truth_u8(95.0, 2, 4).0;
         assert!(
-            many.confidence > few.confidence,
-            "more tokens must mean more evidence: {} vs {}",
-            few.confidence,
-            many.confidence
+            high > low,
+            "higher OCR confidence must raise frequency: {low} vs {high}"
         );
     }
 
     #[test]
-    fn sentence_nars_truth_frequency_increases_with_word_conf() {
-        let low = sentence_nars_truth(40.0, 0.5, 5);
-        let high = sentence_nars_truth(95.0, 0.5, 5);
-        assert!(
-            high.frequency > low.frequency,
-            "higher OCR confidence must raise frequency: {} vs {}",
-            low.frequency,
-            high.frequency
+    fn sentence_truth_u8_is_defined_at_the_edges() {
+        assert_eq!(
+            sentence_truth_u8(0.0, 0, 0),
+            (0, 0),
+            "no tokens: no evidence"
+        );
+        assert_eq!(
+            sentence_truth_u8(f32::NAN, 0, 0),
+            (0, 0),
+            "NaN conf reads as 0"
+        );
+        assert_eq!(
+            sentence_truth_u8(250.0, 9, 3).0,
+            255,
+            "conf and resolved clamp"
+        );
+        assert_eq!(
+            sentence_truth_u8(-5.0, 0, 4).0,
+            0,
+            "negative conf reads as 0"
         );
     }
 
     #[test]
-    fn sentence_nars_truth_zero_tokens_is_defined_not_nan() {
-        let t = sentence_nars_truth(0.0, 0.0, 0);
-        assert_eq!(t.confidence, 0.0, "0/(0+1) = 0, not NaN");
-        assert_eq!(t.frequency, 0.0);
+    fn the_sentence_edge_carries_the_truth_bytes() {
+        let (f, c) = sentence_truth_u8(90.0, 3, 4);
+        let e = truth_edge(f, c);
+        assert_eq!((e.frequency_u8(), e.confidence_u8()), (f, c));
+        assert_eq!(e.w_slot(), 0);
+        assert_eq!(e.epistemic_raw5(), 0, "OCR plus a parse certifies nothing");
     }
 
     /// Sibling-repo path to `deepnsm`'s bundled `word_frequency/` data —
@@ -484,9 +552,14 @@ mod tests {
         assert_eq!(beliefs.len(), 1);
         let belief = &beliefs[0];
         assert!(
-            belief.coverage > 0.0,
+            belief.resolved > 0,
             "a real English sentence over the real COCA vocabulary must resolve \
              SOME tokens, not report zero coverage"
+        );
+        assert_eq!(
+            (belief.edge.frequency_u8(), belief.edge.confidence_u8()),
+            sentence_truth_u8(95.0, belief.resolved, belief.tokens),
+            "the sentence edge carries the computed truth bytes"
         );
         assert!(
             !belief.triples.is_empty(),
@@ -497,6 +570,51 @@ mod tests {
         assert!(
             !triple.subject.is_empty() && !triple.predicate.is_empty(),
             "resolved triple must carry real lemma text, not empty strings: {triple:?}"
+        );
+        for (i, t) in belief.triples.iter().enumerate() {
+            assert_eq!(
+                usize::from(t.edge.w_slot()),
+                i,
+                "W slot is the triple's position"
+            );
+            assert_eq!(t.edge.frequency_u8(), belief.edge.frequency_u8());
+            assert_eq!(t.edge.confidence_u8(), belief.edge.confidence_u8());
+        }
+        assert_eq!(
+            triple.edge.causal_mask(),
+            CausalMask::SPO,
+            "a transitive triple carries the SPO mask"
+        );
+    }
+
+    /// Two triples in one sentence, one intransitive: W slots 0 and 1, and the
+    /// mask follows the object. `v1_coca_d_baseline.rs` pins this sentence's
+    /// triples as `(man,take,-) (man,any,bread)`.
+    #[test]
+    fn each_triple_edge_names_its_slot_and_mask() {
+        let dir = vocab_dir();
+        if !dir.join("word_rank_lookup.csv").exists() {
+            eprintln!("each_triple_edge_names_its_slot_and_mask: skipping — no vocabulary");
+            return;
+        }
+        let reasoner =
+            SentenceReasoner::from_vocab_dir(&dir).expect("load the real deepnsm vocabulary");
+        let beliefs = reasoner.analyze(vec![AssembledSentence {
+            text: "Each man took any bread.".to_string(),
+            bbox: (0, 0, 100, 10),
+            line_indices: vec![0],
+            mean_conf: 90.0,
+        }]);
+        let t = &beliefs[0].triples;
+        assert_eq!(t.len(), 2, "fixture must yield two triples: {t:?}");
+        assert_eq!(t[0].object, None);
+        assert_eq!(
+            (t[0].edge.w_slot(), t[0].edge.causal_mask()),
+            (0, CausalMask::SP)
+        );
+        assert_eq!(
+            (t[1].edge.w_slot(), t[1].edge.causal_mask()),
+            (1, CausalMask::SPO)
         );
     }
 

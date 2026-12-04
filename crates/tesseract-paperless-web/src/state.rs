@@ -63,7 +63,7 @@ pub struct AppState {
     /// Serializes the original and row writes of an upload with the row and
     /// original deletes of a delete, for the same hash (see [`Self::hash_lock`]).
     hash_locks: Box<[Arc<tokio::sync::Mutex<()>>]>,
-    /// Sentence assembly + deepnsm SPO/`NarsTruth` extraction
+    /// Sentence assembly + deepnsm SPO/`CausalEdge64` extraction
     /// (`tesseract_ogar::{sentences,reasoning}`) — `None` when the deepnsm
     /// `word_frequency/` vocabulary is not present at `DEEPNSM_VOCAB_DIR`
     /// (or its build-time fallback), the SAME graceful-degrade shape

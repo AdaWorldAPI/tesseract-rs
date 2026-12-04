@@ -123,7 +123,7 @@ async fn main() {
     // directories above.
     let blob_dir =
         PathBuf::from(std::env::var("BLOB_DIR").unwrap_or_else(|_| "./blobs".to_string()));
-    // deepnsm's `word_frequency/` CSVs — the SPO/`NarsTruth` reasoning
+    // deepnsm's `word_frequency/` CSVs — the SPO/`CausalEdge64` reasoning
     // layer's vocabulary. Same env-var-then-sibling-path convention as
     // `tesseract-ogar/examples/ocr_demo.rs`'s own step 6: the sibling path
     // only resolves at BUILD time (inside a Docker builder stage's /src
