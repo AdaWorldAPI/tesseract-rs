@@ -217,6 +217,11 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Preview" => "Vorschau",
         "Select a document to preview it." => "Wählen Sie ein Dokument für die Vorschau.",
         "Open document" => "Dokument öffnen",
+        "Selected documents" => "Ausgewählte Dokumente",
+        "Remove" => "Entfernen",
+        "Correspondent, document type or tag" => "Korrespondent, Dokumenttyp oder Schlagwort",
+        "Apply to selected" => "Auf Auswahl anwenden",
+        "Select" => "Auswählen",
         // dashboard
         "All in the inbox" => "Alle im Eingang",
         "Upload a document" => "Dokument hochladen",
