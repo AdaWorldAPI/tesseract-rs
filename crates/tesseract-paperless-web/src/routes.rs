@@ -76,7 +76,8 @@ branded!(
     DefinitionsTemplate,
     DashboardTemplate,
     TrashTemplate,
-    ShareLinksTemplate
+    ShareLinksTemplate,
+    WorkflowsTemplate
 );
 
 // Which main-menu entry a page belongs to (`base.html` marks it current).
