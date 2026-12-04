@@ -205,7 +205,10 @@ impl FieldType {
                 let lower = s.to_ascii_lowercase();
                 if !(lower.starts_with("http://") || lower.starts_with("https://")) {
                     Err("a link starts with http:// or https://")
-                } else if s.chars().count() > MAX_URL_CHARS || s.chars().any(char::is_whitespace) {
+                } else if s.chars().count() > MAX_URL_CHARS
+                    || s.chars().any(char::is_whitespace)
+                    || !url_has_host(s)
+                {
                     Err("not a link")
                 } else {
                     Ok(s.to_string())
@@ -322,8 +325,16 @@ pub fn check_template(t: &str) -> Result<(), &'static str> {
     if t.split(['/', '\\']).any(|seg| seg == ".." || seg == ".") {
         return Err("a template must not contain . or .. segments");
     }
+    // A drive prefix (`C:`) would make the rendered path absolute on Windows;
+    // values cannot bring one in, since `path_segment` replaces `:`.
+    if t.contains(':') {
+        return Err("a template must not contain a colon");
+    }
     let mut rest = t;
     while let Some(open) = rest.find('{') {
+        if rest[..open].contains('}') {
+            return Err("a } without {");
+        }
         let after = &rest[open + 1..];
         let close = after.find('}').ok_or("an unclosed {")?;
         if !PATH_PLACEHOLDERS.contains(&&after[..close]) {
@@ -335,6 +346,23 @@ pub fn check_template(t: &str) -> Result<(), &'static str> {
         return Err("a } without {");
     }
     Ok(())
+}
+
+/// `true` when a link that already starts with `http://` or `https://` names
+/// a host: something other than user info and a port before the first `/`,
+/// `?` or `#`.
+fn url_has_host(s: &str) -> bool {
+    let rest = s.split_once("://").map_or("", |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split_once(']')
+            .map_or("", |(h, _)| h.trim_start_matches('['))
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
 }
 
 /// What [`render_storage_path`] fills placeholders from. Empty values render
@@ -372,7 +400,9 @@ fn path_segment(v: &str) -> String {
         })
         .collect();
     let cleaned = cleaned.trim_matches('.').trim();
-    if cleaned.is_empty() {
+    // Trimming can expose a new run of dots (` .. ` -> `..`); a segment made
+    // only of dots would name the directory itself or its parent.
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
         "none".to_string()
     } else {
         cleaned.to_string()
@@ -1018,37 +1048,33 @@ impl MetaStore {
 
     /// Write a snapshot's storage paths, custom fields and their per-document
     /// rows back, under the caller's write lock. Per-document rows of documents
-    /// not in `live_hashes` are skipped, a value its field's type refuses is
-    /// skipped, and ids are kept. With `keep_existing`, a storage path or
-    /// field whose id already exists is left as it is, so a held retry does
-    /// not undo a local rename or retirement.
+    /// not in `live_hashes` are skipped, and ids are kept. A definition is
+    /// skipped when another id already holds its name, and a field is skipped
+    /// when the local field with its id has another type, so a restore never
+    /// leaves local values under a type that refuses them. With
+    /// `keep_existing`, a storage path or field whose id already exists is
+    /// left as it is, so a held retry does not undo a local rename or
+    /// retirement. A path assignment is restored only when its path is stored
+    /// afterwards, and a value only when the field that is stored afterwards
+    /// accepts it unchanged.
     pub(super) async fn import_fields_locked(
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
         keep_existing: bool,
     ) -> Result<(), StoreError> {
-        let (have_paths, have_fields): (HashSet<u32>, HashSet<u32>) = if keep_existing {
-            (
-                self.storage_paths()
-                    .await?
-                    .iter()
-                    .map(|p| p.path_id)
-                    .collect(),
-                self.custom_fields()
-                    .await?
-                    .iter()
-                    .map(|f| f.field_id)
-                    .collect(),
-            )
-        } else {
-            (HashSet::new(), HashSet::new())
-        };
+        let local_paths = self.storage_paths().await?;
+        let local_fields = self.custom_fields().await?;
         let paths: Vec<StoragePathRow> = snapshot
             .storage_paths
             .iter()
             .filter(|p| check_template(&p.template).is_ok())
-            .filter(|p| !have_paths.contains(&p.path_id))
+            .filter(|p| !(keep_existing && local_paths.iter().any(|l| l.path_id == p.path_id)))
+            .filter(|p| {
+                !local_paths
+                    .iter()
+                    .any(|l| l.path_id != p.path_id && l.name == p.name)
+            })
             .cloned()
             .collect();
         if !paths.is_empty() {
@@ -1060,10 +1086,16 @@ impl MetaStore {
             )
             .await?;
         }
+        let stored_paths: HashSet<u32> = local_paths
+            .iter()
+            .chain(&paths)
+            .map(|p| p.path_id)
+            .collect();
         let doc_paths: Vec<DocumentPathRow> = snapshot
             .document_paths
             .iter()
             .filter(|r| live_hashes.contains(&r.content_sha256_hex))
+            .filter(|r| stored_paths.contains(&r.path_id))
             .cloned()
             .collect();
         if !doc_paths.is_empty() {
@@ -1078,7 +1110,17 @@ impl MetaStore {
         let fields: Vec<CustomFieldRow> = snapshot
             .custom_fields
             .iter()
-            .filter(|f| !have_fields.contains(&f.field_id))
+            .filter(
+                |f| match local_fields.iter().find(|l| l.field_id == f.field_id) {
+                    Some(l) => !keep_existing && l.data_type == f.data_type,
+                    None => true,
+                },
+            )
+            .filter(|f| {
+                !local_fields
+                    .iter()
+                    .any(|l| l.field_id != f.field_id && l.name == f.name)
+            })
             .cloned()
             .collect();
         if !fields.is_empty() {
@@ -1090,11 +1132,12 @@ impl MetaStore {
             )
             .await?;
         }
-        let types: std::collections::HashMap<u32, FieldType> = snapshot
-            .custom_fields
+        // The type each field id has once the write above is done.
+        let mut types: std::collections::HashMap<u32, FieldType> = local_fields
             .iter()
             .map(|f| (f.field_id, f.data_type))
             .collect();
+        types.extend(fields.iter().map(|f| (f.field_id, f.data_type)));
         let values: Vec<FieldValueRow> = snapshot
             .field_values
             .iter()
@@ -1468,5 +1511,108 @@ mod tests {
             Some(path.path_id),
             "live doc kept"
         );
+    }
+
+    /// A link needs a host; one with user info, a port or an IPv6 host still
+    /// passes. Disable: drop the `url_has_host` check.
+    #[test]
+    fn a_link_without_a_host_is_refused() {
+        for bad in [
+            "https://",
+            "http:///a",
+            "https://user@/x",
+            "https://:8080/x",
+            "https://[]/",
+        ] {
+            assert!(FieldType::Url.normalize(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "https://example.org/a",
+            "http://u:p@example.org:8080/x?y#z",
+            "https://[::1]:443/",
+        ] {
+            assert_eq!(FieldType::Url.normalize(good).as_deref(), Ok(good));
+        }
+    }
+
+    /// A colon (a Windows drive prefix) and a `}` before a placeholder are
+    /// refused. Disable: drop either check.
+    #[test]
+    fn templates_refuse_colons_and_stray_braces() {
+        for bad in [
+            "C:\\Archive\\{title}",
+            "{title}:\\Archive",
+            "Archive}/{title}",
+        ] {
+            assert!(check_template(bad).is_err(), "{bad}");
+        }
+        assert_eq!(check_template("Archive/{title}"), Ok(()));
+    }
+
+    /// A value that is only dots after trimming renders as `none`.
+    /// Disable: drop the all-dots check.
+    #[test]
+    fn a_dot_only_value_renders_as_none() {
+        let ctx = PathContext {
+            title: Some(". .. .".into()),
+            ..PathContext::default()
+        };
+        assert_eq!(
+            render_storage_path("Archive/{title}/scan", &ctx),
+            "Archive/none/scan"
+        );
+    }
+
+    /// A full import keeps a local field whose type differs (and its values),
+    /// skips a definition whose name another id holds, and restores a path
+    /// assignment only when its path is stored.
+    /// Disable: drop the type check, the name check, or the stored-path filter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_import_does_not_break_local_definitions() {
+        let (_d, s) = fresh().await;
+        let doc = h('a');
+        let local = s
+            .create_custom_field("Nummer", FieldType::Integer, 1)
+            .await
+            .expect("local");
+        s.set_field_value(&doc, local.field_id, Some("17"), 2)
+            .await
+            .expect("value");
+        let other = s
+            .create_storage_path("Ablage", "{title}", 1)
+            .await
+            .expect("path");
+        let mut snap = MetaSnapshot::default();
+        snap.custom_fields.push(CustomFieldRow {
+            data_type: FieldType::Boolean,
+            ..local.clone()
+        });
+        snap.field_values.push(FieldValueRow {
+            content_sha256_hex: doc.clone(),
+            field_id: local.field_id,
+            value: "true".into(),
+            updated_ms: 3,
+        });
+        // Same name as the local path, another id.
+        snap.storage_paths.push(StoragePathRow {
+            path_id: other.path_id + 1,
+            ..other.clone()
+        });
+        snap.document_paths.push(DocumentPathRow {
+            content_sha256_hex: doc.clone(),
+            path_id: other.path_id + 1,
+            assigned_at_unix_ms: 3,
+        });
+        let live: HashSet<String> = [doc.clone()].into_iter().collect();
+        s.import(&snap, &live).await.expect("import");
+        let fields = s.custom_fields().await.expect("fields");
+        assert_eq!(fields, vec![local.clone()]);
+        assert_eq!(
+            s.values_for(&doc).await.expect("values")[0].value,
+            "17",
+            "the local value stays under the local type"
+        );
+        assert_eq!(s.storage_paths().await.expect("paths"), vec![other]);
+        assert_eq!(s.path_of(&doc).await.expect("path"), None);
     }
 }

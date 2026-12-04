@@ -3434,6 +3434,17 @@ async fn document_storage_path(
                 .map_err(|_| fail(StatusCode::BAD_REQUEST, "not a storage path id"))?,
         ),
     };
+    // The page offers a retired path only as the current choice; saving it
+    // unchanged writes nothing (the store refuses new assignments to it).
+    let current = state
+        .store
+        .meta()
+        .path_of(&hash)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    if path_id.is_some() && path_id == current {
+        return Ok(back_to_document(&hash, f.from.as_deref()));
+    }
     state
         .store
         .meta()
@@ -3544,13 +3555,16 @@ async fn attributes_page(
     caller: Option<Extension<Caller>>,
 ) -> Html<String> {
     let scope = scope_of(&state, caller.as_ref());
-    let visible: HashSet<String> = match visible_rows(&state, &scope).await {
-        Ok(rows) => rows.into_iter().map(|r| r.content_sha256_hex).collect(),
-        Err(e) => {
-            eprintln!("attributes: visible rows read failed: {e} (counts show 0)");
-            HashSet::new()
-        }
-    };
+    let (visible, visible_error): (HashSet<String>, Option<String>) =
+        match visible_rows(&state, &scope).await {
+            Ok(rows) => (
+                rows.into_iter().map(|r| r.content_sha256_hex).collect(),
+                None,
+            ),
+            // Counts would read 0, which is not the same as no documents, so
+            // the page says the read failed.
+            Err(e) => (HashSet::new(), Some(format!("archive read failed: {e}"))),
+        };
     let meta = state.store.meta();
     let read = async {
         Ok::<_, tesseract_paperless::store::StoreError>((
@@ -3561,7 +3575,7 @@ async fn attributes_page(
         ))
     };
     let (paths, doc_paths, fields, values, error) = match read.await {
-        Ok((p, d, f, v)) => (p, d, f, v, None),
+        Ok((p, d, f, v)) => (p, d, f, v, visible_error),
         Err(e) => (
             Vec::new(),
             Vec::new(),
