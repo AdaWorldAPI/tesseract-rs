@@ -114,9 +114,9 @@ fn main() {
         );
         for t in &gs.triples {
             println!(
-                "     SPO({}, {}, {:?})  conf(S/P/O)=({:.1}/{:.1}/{:?})  truth=freq:{:.3} conf:{:.3}",
+                "     SPO({}, {}, {:?})  conf(S/P/O)=({:.1}/{:.1}/{:?})  truth=f:{}/255 c:{}/255 w:{}",
                 t.subject, t.predicate, t.object, t.subject_conf, t.predicate_conf, t.object_conf,
-                t.truth.frequency, t.truth.confidence
+                t.edge.frequency_u8(), t.edge.confidence_u8(), t.edge.w_slot()
             );
         }
     }

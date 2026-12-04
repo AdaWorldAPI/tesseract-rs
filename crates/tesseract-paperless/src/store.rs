@@ -160,15 +160,14 @@ pub struct DocumentRow {
     pub doc_ir_json: String,
     /// Milliseconds since the Unix epoch, at ingest time.
     pub ingested_at_unix_ms: i64,
-    /// Sentence-assembled SPO triples + per-sentence [`NarsTruth`] belief,
+    /// Sentence-assembled SPO triples + per-sentence `CausalEdge64` belief,
     /// serialized JSON (an array of objects; shape owned by the writer, not
     /// this crate — see `tesseract-paperless-web::ingest`'s
     /// `spo_beliefs_to_json`). `None` whenever the writer ran without a
     /// loaded reasoner (deepnsm vocabulary absent) — a graceful degrade, not
     /// an error; the archived document and its full text are unaffected
-    /// either way.
-    ///
-    /// [`NarsTruth`]: lance_graph_contract::exploration::NarsTruth
+    /// either way. Rows written before the belief moved to `CausalEdge64`
+    /// carry a float `coverage` and `truth` pair instead of the `f`/`c` bytes.
     pub spo_json: Option<String>,
 }
 

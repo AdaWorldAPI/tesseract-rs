@@ -71,9 +71,8 @@ use deepnsm_v2::lexical::{load_word_forms_csv, LexicalEvidence};
 use deepnsm_v2::vocab::WordId;
 use deepnsm_v2::{Nsm, PaletteVocab};
 
-pub use lance_graph_contract::exploration::NarsTruth;
-
 use tesseract_ogar::correction::{suggest, CorrectionPolicy, Lexicon};
+pub use tesseract_ogar::reasoning::{CausalEdge64, CausalMask, MAX_W_SLOTS};
 use tesseract_ogar::reasoning::{ReasoningError, SentenceReasoner};
 use tesseract_ogar::sentences::{assemble_sentences, AssembledSentence};
 #[cfg(test)]
@@ -116,8 +115,11 @@ pub struct GraphTriple {
     /// `None` only when the triple is intransitive (`object` is also
     /// `None`) — never a missing-but-expected value.
     pub object_conf: Option<f32>,
-    /// This triple's belief, per [`triple_nars_truth`].
-    pub truth: NarsTruth,
+    /// This triple's belief: F/C from [`triple_truth_u8`], the Pearl mask
+    /// (`SPO` transitive, `SP` intransitive) and the triple's position in its
+    /// sentence as the W slot. S/P/O bytes and Epi5 stay 0 — see
+    /// [`tesseract_ogar::reasoning::ResolvedTriple`] for why.
+    pub edge: CausalEdge64,
 }
 
 impl GraphTriple {
@@ -629,7 +631,8 @@ impl GraphEngine {
 
                 let triples: Vec<GraphTriple> = spos
                     .into_iter()
-                    .map(|spo| {
+                    .enumerate()
+                    .map(|(slot, spo)| {
                         let subject = self.nsm.vocab.word(spo.subject).unwrap_or("").to_string();
                         let predicate =
                             self.nsm.vocab.word(spo.predicate).unwrap_or("").to_string();
@@ -652,7 +655,11 @@ impl GraphEngine {
                         if let Some(c) = object_conf {
                             role_confs.push(c);
                         }
-                        let truth = triple_nars_truth(&role_confs, tokens_in_vocab, tokens_total);
+                        let edge = triple_edge(
+                            triple_truth_u8(&role_confs, tokens_in_vocab, tokens_total),
+                            object.is_some(),
+                            slot,
+                        );
 
                         GraphTriple {
                             line_indices: sentence.line_indices.clone(),
@@ -663,7 +670,7 @@ impl GraphEngine {
                             subject_conf,
                             predicate_conf,
                             object_conf,
-                            truth,
+                            edge,
                         }
                     })
                     .collect();
@@ -751,38 +758,57 @@ impl GraphEngine {
     }
 }
 
-/// Maps role-filler OCR confidences to a [`NarsTruth`] belief about one SPO
-/// triple's reliability — the same construction as
-/// `tesseract_ogar::reasoning::sentence_nars_truth`, at TRIPLE (not
-/// sentence) granularity: `frequency` blends mean role confidence with the
-/// sentence's OWN vocabulary coverage (`tokens_in_vocab/tokens_total`);
-/// `confidence` uses `tokens_in_vocab` (not the raw token count) as the
-/// evidence weight — deliberately, since an OOV token is structurally
-/// invisible to the FSM and contributes zero evidence toward any triple it
-/// might otherwise have anchored.
+/// Maps role-filler OCR confidences to the `(frequency, confidence)` bytes
+/// of a [`CausalEdge64`] — the belief about one SPO triple's reliability.
+/// The same construction as `tesseract_ogar::reasoning::sentence_truth_u8`,
+/// at TRIPLE (not sentence) granularity, in integers only:
+///
+/// - `frequency` — the mean of the mean role confidence (`pct * 255 / 100`)
+///   and the sentence's OWN vocabulary coverage
+///   (`tokens_in_vocab * 255 / tokens_total`).
+/// - `confidence` — `w * 255 / (w + 1)` with `w = tokens_in_vocab`, not the
+///   raw token count: an OOV token is structurally invisible to the FSM and
+///   contributes no evidence toward any triple it might have anchored.
+///
+/// Each role confidence arrives as the OCR surface's percent and is
+/// truncated to a whole percent once, here (NaN and negatives read as 0).
 #[must_use]
-pub fn triple_nars_truth(
+pub fn triple_truth_u8(
     role_confs: &[f32],
     tokens_in_vocab: usize,
     tokens_total: usize,
-) -> NarsTruth {
-    let mean_role_conf = if role_confs.is_empty() {
-        0.0
+) -> (u8, u8) {
+    // A float-to-int `as` saturates and maps NaN to 0.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pcts = role_confs.iter().map(|&c| (c as u32).min(100));
+    let n = u32::try_from(role_confs.len()).unwrap_or(u32::MAX);
+    let mean_pct = pcts.sum::<u32>().checked_div(n).unwrap_or(0);
+    let ocr = mean_pct * 255 / 100;
+    // No tokens: no coverage. in_vocab <= total keeps the quotient <= 255.
+    let cov = (tokens_in_vocab.min(tokens_total) * 255)
+        .checked_div(tokens_total)
+        .map_or(0, |q| u32::try_from(q).unwrap_or(255));
+    let f = u8::try_from(u32::midpoint(ocr, cov)).unwrap_or(u8::MAX);
+    let c = u8::try_from(tokens_in_vocab.saturating_mul(255) / (tokens_in_vocab + 1))
+        .unwrap_or(u8::MAX);
+    (f, c)
+}
+
+/// A triple's edge: F/C, the Pearl mask by transitivity, W = `slot` (slots
+/// past [`MAX_W_SLOTS`] keep 0, W being six bits).
+fn triple_edge((f, c): (u8, u8), transitive: bool, slot: usize) -> CausalEdge64 {
+    let mut e = CausalEdge64(0);
+    e.set_frequency_u8(f);
+    e.set_confidence_u8(c);
+    e.set_causal_mask(if transitive {
+        CausalMask::SPO
     } else {
-        role_confs.iter().sum::<f32>() / role_confs.len() as f32
-    };
-    let coverage = if tokens_total == 0 {
-        0.0
-    } else {
-        tokens_in_vocab as f32 / tokens_total as f32
-    };
-    let freq = f32::midpoint(
-        (mean_role_conf / 100.0).clamp(0.0, 1.0),
-        coverage.clamp(0.0, 1.0),
-    );
-    let w = tokens_in_vocab as f32;
-    let conf = w / (w + 1.0);
-    NarsTruth::new(freq, conf)
+        CausalMask::SP
+    });
+    let w = u8::try_from(slot)
+        .ok()
+        .filter(|&w| usize::from(w) < MAX_W_SLOTS);
+    e.with_w_slot(w.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -790,21 +816,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn triple_nars_truth_zero_is_defined_not_nan() {
-        let t = triple_nars_truth(&[], 0, 0);
-        assert_eq!(t.frequency, 0.0);
-        assert_eq!(t.confidence, 0.0);
+    fn triple_truth_u8_is_defined_at_the_edges() {
+        assert_eq!(triple_truth_u8(&[], 0, 0), (0, 0), "no roles, no tokens");
+        assert_eq!(
+            triple_truth_u8(&[f32::NAN, -3.0], 0, 2).0,
+            0,
+            "NaN/negative read as 0"
+        );
+        assert_eq!(
+            triple_truth_u8(&[400.0], 9, 3).0,
+            255,
+            "conf and coverage clamp"
+        );
     }
 
     #[test]
-    fn triple_nars_truth_blends_conf_and_coverage() {
-        let t = triple_nars_truth(&[100.0, 100.0], 4, 4);
-        assert!((t.frequency - 1.0).abs() < 1e-6);
-        assert!(
-            (t.confidence - 0.8).abs() < 1e-6,
-            "4/(4+1)=0.8, got {}",
-            t.confidence
+    fn triple_truth_u8_blends_conf_and_coverage() {
+        // Full role confidence and full coverage; 4 in-vocab tokens -> 4*255/5.
+        assert_eq!(triple_truth_u8(&[100.0, 100.0], 4, 4), (255, 204));
+        // Roles 90 and 70 -> mean 80 % (204); coverage 1/2 (127) -> 165.
+        assert_eq!(triple_truth_u8(&[90.0, 70.0], 1, 2).0, 165);
+        // Confidence counts in-vocab tokens, not all tokens.
+        assert_eq!(triple_truth_u8(&[100.0], 1, 9).1, 127);
+    }
+
+    #[test]
+    fn triple_edge_names_its_slot_and_mask() {
+        let e = triple_edge((200, 100), true, 2);
+        assert_eq!((e.frequency_u8(), e.confidence_u8()), (200, 100));
+        assert_eq!((e.w_slot(), e.causal_mask()), (2, CausalMask::SPO));
+        assert_eq!(triple_edge((0, 0), false, 0).causal_mask(), CausalMask::SP);
+        assert_eq!(
+            triple_edge((0, 0), true, MAX_W_SLOTS).w_slot(),
+            0,
+            "past 63 keeps 0"
         );
+        assert_eq!(e.epistemic_raw5(), 0, "OCR plus a parse certifies nothing");
     }
 
     // ── LOW_CONFIDENCE_THRESHOLD: measured against the real resgrid.pgm
@@ -1264,6 +1311,18 @@ mod tests {
              real triple through v2's actual FSM — zero would mean the \
              tagging/lookup wiring is broken, not that the text is unparseable"
         );
+
+        // Every triple's edge carries its own sentence's truth bytes and its
+        // position as the W slot.
+        for g in &results {
+            for (i, t) in g.triples.iter().enumerate() {
+                let mut confs = vec![t.subject_conf, t.predicate_conf];
+                confs.extend(t.object_conf);
+                let (f, c) = triple_truth_u8(&confs, g.tokens_in_vocab, g.tokens_total);
+                assert_eq!((t.edge.frequency_u8(), t.edge.confidence_u8()), (f, c));
+                assert_eq!(usize::from(t.edge.w_slot()), i);
+            }
+        }
 
         // Anti-vacuity: at least one sentence must show LESS than full
         // vocabulary coverage — proving the OOV accounting is real, not a
