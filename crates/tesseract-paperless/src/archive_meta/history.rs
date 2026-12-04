@@ -214,23 +214,22 @@ impl MetaStore {
         let mut next: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
         let mut rows = Vec::with_capacity(events.len());
         for e in events {
-            let id = match next.get(e.hash) {
-                Some(&n) => n,
-                None => {
-                    let max = self
-                        .history_for(e.hash)
-                        .await?
-                        .into_iter()
-                        .map(|r| r.entry_id)
-                        .max();
-                    let after = match max {
-                        None => 0,
-                        Some(m) => m
-                            .checked_add(1)
-                            .ok_or(StoreError::Malformed("entry_id overflow"))?,
-                    };
-                    after.max(floor)
-                }
+            let id = if let Some(&n) = next.get(e.hash) {
+                n
+            } else {
+                let max = self
+                    .history_for(e.hash)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.entry_id)
+                    .max();
+                let after = match max {
+                    None => 0,
+                    Some(m) => m
+                        .checked_add(1)
+                        .ok_or(StoreError::Malformed("entry_id overflow"))?,
+                };
+                after.max(floor)
             };
             next.insert(e.hash, id + 1);
             rows.push(HistoryRow {
