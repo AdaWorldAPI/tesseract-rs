@@ -1949,7 +1949,13 @@ async fn document_original(
         Ok(v) => v,
         Err(refused) => return refused,
     };
-    let name = download_name(row.filename.as_deref(), &hash);
+    original_response(&row, bytes, &hash)
+}
+
+/// The original as a download, under its own name and a MIME type a browser
+/// will not execute.
+fn original_response(row: &DocumentRow, bytes: Vec<u8>, hash: &str) -> Response {
+    let name = download_name(row.filename.as_deref(), hash);
     (
         [
             (header::CONTENT_TYPE, download_mime(&row.mime).to_string()),
@@ -1975,6 +1981,17 @@ async fn load_original(
     caller: Option<&Extension<Caller>>,
     hash: &str,
 ) -> Result<(DocumentRow, Vec<u8>), Response> {
+    load_original_in(state, &scope_of(state, caller), hash).await
+}
+
+/// [`load_original`] for a given scope. A share link serves with
+/// [`Scope::All`]: the link itself is the permission, and the document must
+/// still be live (a trashed document is not served).
+async fn load_original_in(
+    state: &Arc<AppState>,
+    scope: &Scope,
+    hash: &str,
+) -> Result<(DocumentRow, Vec<u8>), Response> {
     let Some(key) = ContentSha256::from_hex(hash) else {
         return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
     };
@@ -1982,7 +1999,7 @@ async fn load_original(
     // the document whose visibility was checked: a delete and re-upload of the
     // same bytes for another customer cannot slip in between. The lock is
     // released with this function, before any conversion or rendering.
-    let held = lock_visible(state, &scope_of(state, caller), hash, Lifecycle::Live).await?;
+    let held = lock_visible(state, scope, hash, Lifecycle::Live).await?;
     let row = match state.store.get(hash).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "no document with this hash")),
@@ -2342,6 +2359,18 @@ async fn document_archive_pdf(
         Ok(v) => v,
         Err(refused) => return refused,
     };
+    let download = matches!(q.download.as_deref(), Some("1" | "true"));
+    archive_pdf_response(row, bytes, &hash, download).await
+}
+
+/// The searchable archive PDF built from the original and its recognized
+/// words, inline or as a download.
+async fn archive_pdf_response(
+    row: DocumentRow,
+    bytes: Vec<u8>,
+    hash: &str,
+    download: bool,
+) -> Response {
     let ir = match row.doc_ir() {
         Ok(ir) => ir,
         Err(e) => {
@@ -2352,7 +2381,7 @@ async fn document_archive_pdf(
         }
     };
     let pages = ir.pages;
-    let name = download_name(row.filename.as_deref(), &hash);
+    let name = download_name(row.filename.as_deref(), hash);
     let stem = name
         .rsplit_once('.')
         .map(|(s, _)| s)
@@ -2402,11 +2431,7 @@ async fn document_archive_pdf(
         }
     };
 
-    let kind = if matches!(q.download.as_deref(), Some("1" | "true")) {
-        "attachment"
-    } else {
-        "inline"
-    };
+    let kind = if download { "attachment" } else { "inline" };
     (
         [
             (header::CONTENT_TYPE, "application/pdf".to_string()),
