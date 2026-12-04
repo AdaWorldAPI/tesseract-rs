@@ -30,6 +30,7 @@
   header.shell .end { margin-left: auto; }
   nav.topnav-links { gap: .25rem .9rem; flex-basis: 100%; }
   nav.topnav-links a { color: var(--brand-side-fg); text-decoration: none; font-weight: 600; padding: .15rem 0; }
+  nav.topnav-links a.sub { font-weight: 400; }
   form.signout { display: inline; margin: 0; }
   header.shell .tools { display: inline-flex; align-items: center; gap: .75rem; }
   header.shell .tools a { color: inherit; }
@@ -89,6 +90,9 @@
       <a href="/documents"{% if self.nav() == "documents" %} aria-current="page"{% endif %}>{{ self.t("Documents") }}</a>
       <a href="/trash"{% if self.nav() == "trash" %} aria-current="page"{% endif %}>{{ self.t("Trash") }}</a>
       <a href="/views"{% if self.nav() == "views" %} aria-current="page"{% endif %}>{{ self.t("Saved views") }}</a>
+      {% for v in self.sidebar_views() %}
+      <a class="sub" href="{{ v.href }}">{{ v.name }}</a>
+      {% endfor %}
       <a href="/share-links"{% if self.nav() == "share-links" %} aria-current="page"{% endif %}>{{ self.t("Share links") }}</a>
       <a href="/definitions?kind=correspondent"{% if self.nav() == "correspondent" %} aria-current="page"{% endif %}>{{ self.t("Correspondents") }}</a>
       <a href="/definitions?kind=tag"{% if self.nav() == "tag" %} aria-current="page"{% endif %}>{{ self.t("Tags") }}</a>

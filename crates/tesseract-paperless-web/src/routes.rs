@@ -9915,8 +9915,9 @@ mod tests {
     }
 
     /// A view marked for the menu is listed in every page's menu for its
-    /// owner, and an unmarked one is not. Disable: drop the `in_sidebar`
-    /// filter in `sidebar::load`.
+    /// owner, and an unmarked one is not, in both the side menu and the
+    /// compact navigation. Disable: drop the `in_sidebar` filter in
+    /// `sidebar::load`, or the loop in the compact navigation.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_view_marked_for_the_menu_is_in_the_menu() {
         let h = harness().await;
@@ -9941,8 +9942,18 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains(&menu(hidden.view_id)));
+        // The compact navigation, shown instead of the side menu on phones,
+        // carries the same shortcut.
+        let compact = nav_text(&page, "<nav class=\"topnav-links\"");
+        let link = |id: u64| format!("<a class=\"sub\" href=\"/views/{id}\">");
+        assert!(
+            compact.contains(&format!("{}Steuer</a>", link(shown.view_id))),
+            "{compact}"
+        );
+        assert!(!compact.contains(&link(hidden.view_id)));
         let (_, _, page) = send(&h, as_subject(get_req("/documents"), "oidc:bert")).await;
         assert!(!page.contains(&menu(shown.view_id)));
+        assert!(!page.contains(&link(shown.view_id)));
     }
 
     /// A view marked for the dashboard shows the documents opening it would
