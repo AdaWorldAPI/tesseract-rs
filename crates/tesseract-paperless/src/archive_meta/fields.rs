@@ -377,6 +377,16 @@ fn url_has_host(s: &str) -> bool {
             && !host
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace() || "#%/:<>?@[\\]^|".contains(c));
+        // WHATWG reads a host whose last label is numeric as IPv4 and
+        // refuses it unless the address is valid. Only dotted decimal is
+        // accepted here; the rarer short, octal and hex forms are refused
+        // rather than guessed at.
+        let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+        let numeric = !last.is_empty()
+            && (last.bytes().all(|b| b.is_ascii_digit())
+                || last.starts_with("0x")
+                || last.starts_with("0X"));
+        let ok = ok && (!numeric || host.parse::<std::net::Ipv4Addr>().is_ok());
         (ok, port)
     };
     host_ok
@@ -1597,6 +1607,10 @@ mod tests {
             "https://example.org:invalid/a",
             "https://example.org:65536/",
             "https://example.org:+80/",
+            "https://999.999.999.999/",
+            "https://256.1.1.1/",
+            "https://example.123/",
+            "https://0x7f.1/",
         ] {
             assert!(FieldType::Url.normalize(bad).is_err(), "{bad}");
         }
@@ -1608,6 +1622,8 @@ mod tests {
             "https://example.org:/a",
             "https://example.org:65535/",
             "https://[2001:db8::1]/",
+            "https://127.0.0.1:8080/",
+            "https://123.example.org/",
         ] {
             assert_eq!(FieldType::Url.normalize(good).as_deref(), Ok(good));
         }
