@@ -412,6 +412,19 @@ fn hash_form_ok(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The storage paths and custom fields of a snapshot that an import did not
+/// write (invalid template, name taken, or another type under the id). A
+/// restore that holds documents keeps this list for its retries
+/// ([`MetaStore::import_held`]): the retry cannot tell from the store alone
+/// whether a local definition under such an id is the snapshot's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportRejections {
+    /// Rejected storage path ids.
+    pub storage_paths: Vec<u32>,
+    /// Rejected custom field ids.
+    pub custom_fields: Vec<u32>,
+}
+
 /// Every metadata row at one moment: what the S3 copy keeps and a restore
 /// writes back ([`MetaStore::export`], [`MetaStore::import`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2314,7 +2327,9 @@ impl MetaStore {
     /// Write a snapshot back, keeping every definition id. Assignments and
     /// reviews whose document is not in `live_hashes` are dropped, as
     /// [`Self::reconcile`] would drop them. Upserts, so importing the same
-    /// snapshot twice changes nothing.
+    /// snapshot twice changes nothing. Returns the storage paths and fields
+    /// that were not written; a restore that holds documents passes them to
+    /// [`Self::import_held`].
     ///
     /// # Errors
     /// [`StoreError::Db`] on a write failure.
@@ -2322,8 +2337,8 @@ impl MetaStore {
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-    ) -> Result<(), StoreError> {
-        self.import_inner(snapshot, live_hashes, true).await
+    ) -> Result<ImportRejections, StoreError> {
+        self.import_inner(snapshot, live_hashes, None).await
     }
 
     /// [`Self::import`] for a retry of held documents (a restore over a live
@@ -2331,6 +2346,9 @@ impl MetaStore {
     /// views belong to no document, so the live-hash filter cannot keep a
     /// retry from writing them; the retry imports the old snapshot again, and
     /// a view deleted locally since the first restore would come back.
+    /// `first` is what the first restore's [`Self::import`] rejected: those
+    /// storage paths and fields stay rejected, and their rows are not restored
+    /// onto a local definition that holds the id.
     ///
     /// # Errors
     /// As [`Self::import`].
@@ -2338,16 +2356,18 @@ impl MetaStore {
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-    ) -> Result<(), StoreError> {
-        self.import_inner(snapshot, live_hashes, false).await
+        first: &ImportRejections,
+    ) -> Result<ImportRejections, StoreError> {
+        self.import_inner(snapshot, live_hashes, Some(first)).await
     }
 
     async fn import_inner(
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-        saved_views: bool,
-    ) -> Result<(), StoreError> {
+        held: Option<&ImportRejections>,
+    ) -> Result<ImportRejections, StoreError> {
+        let saved_views = held.is_none();
         let _write = self.writes.lock().await;
         for d in &snapshot.definitions {
             self.upsert_definition(d).await?;
@@ -2425,8 +2445,7 @@ impl MetaStore {
         // A held retry (no saved views) keeps the live storage path and field
         // definitions: they belong to no document, and the old snapshot would
         // undo local renames and retirements.
-        self.import_fields_locked(snapshot, live_hashes, !saved_views)
-            .await
+        self.import_fields_locked(snapshot, live_hashes, held).await
     }
 }
 

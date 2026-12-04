@@ -33,8 +33,8 @@
 
 use super::{
     col, collect, day_shape_ok, delete_hashes, sql_quote, typed, upsert, Arc, BooleanArray,
-    DataType, Field, HashSet, Int64Array, MetaError, MetaSnapshot, MetaStore, RecordBatch, Schema,
-    SchemaRef, StoreError, StringArray, UInt32Array,
+    DataType, Field, HashSet, ImportRejections, Int64Array, MetaError, MetaSnapshot, MetaStore,
+    RecordBatch, Schema, SchemaRef, StoreError, StringArray, UInt32Array,
 };
 
 /// `'a', 'b'` for an SQL `IN (...)` list of hashes, each quoted.
@@ -1082,8 +1082,8 @@ impl MetaStore {
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-        keep_existing: bool,
-    ) -> Result<(), StoreError> {
+        held: Option<&ImportRejections>,
+    ) -> Result<Vec<u32>, StoreError> {
         let local_paths = self.storage_paths().await?;
 
         // Decide each snapshot path once. Rows that point at a path are
@@ -1092,17 +1092,26 @@ impl MetaStore {
         let mut paths: Vec<StoragePathRow> = Vec::new();
         let mut path_ok: HashSet<u32> = HashSet::new();
         let mut path_names: HashSet<String> = HashSet::new();
+        let mut rejected: Vec<u32> = Vec::new();
         for p in &snapshot.storage_paths {
-            if check_template(&p.template).is_err() || path_ok.contains(&p.path_id) {
+            if path_ok.contains(&p.path_id) {
+                continue;
+            }
+            if check_template(&p.template).is_err()
+                || held.is_some_and(|h| h.storage_paths.contains(&p.path_id))
+            {
+                rejected.push(p.path_id);
                 continue;
             }
             let local = local_paths.iter().find(|l| l.path_id == p.path_id);
-            if let (true, Some(l)) = (keep_existing, local) {
+            if let (Some(_), Some(l)) = (held, local) {
                 // The local path is kept. Its rows are restored only when it
                 // is the same definition (same creation time, possibly edited
                 // since); another path created later under this id is not.
                 if l.created_ms == p.created_ms {
                     path_ok.insert(p.path_id);
+                } else {
+                    rejected.push(p.path_id);
                 }
                 continue;
             }
@@ -1111,6 +1120,7 @@ impl MetaStore {
                     .iter()
                     .any(|l| l.path_id != p.path_id && l.name == p.name);
             if name_taken {
+                rejected.push(p.path_id);
                 continue;
             }
             path_names.insert(p.name.clone());
@@ -1142,7 +1152,10 @@ impl MetaStore {
             )
             .await?;
         }
-        Ok(())
+        rejected.sort_unstable();
+        rejected.dedup();
+        rejected.retain(|id| !path_ok.contains(id));
+        Ok(rejected)
     }
 
     /// Write a snapshot's storage paths, custom fields and their per-document
@@ -1150,23 +1163,27 @@ impl MetaStore {
     /// not in `live_hashes` are skipped, and ids are kept. A definition is
     /// skipped when another id already holds its name, and a field is skipped
     /// when the local field with its id has another type, so a restore never
-    /// leaves local values under a type that refuses them. With
-    /// `keep_existing`, a storage path or field whose id already exists is
-    /// left as it is, so a held retry does not undo a local rename or
-    /// retirement. A snapshot definition is rejected when its template is
-    /// invalid, its name is taken (locally or by an earlier snapshot
-    /// definition), or, for a field, its id has another type locally. Path
-    /// assignments and field values are restored only for definitions that
-    /// were written or kept, and a value only when its field's type accepts
-    /// it unchanged.
+    /// leaves local values under a type that refuses them. On a held retry
+    /// (`held` is the first import's rejections), a storage path or field
+    /// whose id already exists is left as it is, so the retry does not undo a
+    /// local rename or retirement; it keeps its rows only when the first
+    /// import did not reject that id and its creation time is the snapshot's.
+    /// A snapshot definition is rejected when its template is invalid, its
+    /// name is taken (locally or by an earlier snapshot definition), or, for
+    /// a field, its id has another type locally. Path assignments and field
+    /// values are restored only for definitions that were written or kept,
+    /// and a value only when its field's type accepts it unchanged. Returns
+    /// the rejected ids.
     pub(super) async fn import_fields_locked(
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-        keep_existing: bool,
-    ) -> Result<(), StoreError> {
-        self.import_paths_locked(snapshot, live_hashes, keep_existing)
+        held: Option<&ImportRejections>,
+    ) -> Result<ImportRejections, StoreError> {
+        let storage_paths = self
+            .import_paths_locked(snapshot, live_hashes, held)
             .await?;
+        let mut rejected: Vec<u32> = Vec::new();
         let local_fields = self.custom_fields().await?;
 
         // The same for fields. A field whose local definition under the same
@@ -1179,15 +1196,22 @@ impl MetaStore {
             if types.contains_key(&f.field_id) {
                 continue;
             }
+            if held.is_some_and(|h| h.custom_fields.contains(&f.field_id)) {
+                rejected.push(f.field_id);
+                continue;
+            }
             if let Some(l) = local_fields.iter().find(|l| l.field_id == f.field_id) {
                 if l.data_type != f.data_type {
+                    rejected.push(f.field_id);
                     continue;
                 }
-                if keep_existing {
+                if held.is_some() {
                     // As for paths: values follow the local field only when it
                     // is the same definition, not a later one with this id.
                     if l.created_ms == f.created_ms {
                         types.insert(f.field_id, l.data_type);
+                    } else {
+                        rejected.push(f.field_id);
                     }
                     continue;
                 }
@@ -1197,6 +1221,7 @@ impl MetaStore {
                     .iter()
                     .any(|l| l.field_id != f.field_id && l.name == f.name);
             if name_taken {
+                rejected.push(f.field_id);
                 continue;
             }
             field_names.insert(f.name.clone());
@@ -1232,7 +1257,13 @@ impl MetaStore {
             )
             .await?;
         }
-        Ok(())
+        rejected.sort_unstable();
+        rejected.dedup();
+        rejected.retain(|id| !types.contains_key(id));
+        Ok(ImportRejections {
+            storage_paths,
+            custom_fields: rejected,
+        })
     }
 
     /// Delete the per-document path and value rows of documents not in
@@ -1505,7 +1536,7 @@ mod tests {
     /// A held retry keeps the live definitions: a field renamed and a path
     /// retired after the first restore stay that way, while the retried
     /// document's rows come back, and definitions missing locally are still
-    /// written. Disable: pass `false` for `keep_existing` in `import_inner`.
+    /// written. Disable: pass `None` for `held` in `import_inner`.
     #[tokio::test(flavor = "multi_thread")]
     async fn held_retry_keeps_local_definition_edits() {
         let (_a, s) = fresh().await;
@@ -1531,7 +1562,9 @@ mod tests {
         s.retire_storage_path(p.path_id).await.expect("retire");
         s.forget_document(&doc).await.expect("forget");
         let live: HashSet<String> = std::iter::once(doc.clone()).collect();
-        s.import_held(&snap, &live).await.expect("held");
+        s.import_held(&snap, &live, &ImportRejections::default())
+            .await
+            .expect("held");
         let fields = s.custom_fields().await.expect("fields");
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].name, "Kunde");
@@ -1542,7 +1575,10 @@ mod tests {
         assert_eq!(s.values_for(&doc).await.expect("for").len(), 1);
         // A definition missing locally is still restored.
         let (_b, empty) = fresh().await;
-        empty.import_held(&snap, &live).await.expect("held");
+        empty
+            .import_held(&snap, &live, &ImportRejections::default())
+            .await
+            .expect("held");
         assert_eq!(
             empty.custom_fields().await.expect("fields")[0].name,
             "Kundennummer"
@@ -1755,7 +1791,9 @@ mod tests {
             assigned_at_unix_ms: 3,
         });
         let live: HashSet<String> = [doc.clone()].into_iter().collect();
-        s.import_held(&snap, &live).await.expect("held");
+        s.import_held(&snap, &live, &ImportRejections::default())
+            .await
+            .expect("held");
         assert_eq!(s.values_for(&doc).await.expect("values")[0].value, "keep");
         assert_eq!(s.path_of(&doc).await.expect("path"), None);
         assert_eq!(s.custom_fields().await.expect("fields"), vec![note]);
@@ -1830,7 +1868,10 @@ mod tests {
             value: "x".into(),
             updated_ms: 3,
         });
-        other.import_held(&moved, &live).await.expect("held");
+        other
+            .import_held(&moved, &live, &ImportRejections::default())
+            .await
+            .expect("held");
         assert_eq!(other.path_of(&doc).await.expect("path"), None);
         assert_eq!(other.values_for(&doc).await.expect("values"), Vec::new());
         assert_eq!(
@@ -1841,5 +1882,76 @@ mod tests {
             other.custom_fields().await.expect("fields"),
             vec![local_field]
         );
+    }
+
+    /// The case `created_ms` cannot settle: local id 0 "Other" and id 1
+    /// "Review", snapshot id 0 "Review" created at the same time as "Other".
+    /// The first import rejects snapshot id 0 (its name is taken) and reports
+    /// it; the held retry, given that report, restores neither the
+    /// assignment nor the value onto "Other". The same for a field of the
+    /// same type. Disable: ignore `held`'s ids in `import_fields_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_retry_keeps_the_first_imports_rejections() {
+        let doc = h('a');
+        let live: HashSet<String> = [doc.clone()].into_iter().collect();
+        let (_d, s) = fresh().await;
+        let other = s
+            .create_storage_path("Other", "{title}", 1)
+            .await
+            .expect("path");
+        s.create_storage_path("Review", "{title}", 2)
+            .await
+            .expect("path");
+        let andere = s
+            .create_custom_field("Andere", FieldType::Text, 1)
+            .await
+            .expect("field");
+        s.create_custom_field("Notiz", FieldType::Text, 2)
+            .await
+            .expect("field");
+        let mut snap = MetaSnapshot::default();
+        snap.storage_paths.push(StoragePathRow {
+            name: "Review".into(),
+            ..other.clone()
+        });
+        snap.document_paths.push(DocumentPathRow {
+            content_sha256_hex: doc.clone(),
+            path_id: other.path_id,
+            assigned_at_unix_ms: 3,
+        });
+        snap.custom_fields.push(CustomFieldRow {
+            name: "Notiz".into(),
+            ..andere.clone()
+        });
+        snap.field_values.push(FieldValueRow {
+            content_sha256_hex: doc.clone(),
+            field_id: andere.field_id,
+            value: "x".into(),
+            updated_ms: 3,
+        });
+        // The document is held, so the first import writes no rows for it.
+        let first = s.import(&snap, &HashSet::new()).await.expect("import");
+        assert_eq!(
+            first,
+            ImportRejections {
+                storage_paths: vec![other.path_id],
+                custom_fields: vec![andere.field_id],
+            }
+        );
+        s.import_held(&snap, &live, &first).await.expect("held");
+        assert_eq!(s.path_of(&doc).await.expect("path"), None);
+        assert_eq!(s.values_for(&doc).await.expect("values"), Vec::new());
+        // Without the report the retry has only the creation time to go on,
+        // and it matches: this is the case the report exists for.
+        let (_e, t) = fresh().await;
+        let other_t = t
+            .create_storage_path("Other", "{title}", 1)
+            .await
+            .expect("path");
+        assert_eq!(other_t.path_id, other.path_id);
+        t.import_held(&snap, &live, &ImportRejections::default())
+            .await
+            .expect("held");
+        assert_eq!(t.path_of(&doc).await.expect("path"), Some(other.path_id));
     }
 }

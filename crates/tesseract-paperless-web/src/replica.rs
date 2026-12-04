@@ -19,8 +19,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
     AssignmentRow, CustomFieldRow, DefinitionRow, DetailsRow, DocumentPathRow, FieldType,
-    FieldValueRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow, SavedViewRow, ShareFileVersion,
-    ShareLinkRow, Source, StoragePathRow, TrashRow,
+    FieldValueRow, ImportRejections, MetaKind, MetaSnapshot, NoteRow, ReviewRow, SavedViewRow,
+    ShareFileVersion, ShareLinkRow, Source, StoragePathRow, TrashRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -63,6 +63,36 @@ pub const SNAPSHOT_HOLD: &str = ".snapshot-hold";
 /// resumed retry still imports metadata for documents it wrote before the
 /// interruption. Retries run at start-up, before the server accepts uploads.
 pub const RETRY_RESTORED: &str = ".retry-restored";
+
+/// The storage paths and custom fields the first restore's metadata import
+/// rejected, kept beside the [`SNAPSHOT_HOLD`] for its retries: one
+/// `path <id>` or `field <id>` per line. A retry cannot tell from the local
+/// store whether a definition under such an id is the snapshot's own, so
+/// without this list it could restore a held document's assignment onto
+/// another path. Written by the first restore, read by every retry, removed
+/// with the hold.
+pub const HOLD_REJECTED: &str = ".snapshot-hold-rejected";
+
+fn rejections_text(r: &ImportRejections) -> String {
+    let paths = r.storage_paths.iter().map(|id| format!("path {id}\n"));
+    let fields = r.custom_fields.iter().map(|id| format!("field {id}\n"));
+    paths.chain(fields).collect()
+}
+
+fn parse_rejections(text: &str) -> Result<ImportRejections, ReplicaError> {
+    let mut r = ImportRejections::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let bad = || ReplicaError::Invalid(format!("{HOLD_REJECTED}: {line:?}"));
+        let (kind, id) = line.split_once(' ').ok_or_else(bad)?;
+        let id: u32 = id.trim().parse().map_err(|_| bad())?;
+        match kind {
+            "path" => r.storage_paths.push(id),
+            "field" => r.custom_fields.push(id),
+            _ => return Err(bad()),
+        }
+    }
+    Ok(r)
+}
 
 /// Marker contents: which kind of restore is running.
 const MARKER_FIRST: &[u8] = b"restore in progress\n";
@@ -1050,6 +1080,13 @@ pub async fn restore(
     let held: HashSet<String> = std::fs::read_to_string(blobs.root().join(SNAPSHOT_HOLD))
         .map(|t| t.lines().map(str::to_string).collect())
         .unwrap_or_default();
+    let rejected_path = blobs.root().join(HOLD_REJECTED);
+    let first_rejections = match std::fs::read_to_string(&rejected_path) {
+        Ok(t) => parse_rejections(&t)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ImportRejections::default(),
+        Err(e) => return Err(local(e)),
+    };
+    let mut rejections = ImportRejections::default();
     // A pin belongs to the restore its marker announces. A pin without a
     // marker is left over from a restore that finished (marker removed, pin
     // not yet), so a new restore drops it and reads the current snapshot.
@@ -1193,11 +1230,11 @@ pub async fn restore(
             // views: those belong to no document, and a view deleted locally
             // since the first restore must not come back.
             if fresh {
-                store.meta().import(&snapshot, &live).await.map_err(local)?;
+                rejections = store.meta().import(&snapshot, &live).await.map_err(local)?;
             } else {
                 store
                     .meta()
-                    .import_held(&snapshot, &live)
+                    .import_held(&snapshot, &live, &first_rejections)
                     .await
                     .map_err(local)?;
             }
@@ -1210,10 +1247,16 @@ pub async fn restore(
     let hold = blobs.root().join(SNAPSHOT_HOLD);
     if skipped_hashes.is_empty() {
         remove_if_present(&hold)?;
+        remove_if_present(&rejected_path)?;
     } else {
         let mut list: Vec<&String> = skipped_hashes.iter().collect();
         list.sort();
         let body: String = list.iter().map(|h| format!("{h}\n")).collect();
+        // The rejections go first: a hold must never exist without the list
+        // its retries rely on. A retry keeps the first restore's list.
+        if fresh {
+            std::fs::write(&rejected_path, rejections_text(&rejections)).map_err(local)?;
+        }
         std::fs::write(&hold, body).map_err(local)?;
     }
     // The retry's list of written documents goes before the marker: once the
@@ -2208,5 +2251,22 @@ mod tests {
         old.as_object_mut().expect("object").remove("trash");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").trash.is_empty());
+    }
+
+    /// The hold's rejection list reads back what was written, and a line it
+    /// cannot read is an error, not an empty list (an empty list would let a
+    /// retry restore rows onto another definition). Disable: map a bad line
+    /// to an empty list.
+    #[test]
+    fn hold_rejections_round_trip_and_refuse_bad_lines() {
+        let r = ImportRejections {
+            storage_paths: vec![0, 4],
+            custom_fields: vec![2],
+        };
+        assert_eq!(parse_rejections(&rejections_text(&r)).ok(), Some(r));
+        assert_eq!(parse_rejections("").ok(), Some(ImportRejections::default()));
+        for bad in ["path", "path x", "view 1", "path -1"] {
+            assert!(parse_rejections(bad).is_err(), "{bad}");
+        }
     }
 }
