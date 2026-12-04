@@ -217,6 +217,18 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Preview" => "Vorschau",
         "Select a document to preview it." => "Wählen Sie ein Dokument für die Vorschau.",
         "Open document" => "Dokument öffnen",
+        "Tasks" => "Aufgaben",
+        "This page refreshes while the upload is processed and opens the document when it is done." => {
+            "Diese Seite aktualisiert sich, solange der Upload verarbeitet wird, und öffnet das Dokument, sobald es fertig ist."
+        }
+        "No uploads yet." => "Noch keine Uploads.",
+        "Dismiss finished tasks" => "Erledigte Aufgaben entfernen",
+        "Started" => "Gestartet",
+        "Processing…" => "Wird verarbeitet …",
+        "Archived" => "Archiviert",
+        "Already in the archive" => "Bereits im Archiv",
+        "Failed" => "Fehlgeschlagen",
+        "Dismiss" => "Entfernen",
         "Selected documents" => "Ausgewählte Dokumente",
         "Remove" => "Entfernen",
         "Correspondent, document type or tag" => "Korrespondent, Dokumenttyp oder Schlagwort",
