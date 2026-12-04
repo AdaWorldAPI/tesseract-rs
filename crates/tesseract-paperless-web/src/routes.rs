@@ -20,9 +20,9 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, NewWorkflow, SavedViewRow,
-    ShareFileVersion, ShareLinkRow, Source, WorkflowAction, MAX_TITLE_CHARS,
-    MAX_WORKFLOW_MATCH_ALGORITHM,
+    AssignmentRow, DefinitionRow, DetailsRow, HistoryAction, HistoryEvent, HistoryRow, MetaError,
+    MetaKind, NewWorkflow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, WorkflowAction,
+    MAX_TITLE_CHARS, MAX_WORKFLOW_MATCH_ALGORITHM,
 };
 use tesseract_paperless::auto_match::{certification, expectation_percent, Cue};
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
@@ -63,6 +63,11 @@ macro_rules! branded {
             fn t(&self, en: &'static str) -> &'static str {
                 crate::i18n::t(en)
             }
+            /// The caller's saved views marked for the main menu
+            /// ([`crate::sidebar`]).
+            fn sidebar_views(&self) -> Vec<crate::sidebar::SidebarView> {
+                crate::sidebar::current()
+            }
             /// The request's interface language, for `<html lang>`.
             fn lang(&self) -> &'static str {
                 crate::i18n::current().code()
@@ -77,6 +82,7 @@ branded!(
     DefinitionsTemplate,
     DashboardTemplate,
     TrashTemplate,
+    ViewsTemplate,
     TasksTemplate,
     ShareLinksTemplate,
     WorkflowsTemplate
@@ -115,6 +121,11 @@ impl DashboardTemplate {
 impl TrashTemplate {
     fn nav(&self) -> &'static str {
         "trash"
+    }
+}
+impl ViewsTemplate {
+    fn nav(&self) -> &'static str {
+        "views"
     }
 }
 impl TasksTemplate {
@@ -183,8 +194,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/share-links", get(share_links_page))
         .route("/share/:slug", get(share_download))
         .route("/asn/:n", get(asn_redirect))
-        .route("/views", post(view_save))
-        .route("/views/:id", get(view_open))
+        .route("/views", get(views_page).post(view_save))
+        .route("/views/:id", get(view_open).post(view_update))
         .route("/views/:id/delete", post(view_delete))
         .route(
             "/api/v1/customers/:code/documents",
@@ -207,6 +218,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(crate::glass::WALLPAPER_ROUTE, get(crate::glass::wallpaper))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .layer(RequestBodyLimitLayer::new(MAX_UPLOAD))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::sidebar::load,
+        ))
         .layer(axum::middleware::from_fn(crate::i18n::negotiate))
         .with_state(state)
 }
@@ -547,6 +562,7 @@ async fn upload(
     let st = state.clone();
     let customer = uploaded.customer;
     let lang = uploaded.lang;
+    let filename_for_history = filename.clone();
     tokio::spawn(async move {
         let result = ingest_for_customer(
             &st,
@@ -558,6 +574,19 @@ async fn upload(
             lang,
         )
         .await;
+        if let Ok(IngestOutcome::Stored { hash_hex, .. }) = &result {
+            record(
+                &st,
+                caller.as_ref(),
+                hash_hex,
+                HistoryAction::Created,
+                filename_for_history.as_deref().unwrap_or(""),
+            )
+            .await;
+            // Ingest scheduled its snapshot before this event was written,
+            // so schedule another that carries it.
+            st.replicate_metadata();
+        }
         let status = task_status(result);
         st.tasks.finish(id, status, now_unix_ms());
     });
@@ -1438,72 +1467,9 @@ async fn documents(
         }
         Err(e) => eprintln!("documents: saved views read failed: {e}"),
     }
-    let assignments = if filter.needs_assignments() {
-        match state.store.meta().all_assignments().await {
-            Ok(a) => a,
-            Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
-        }
-    } else {
-        Vec::new()
-    };
-    // The whole table is read and the scope applied before anything is cut, so
-    // a scoped caller's list and count are exactly their own documents.
-    let mut rows = match visible_rows(&state, &scope).await {
+    let (selected, hits) = match select_listed(&state, &scope, &query, &filter).await {
         Ok(r) => r,
-        Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
-    };
-    // One read of the details table for the whole page, never one per row.
-    // Display only, as in the inbox: a failed read leaves the filenames in
-    // place rather than failing the list.
-    match state.store.meta().all_details().await {
-        Ok(details) => overlay_titles(&mut rows, &details),
-        Err(e) => eprintln!("documents: details read failed: {e} (filenames shown)"),
-    }
-
-    let mut hits = None;
-    let selected = if query.trim().is_empty() {
-        select_documents(rows, &assignments, &filter)
-    } else {
-        // Ranked full-text search (BM25 + snippet generation) is CPU/disk work,
-        // dispatched off the async runtime the same way OCR and the
-        // search-index write are. Every match is taken: the filters and the
-        // paging come after, so a hit they would keep is never cut before them.
-        let st = state.clone();
-        let q_for_search = query.clone();
-        let results =
-            match tokio::task::spawn_blocking(move || st.search.search_every_match(&q_for_search))
-                .await
-            {
-                Ok(Ok(results)) => results,
-                Ok(Err(e)) => return documents_error(query, view, format!("search failed: {e}")),
-                Err(e) => return documents_error(query, view, format!("search task failed: {e}")),
-            };
-        // Each hit is joined back to its archive row for the metadata the
-        // index does not carry. A hit with no row is another customer's
-        // document (dropped by the scope above) or, for a caller who sees
-        // everything, a stale index entry -- see `ingest.rs`'s doc comment on
-        // the store/index consistency gap.
-        let mut by_hash: HashMap<String, DocumentRow> = rows
-            .into_iter()
-            .map(|r| (r.content_sha256_hex.clone(), r))
-            .collect();
-        let mut ordered = Vec::with_capacity(results.hits.len());
-        for hit in &results.hits {
-            match by_hash.remove(&hit.hash_hex) {
-                Some(row) => ordered.push(row),
-                None if scope == Scope::All => eprintln!(
-                    "search hit {} has no matching archive row (index/archive drift)",
-                    hit.hash_hex
-                ),
-                None => {}
-            }
-        }
-        let mut ordered = filter_documents(ordered, &assignments, &filter);
-        if let Some(order) = filter.sort {
-            sort_documents(&mut ordered, order);
-        }
-        hits = Some(results);
-        ordered
+        Err(e) => return documents_error(query, view, e),
     };
 
     let total = selected.len();
@@ -1561,6 +1527,90 @@ async fn documents(
         error: problem,
         filters: view,
     })
+}
+
+/// The documents a list query shows the caller, in list order: the caller's
+/// visible rows (titles overlaid), narrowed by `filter` and, with a search
+/// text, by the full-text index in rank order. The document list and the
+/// dashboard's saved-view widgets both use this, so a widget shows exactly
+/// what opening the view shows. The hits are returned for the snippets.
+async fn select_listed(
+    state: &Arc<AppState>,
+    scope: &Scope,
+    query: &str,
+    filter: &ListFilter,
+) -> Result<
+    (
+        Vec<DocumentRow>,
+        Option<tesseract_paperless::search::SearchResults>,
+    ),
+    String,
+> {
+    let assignments = if filter.needs_assignments() {
+        state
+            .store
+            .meta()
+            .all_assignments()
+            .await
+            .map_err(|e| format!("archive read failed: {e}"))?
+    } else {
+        Vec::new()
+    };
+    // The whole table is read and the scope applied before anything is cut, so
+    // a scoped caller's list and count are exactly their own documents.
+    let mut rows = visible_rows(state, scope)
+        .await
+        .map_err(|e| format!("archive read failed: {e}"))?;
+    // One read of the details table for the whole page, never one per row.
+    // Display only, as in the inbox: a failed read leaves the filenames in
+    // place rather than failing the list.
+    match state.store.meta().all_details().await {
+        Ok(details) => overlay_titles(&mut rows, &details),
+        Err(e) => eprintln!("documents: details read failed: {e} (filenames shown)"),
+    }
+    if query.trim().is_empty() {
+        return Ok((select_documents(rows, &assignments, filter), None));
+    }
+    // Ranked full-text search (BM25 + snippet generation) is CPU/disk work,
+    // dispatched off the async runtime the same way OCR and the search-index
+    // write are. Every match is taken: the filters and the paging come after,
+    // so a hit they would keep is never cut before them.
+    let st = state.clone();
+    let q_for_search = query.to_string();
+    let results = match tokio::task::spawn_blocking(move || {
+        st.search.search_every_match(&q_for_search)
+    })
+    .await
+    {
+        Ok(Ok(results)) => results,
+        Ok(Err(e)) => return Err(format!("search failed: {e}")),
+        Err(e) => return Err(format!("search task failed: {e}")),
+    };
+    // Each hit is joined back to its archive row for the metadata the index
+    // does not carry. A hit with no row is another customer's document
+    // (dropped by the scope above) or, for a caller who sees everything, a
+    // stale index entry -- see `ingest.rs`'s doc comment on the store/index
+    // consistency gap.
+    let mut by_hash: HashMap<String, DocumentRow> = rows
+        .into_iter()
+        .map(|r| (r.content_sha256_hex.clone(), r))
+        .collect();
+    let mut ordered = Vec::with_capacity(results.hits.len());
+    for hit in &results.hits {
+        match by_hash.remove(&hit.hash_hex) {
+            Some(row) => ordered.push(row),
+            None if *scope == Scope::All => eprintln!(
+                "search hit {} has no matching archive row (index/archive drift)",
+                hit.hash_hex
+            ),
+            None => {}
+        }
+    }
+    let mut ordered = filter_documents(ordered, &assignments, filter);
+    if let Some(order) = filter.sort {
+        sort_documents(&mut ordered, order);
+    }
+    Ok((ordered, Some(results)))
 }
 
 /// One region, flattened for display — the detail page shows a document as a
@@ -1711,6 +1761,8 @@ struct DocumentDetailTemplate {
     customer_choices: Option<Vec<String>>,
     /// The document's notes, newest first (paperless-ngx's order).
     notes: Vec<NoteView>,
+    /// What was done to the document, newest first.
+    history: Vec<HistoryView>,
     /// The document's share links, oldest first.
     share_links: Vec<ShareLinkView>,
     /// The next newer and next older document the caller may see, in archive
@@ -1718,6 +1770,28 @@ struct DocumentDetailTemplate {
     newer: Option<String>,
     older: Option<String>,
     error: Option<String>,
+}
+
+/// One history row, for display.
+struct HistoryView {
+    /// The time as `YYYY-MM-DD HH:MM:SS UTC`.
+    when: String,
+    /// Who, or an em dash.
+    actor: String,
+    /// What, as English interface text.
+    action: &'static str,
+    detail: String,
+}
+
+impl HistoryView {
+    fn of(r: HistoryRow) -> Self {
+        Self {
+            when: format_unix_ms(r.at_ms),
+            actor: r.actor.unwrap_or_else(|| "\u{2014}".to_string()),
+            action: history_label(r.action),
+            detail: r.detail,
+        }
+    }
 }
 
 /// One share link, for display.
@@ -1752,6 +1826,24 @@ impl ShareLinkView {
             hash_hex: l.content_sha256_hex,
             filename,
         }
+    }
+}
+
+/// The interface text for a history action (German in `i18n`).
+fn history_label(a: HistoryAction) -> &'static str {
+    match a {
+        HistoryAction::Created => "Document added",
+        HistoryAction::DetailsChanged => "Details changed",
+        HistoryAction::Assigned => "Assigned",
+        HistoryAction::Unassigned => "Removed",
+        HistoryAction::SuggestionAccepted => "Suggestion accepted",
+        HistoryAction::Reviewed => "Marked reviewed",
+        HistoryAction::Unreviewed => "Marked unreviewed",
+        HistoryAction::CustomerChanged => "Customer changed",
+        HistoryAction::NoteAdded => "Note added",
+        HistoryAction::NoteDeleted => "Note deleted",
+        HistoryAction::Trashed => "Moved to the trash",
+        HistoryAction::Restored => "Restored from the trash",
     }
 }
 
@@ -1959,6 +2051,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         customer: None,
         customer_choices: None,
         notes: Vec::new(),
+        history: Vec::new(),
         share_links: Vec::new(),
         newer: None,
         older: None,
@@ -2079,6 +2172,15 @@ async fn document_detail_page(
             ))
         }
     };
+    let history: Vec<HistoryView> = match meta.history_for(&hash).await {
+        Ok(rows) => rows.into_iter().map(HistoryView::of).collect(),
+        Err(e) => {
+            return render(&not_found_detail(
+                &hash,
+                format!("archive metadata read failed: {e}"),
+            ))
+        }
+    };
     let now = now_unix_ms();
     let share_links: Vec<ShareLinkView> = match meta.share_links_for(&hash).await {
         Ok(rows) => rows
@@ -2152,6 +2254,7 @@ async fn document_detail_page(
         customer,
         customer_choices: scope.choices(),
         notes,
+        history,
         share_links,
         newer,
         older,
@@ -2750,6 +2853,7 @@ async fn document_delete(
         .trash(&hash, now_unix_ms(), view_owner(caller.as_ref()))
         .await
         .map_err(|e| meta_fail(&e))?;
+    record(&state, caller.as_ref(), &hash, HistoryAction::Trashed, "").await;
     state.replicate_metadata();
     Ok(Redirect::to("/documents"))
 }
@@ -2768,6 +2872,7 @@ async fn trash_restore(
         .restore(&hash)
         .await
         .map_err(|e| store_fail(&e))?;
+    record(&state, caller.as_ref(), &hash, HistoryAction::Restored, "").await;
     state.replicate_metadata();
     Ok(Redirect::to(&format!("/documents/{hash}")))
 }
@@ -3082,6 +3187,15 @@ async fn document_assign(
         .assign(&hash, kind, f.definition_id, Source::Manual, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    let detail = definition_detail(&state, kind, f.definition_id).await;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::Assigned,
+        &detail,
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3106,6 +3220,15 @@ async fn document_unassign(
         .unassign(&hash, kind, f.definition_id)
         .await
         .map_err(|e| store_fail(&e))?;
+    let detail = definition_detail(&state, kind, f.definition_id).await;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::Unassigned,
+        &detail,
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3242,6 +3365,18 @@ async fn documents_bulk(
             .await
             .map_err(|e| meta_fail(&e))?,
     }
+    let (action, detail) = match req.action {
+        BulkAction::Assign(kind, id) => (
+            HistoryAction::Assigned,
+            definition_detail(&state, kind, id).await,
+        ),
+        BulkAction::Remove(kind, id) => (
+            HistoryAction::Unassigned,
+            definition_detail(&state, kind, id).await,
+        ),
+        BulkAction::Trash => (HistoryAction::Trashed, String::new()),
+    };
+    record_many(&state, caller.as_ref(), &req.hashes, action, &detail).await;
     drop(held);
     state.replicate_metadata();
     Ok(Redirect::to(&req.back))
@@ -3275,6 +3410,15 @@ async fn document_accept(
         )
         .await
         .map_err(|e| meta_fail(&e))?;
+    let detail = definition_detail(&state, kind, f.definition_id).await;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::SuggestionAccepted,
+        &detail,
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3316,6 +3460,12 @@ async fn document_review(
             ))
         }
     }
+    let action = if f.reviewed == "true" {
+        HistoryAction::Reviewed
+    } else {
+        HistoryAction::Unreviewed
+    };
+    record(&state, caller.as_ref(), &hash, action, "").await;
     drop(held);
     // The review flag is written: copy it before either redirect, so a failed
     // inbox lookup below cannot skip the copy.
@@ -3363,6 +3513,14 @@ async fn document_customer(
         .set_customer(&hash, customer, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::CustomerChanged,
+        customer.unwrap_or("\u{2014}"),
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3434,6 +3592,21 @@ async fn document_details(
         .set_details(&hash, Some(title), created, asn, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    let shown = |v: Option<String>| v.unwrap_or_else(|| "\u{2014}".to_string());
+    let detail = format!(
+        "title: {}; created: {}; ASN: {}",
+        shown(Some(title.to_string()).filter(|t| !t.is_empty())),
+        shown(created.map(str::to_string)),
+        shown(asn.map(|n| n.to_string())),
+    );
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::DetailsChanged,
+        &detail,
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3477,6 +3650,14 @@ async fn note_add(
         .add_note(&hash, &f.text, author, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::NoteAdded,
+        f.text.trim(),
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3509,6 +3690,14 @@ async fn note_delete(
     if !removed {
         return Err(no_note());
     }
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::NoteDeleted,
+        &format!("note {note_id}"),
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -4032,6 +4221,68 @@ async fn asn_redirect(
 /// The owner a saved view is stored under: the caller's subject, `None`
 /// without sign-in. A view is listed, opened and deleted only for the owner it
 /// was saved under.
+/// Record one change in a document's history (see [`record_many`]).
+async fn record(
+    state: &AppState,
+    caller: Option<&Extension<Caller>>,
+    hash: &str,
+    action: HistoryAction,
+    detail: &str,
+) {
+    record_many(state, caller, &[hash.to_string()], action, detail).await;
+}
+
+/// Record the same change on several documents, in one write. Best effort:
+/// the change itself is already written, so a failed history write is logged
+/// rather than turned into an error for a change that did happen.
+async fn record_many(
+    state: &AppState,
+    caller: Option<&Extension<Caller>>,
+    hashes: &[String],
+    action: HistoryAction,
+    detail: &str,
+) {
+    let actor = view_owner(caller);
+    let events: Vec<HistoryEvent<'_>> = hashes
+        .iter()
+        .map(|h| HistoryEvent {
+            hash: h,
+            actor,
+            action,
+            detail,
+        })
+        .collect();
+    if let Err(e) = state
+        .store
+        .meta()
+        .record_history(&events, now_unix_ms())
+        .await
+    {
+        eprintln!(
+            "history: {} on {} document(s) not recorded: {e}",
+            action.as_str(),
+            hashes.len()
+        );
+    }
+}
+
+/// `<kind>: <definition name>` for the history; the id when the name cannot be
+/// read.
+async fn definition_detail(state: &AppState, kind: MetaKind, id: u32) -> String {
+    let name = match state.store.meta().definitions().await {
+        Ok(defs) => defs
+            .into_iter()
+            .find(|d| d.kind == kind && d.definition_id == id)
+            .map(|d| d.name),
+        Err(_) => None,
+    };
+    format!(
+        "{}: {}",
+        kind.as_str(),
+        name.unwrap_or_else(|| format!("#{id}"))
+    )
+}
+
 fn view_owner(caller: Option<&Extension<Caller>>) -> Option<&str> {
     caller.map(|c| c.0.subject.as_str())
 }
@@ -4135,6 +4386,7 @@ async fn view_delete(
     State(state): State<Arc<AppState>>,
     caller: Option<Extension<Caller>>,
     Path(id): Path<String>,
+    Form(f): Form<ViewOriginForm>,
 ) -> Result<Redirect, Response> {
     let not_found = || fail(StatusCode::NOT_FOUND, "no saved view with this id");
     let Ok(view_id) = id.parse::<u64>() else {
@@ -4150,7 +4402,197 @@ async fn view_delete(
         return Err(not_found());
     }
     state.replicate_metadata();
-    Ok(Redirect::to("/documents"))
+    Ok(Redirect::to(if f.from.as_deref() == Some("views") {
+        "/views"
+    } else {
+        "/documents"
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct ViewOriginForm {
+    /// `views` when the form is on the saved-views page, which it returns to.
+    #[serde(default)]
+    from: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ViewUpdateForm {
+    #[serde(default)]
+    name: String,
+    /// A checkbox: present when ticked.
+    #[serde(default)]
+    on_dashboard: Option<String>,
+    #[serde(default)]
+    in_sidebar: Option<String>,
+}
+
+/// Rename one of the caller's saved views and set where it is shown
+/// (paperless-ngx's saved-views settings). Another owner's view and an absent
+/// one are the same 404 and nothing changes.
+async fn view_update(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+    Form(f): Form<ViewUpdateForm>,
+) -> Result<Redirect, Response> {
+    let not_found = || fail(StatusCode::NOT_FOUND, "no saved view with this id");
+    let Ok(view_id) = id.parse::<u64>() else {
+        return Err(not_found());
+    };
+    let updated = state
+        .store
+        .meta()
+        .update_saved_view(
+            view_owner(caller.as_ref()),
+            view_id,
+            &f.name,
+            f.on_dashboard.is_some(),
+            f.in_sidebar.is_some(),
+        )
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    if updated.is_none() {
+        return Err(not_found());
+    }
+    state.replicate_metadata();
+    Ok(Redirect::to("/views"))
+}
+
+/// One saved view on the saved-views page.
+struct ViewRowView {
+    id: u64,
+    name: String,
+    /// `/views/{id}`.
+    href: String,
+    /// The stored query, shown so a person can tell two views apart; empty
+    /// for "all documents".
+    query: String,
+    on_dashboard: bool,
+    in_sidebar: bool,
+}
+
+#[derive(Template)]
+#[template(path = "views.html")]
+struct ViewsTemplate {
+    views: Vec<ViewRowView>,
+    error: Option<String>,
+}
+
+/// `/views`: the caller's saved views, to open, rename, show on the dashboard
+/// or in the menu, and delete (paperless-ngx's saved-views settings page).
+async fn views_page(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Html<String> {
+    match state
+        .store
+        .meta()
+        .saved_views_for(view_owner(caller.as_ref()))
+        .await
+    {
+        Ok(rows) => render(&ViewsTemplate {
+            views: rows
+                .into_iter()
+                .map(|v| ViewRowView {
+                    href: format!("/views/{}", v.view_id),
+                    id: v.view_id,
+                    name: v.name,
+                    query: v.query,
+                    on_dashboard: v.on_dashboard,
+                    in_sidebar: v.in_sidebar,
+                })
+                .collect(),
+            error: None,
+        }),
+        Err(e) => render(&ViewsTemplate {
+            views: Vec::new(),
+            error: Some(format!("archive read failed: {e}")),
+        }),
+    }
+}
+
+/// A stored view query read back as the list's search text and filter.
+/// `None` for a query that does not parse (a restored snapshot can hold one).
+fn parse_view_query(raw: &str) -> Option<(String, ListFilter)> {
+    let uri: Uri = format!("/documents?{raw}").parse().ok()?;
+    let Query(q) = Query::<DocumentsQuery>::try_from_uri(&uri).ok()?;
+    let (filter, problems) = ListFilter::from_query(&q);
+    if !problems.is_empty() {
+        return None;
+    }
+    let text =
+        q.q.as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+    Some((text, filter))
+}
+
+/// Documents a dashboard widget lists, at most.
+const WIDGET_ROWS: usize = 10;
+
+/// One saved view shown on the dashboard.
+struct ViewWidget {
+    name: String,
+    /// `/views/{id}`, the whole list.
+    href: String,
+    /// How many documents the view shows in total.
+    total: usize,
+    documents: Vec<RecentItem>,
+    /// Why the widget is empty when it could not be computed.
+    error: Option<String>,
+}
+
+/// The caller's dashboard widgets: one per saved view marked for the
+/// dashboard, listing the first documents the view shows, in the view's order.
+async fn view_widgets(
+    state: &Arc<AppState>,
+    caller: Option<&Extension<Caller>>,
+    scope: &Scope,
+) -> Vec<ViewWidget> {
+    let views = match state.store.meta().saved_views_for(view_owner(caller)).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("dashboard: saved views read failed: {e}");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for v in views.into_iter().filter(|v| v.on_dashboard) {
+        let href = format!("/views/{}", v.view_id);
+        let selected = match parse_view_query(&v.query) {
+            Some((text, filter)) => select_listed(state, scope, &text, &filter)
+                .await
+                .map(|(rows, _)| rows),
+            None => Err("the saved query is not a valid document-list query".to_string()),
+        };
+        out.push(match selected {
+            Ok(rows) => ViewWidget {
+                name: v.name,
+                href,
+                total: rows.len(),
+                documents: rows
+                    .into_iter()
+                    .take(WIDGET_ROWS)
+                    .map(|r| RecentItem {
+                        hash_hex: r.content_sha256_hex,
+                        filename: r.filename.unwrap_or_else(|| "(untitled)".to_string()),
+                        ingested_at: format_unix_ms(r.ingested_at_unix_ms),
+                    })
+                    .collect(),
+                error: None,
+            },
+            Err(e) => ViewWidget {
+                name: v.name,
+                href,
+                total: 0,
+                documents: Vec::new(),
+                error: Some(e),
+            },
+        });
+    }
+    out
 }
 
 // ---- inbox and dashboard ---------------------------------------------------
@@ -4292,6 +4734,8 @@ struct DashboardTemplate {
     recent: Vec<RecentItem>,
     /// The S3 copy's state, `None` when no copy is configured.
     replica: Option<String>,
+    /// The caller's saved views marked for the dashboard.
+    widgets: Vec<ViewWidget>,
     error: Option<String>,
 }
 
@@ -4339,6 +4783,7 @@ async fn dashboard(
     } else {
         None
     };
+    let widgets = view_widgets(&state, caller.as_ref(), &scope).await;
     let read = async {
         let unreviewed = unreviewed_rows(&state, &scope).await?;
         // The total a scoped caller sees counts only its own documents.
@@ -4383,6 +4828,7 @@ async fn dashboard(
                 })
                 .collect(),
             replica: replica.clone(),
+            widgets,
             error: None,
         }),
         Err(e) => render(&DashboardTemplate {
@@ -4391,6 +4837,7 @@ async fn dashboard(
             kinds: Vec::new(),
             recent: Vec::new(),
             replica,
+            widgets: Vec::new(),
             error: Some(format!("archive read failed: {e}")),
         }),
     }
@@ -8895,6 +9342,96 @@ mod tests {
         assert!(at("Mike.png") < at("alpha letter"));
     }
 
+    // ---- history -------------------------------------------------------------
+
+    /// Assigning a correspondent and adding a note each leave a history row
+    /// naming the caller, newest first, and the page shows both with the
+    /// definition's name. Disable: drop the `record` call in `document_assign`
+    /// or in `note_add`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assign_and_note_are_recorded_and_shown_newest_first() {
+        let h = harness().await;
+        let hash = seed(&h, b"history page").await;
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Correspondent, "Stadtwerke", 1)
+            .await
+            .expect("def");
+        let before = meta.history_for(&hash).await.expect("before").len();
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    &format!("/documents/{hash}/assign"),
+                    "kind=correspondent&definition_id=0",
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, _) = send(
+            &h,
+            post_form(&format!("/documents/{hash}/notes"), "text=bitte+pruefen"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let rows = meta.history_for(&hash).await.expect("history");
+        assert_eq!(rows.len(), before + 2, "{rows:?}");
+        assert_eq!(rows[0].action, HistoryAction::NoteAdded);
+        assert_eq!(rows[0].detail, "bitte pruefen");
+        assert_eq!(rows[0].actor, None);
+        assert_eq!(rows[1].action, HistoryAction::Assigned);
+        assert_eq!(rows[1].detail, "correspondent: Stadtwerke");
+        assert_eq!(rows[1].actor.as_deref(), Some("oidc:t"));
+        let (status, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let at = |needle: &str| {
+            page.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing: {page}"))
+        };
+        // German is the default interface language.
+        assert!(at("Notiz hinzugefügt") < at("Zugewiesen"));
+        assert!(at("Zugewiesen") < at("correspondent: Stadtwerke"));
+    }
+
+    /// A bulk assign records one row per selected document and none on an
+    /// unselected one. Disable: record only `req.hashes[0]` in
+    /// `documents_bulk`, or drop the `record_many` call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_assign_records_history_per_selected_document() {
+        let h = harness().await;
+        let (d1, d2, d3) = (
+            seed(&h, b"h1").await,
+            seed(&h, b"h2").await,
+            seed(&h, b"h3").await,
+        );
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag");
+        let assigned = |rows: Vec<HistoryRow>| {
+            rows.into_iter()
+                .filter(|r| r.action == HistoryAction::Assigned)
+                .count()
+        };
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                "/documents/bulk",
+                &bulk_body(&[&d1, &d2], "action=assign&target=tag:0"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(assigned(meta.history_for(&d1).await.expect("d1")), 1);
+        assert_eq!(assigned(meta.history_for(&d2).await.expect("d2")), 1);
+        assert_eq!(
+            assigned(meta.history_for(&d3).await.expect("d3")),
+            0,
+            "not selected"
+        );
+    }
+
     // ---- share links ---------------------------------------------------------
 
     /// A document with a kept original; returns its hex hash.
@@ -10289,6 +10826,137 @@ mod tests {
         }
     }
 
+    // ---- saved views management ---------------------------------------------
+
+    /// The owner renames a view and sets its flags on `/views`; another
+    /// signed-in caller gets a 404 for the same id and changes nothing.
+    /// Disable: pass `None` as the owner in `view_update`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_view_is_managed_only_by_its_owner() {
+        let h = harness().await;
+        let v = h
+            .state
+            .store
+            .meta()
+            .add_saved_view(Some("oidc:anna"), "Alt", "tags=1", 1)
+            .await
+            .expect("view");
+        let uri = format!("/views/{}", v.view_id);
+        let (status, _, _) = send(
+            &h,
+            as_subject(post_form(&uri, "name=Fremd&on_dashboard=on"), "oidc:bert"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, loc, _) = send(
+            &h,
+            as_subject(
+                post_form(&uri, "name=Rechnungen&in_sidebar=on"),
+                "oidc:anna",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/views"));
+        let got = h
+            .state
+            .store
+            .meta()
+            .saved_view(v.view_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(got.name, "Rechnungen");
+        assert!(got.in_sidebar && !got.on_dashboard);
+
+        // The page lists the owner's view and not to anyone else.
+        let (_, _, page) = send(&h, as_subject(get_req("/views"), "oidc:anna")).await;
+        assert!(page.contains("Rechnungen"), "{page}");
+        let (_, _, page) = send(&h, as_subject(get_req("/views"), "oidc:bert")).await;
+        assert!(!page.contains("Rechnungen"));
+    }
+
+    /// A view marked for the menu is listed in every page's menu for its
+    /// owner, and an unmarked one is not, in both the side menu and the
+    /// compact navigation. Disable: drop the `in_sidebar` filter in
+    /// `sidebar::load`, or the loop in the compact navigation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_marked_for_the_menu_is_in_the_menu() {
+        let h = harness().await;
+        let meta = h.state.store.meta();
+        let shown = meta
+            .add_saved_view(Some("oidc:anna"), "Steuer", "", 1)
+            .await
+            .expect("shown");
+        meta.update_saved_view(Some("oidc:anna"), shown.view_id, "Steuer", false, true)
+            .await
+            .expect("update");
+        let hidden = meta
+            .add_saved_view(Some("oidc:anna"), "Versteckt", "", 2)
+            .await
+            .expect("hidden");
+        // `/documents` also lists every saved view in its own block, so the
+        // menu is told apart by its own markup.
+        let menu = |id: u64| format!("<li class=\"sub\"><a href=\"/views/{id}\">");
+        let (_, _, page) = send(&h, as_subject(get_req("/documents"), "oidc:anna")).await;
+        assert!(
+            page.contains(&format!("{}Steuer</a>", menu(shown.view_id))),
+            "{page}"
+        );
+        assert!(!page.contains(&menu(hidden.view_id)));
+        // The compact navigation, shown instead of the side menu on phones,
+        // carries the same shortcut.
+        let compact = nav_text(&page, "<nav class=\"topnav-links\"");
+        let link = |id: u64| format!("<a class=\"sub\" href=\"/views/{id}\">");
+        assert!(
+            compact.contains(&format!("{}Steuer</a>", link(shown.view_id))),
+            "{compact}"
+        );
+        assert!(!compact.contains(&link(hidden.view_id)));
+        let (_, _, page) = send(&h, as_subject(get_req("/documents"), "oidc:bert")).await;
+        assert!(!page.contains(&menu(shown.view_id)));
+        assert!(!page.contains(&link(shown.view_id)));
+    }
+
+    /// A view marked for the dashboard shows the documents opening it would
+    /// show: here, only the tagged one.
+    /// Disable: build the widget from every visible row, ignoring the filter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dashboard_widget_lists_the_views_documents() {
+        let h = harness().await;
+        let tagged = seed(&h, b"widget tagged").await;
+        let other = seed(&h, b"widget other").await;
+        let meta = h.state.store.meta();
+        let tag = meta
+            .create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        meta.assign(&tagged, MetaKind::Tag, tag, Source::Manual, 1)
+            .await
+            .expect("assign");
+        let v = meta
+            .add_saved_view(None, "Stromrechnungen", &format!("tags={tag}"), 1)
+            .await
+            .expect("view");
+        let (_, _, page) = send(&h, get_req("/dashboard")).await;
+        assert!(
+            !page.contains("Stromrechnungen"),
+            "not on the dashboard yet"
+        );
+        meta.update_saved_view(None, v.view_id, "Stromrechnungen", true, false)
+            .await
+            .expect("update");
+        let (_, _, page) = send(&h, get_req("/dashboard")).await;
+        assert!(page.contains("Stromrechnungen"), "{page}");
+        // The inbox card links with `?from=inbox`; the widget links plainly.
+        assert!(
+            page.contains(&format!("href=\"/documents/{tagged}\"")),
+            "{page}"
+        );
+        assert!(!page.contains(&format!("href=\"/documents/{other}\"")));
+    }
+
     // ---- tasks --------------------------------------------------------------
 
     /// An upload answers at once with its task; the task page forwards to the
@@ -10320,6 +10988,42 @@ mod tests {
         assert!(
             list.contains(&format!("/documents/{hash}")),
             "with its document"
+        );
+    }
+
+    /// An upload that stores a new document records a "created" history
+    /// event, written by the upload task once the ingest is done.
+    /// Disable: drop the `record` call in `upload`'s task.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_uploaded_document_gets_a_created_event() {
+        let h = harness().await;
+        let (status, location, _) = send(&h, upload_req(&page_bytes(), None)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let id: u64 = location
+            .as_deref()
+            .and_then(|l| l.strip_prefix("/tasks/"))
+            .and_then(|n| n.parse().ok())
+            .expect("redirect to the task");
+        wait_for_task(&h, id).await;
+        let (_, location, _) = send(&h, get_req(&format!("/tasks/{id}"))).await;
+        let hash = location
+            .as_deref()
+            .and_then(|l| l.strip_prefix("/documents/"))
+            .expect("the task forwards to its document")
+            .to_string();
+        let events = h
+            .state
+            .store
+            .meta()
+            .history_for(&hash)
+            .await
+            .expect("history");
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.action, e.detail.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(HistoryAction::Created, "f.png")]
         );
     }
 

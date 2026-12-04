@@ -12,6 +12,7 @@
 //! | [`DETAILS_TABLE`] | document with a title, created day or ASN | content_sha256_hex, title, created_day, asn, updated_ms |
 //! | [`NOTES_TABLE`] | note on a document | note_id, content_sha256_hex, text, author, created_ms |
 //! | [`SAVED_VIEWS_TABLE`] | saved document-list query | view_id, owner, name, query, created_ms |
+//! | [`HISTORY_TABLE`] | what was done to a document | entry_id, content_sha256_hex, at_ms, actor, action, detail |
 //! | [`TRASH_TABLE`] | document in the trash | content_sha256_hex, trashed_ms, trashed_by |
 //!
 //! # Trash
@@ -128,6 +129,10 @@ use lancedb::{Connection, Table};
 
 use crate::store::StoreError;
 
+mod history;
+pub use history::{
+    HistoryAction, HistoryEvent, HistoryRow, HISTORY_TABLE, MAX_HISTORY_DETAIL_CHARS,
+};
 mod share_links;
 mod workflows;
 pub use share_links::{
@@ -221,6 +226,8 @@ mod col {
     pub const VIEW_ID: &str = "view_id";
     pub const OWNER: &str = "owner";
     pub const QUERY: &str = "query";
+    pub const ON_DASHBOARD: &str = "on_dashboard";
+    pub const IN_SIDEBAR: &str = "in_sidebar";
     pub const TRASHED_MS: &str = "trashed_ms";
     pub const TRASHED_BY: &str = "trashed_by";
 }
@@ -396,6 +403,10 @@ pub struct SavedViewRow {
     pub query: String,
     /// When it was saved, milliseconds since the Unix epoch.
     pub created_ms: i64,
+    /// Shown as a widget on the dashboard (paperless-ngx `show_on_dashboard`).
+    pub on_dashboard: bool,
+    /// Listed in the main menu (paperless-ngx `show_in_sidebar`).
+    pub in_sidebar: bool,
 }
 
 /// One document in the trash, as stored.
@@ -439,6 +450,9 @@ pub struct MetaSnapshot {
     /// Every document in the trash, sorted by hash. A snapshot taken before
     /// the trash existed has none.
     pub trash: Vec<TrashRow>,
+    /// Every history row, by document then id. A snapshot taken before the
+    /// history existed has none.
+    pub history: Vec<HistoryRow>,
     /// Every share link, oldest first. A snapshot taken before share links
     /// existed has none.
     pub share_links: Vec<ShareLinkRow>,
@@ -614,7 +628,20 @@ fn saved_views_schema() -> SchemaRef {
         Field::new(col::NAME, DataType::Utf8, false),
         Field::new(col::QUERY, DataType::Utf8, false),
         Field::new(col::CREATED_MS, DataType::Int64, false),
+        // Nullable: a table created before these existed gains them as all
+        // nulls (see `MetaStore::open`), and null reads as `false`.
+        Field::new(col::ON_DASHBOARD, DataType::Boolean, true),
+        Field::new(col::IN_SIDEBAR, DataType::Boolean, true),
     ]))
+}
+
+/// The display-flag columns of `saved_views_schema`, for adding them to a
+/// table created before they existed.
+fn saved_view_flag_fields() -> Vec<Field> {
+    vec![
+        Field::new(col::ON_DASHBOARD, DataType::Boolean, true),
+        Field::new(col::IN_SIDEBAR, DataType::Boolean, true),
+    ]
 }
 
 fn trash_schema() -> SchemaRef {
@@ -888,6 +915,8 @@ fn saved_view_batch(v: &SavedViewRow) -> Result<RecordBatch, StoreError> {
             Arc::new(StringArray::from(vec![v.name.as_str()])),
             Arc::new(StringArray::from(vec![v.query.as_str()])),
             Arc::new(Int64Array::from(vec![v.created_ms])),
+            Arc::new(BooleanArray::from(vec![Some(v.on_dashboard)])),
+            Arc::new(BooleanArray::from(vec![Some(v.in_sidebar)])),
         ],
     )
     .map_err(|_| StoreError::Malformed("saved views batch assembly"))
@@ -901,6 +930,9 @@ fn saved_views_from_batches(batches: &[RecordBatch]) -> Result<Vec<SavedViewRow>
         let name = typed::<StringArray>(batch, col::NAME)?;
         let query = typed::<StringArray>(batch, col::QUERY)?;
         let at = typed::<Int64Array>(batch, col::CREATED_MS)?;
+        let on_dashboard = typed::<BooleanArray>(batch, col::ON_DASHBOARD)?;
+        let in_sidebar = typed::<BooleanArray>(batch, col::IN_SIDEBAR)?;
+        let flag = |a: &BooleanArray, i: usize| !a.is_null(i) && a.value(i);
         for i in 0..batch.num_rows() {
             out.push(SavedViewRow {
                 view_id: id.value(i),
@@ -908,6 +940,8 @@ fn saved_views_from_batches(batches: &[RecordBatch]) -> Result<Vec<SavedViewRow>
                 name: name.value(i).to_string(),
                 query: query.value(i).to_string(),
                 created_ms: at.value(i),
+                on_dashboard: flag(on_dashboard, i),
+                in_sidebar: flag(in_sidebar, i),
             });
         }
     }
@@ -1011,6 +1045,7 @@ pub struct MetaStore {
     notes: Table,
     saved_views: Table,
     trash: Table,
+    history: Table,
     share_links: Table,
     workflows: Table,
     /// Serializes every write (see the module doc's Concurrency section).
@@ -1031,7 +1066,24 @@ impl MetaStore {
         let details = open_or_create(db, DETAILS_TABLE, details_schema()).await?;
         let notes = open_or_create(db, NOTES_TABLE, notes_schema()).await?;
         let saved_views = open_or_create(db, SAVED_VIEWS_TABLE, saved_views_schema()).await?;
+        // A table created before the display flags lacks them; add them as
+        // all-null columns (read as `false`), keeping every row.
+        let existing = saved_views.schema().await?;
+        let missing: Vec<Field> = saved_view_flag_fields()
+            .into_iter()
+            .filter(|f| existing.field_with_name(f.name()).is_err())
+            .collect();
+        if !missing.is_empty() {
+            saved_views
+                .add_columns()
+                .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
+                    Schema::new(missing),
+                )))
+                .execute()
+                .await?;
+        }
         let trash = open_or_create(db, TRASH_TABLE, trash_schema()).await?;
+        let history = open_or_create(db, HISTORY_TABLE, history::history_schema()).await?;
         let share_links =
             open_or_create(db, SHARE_LINKS_TABLE, share_links::share_links_schema()).await?;
         let workflows = open_or_create(db, WORKFLOWS_TABLE, workflows::workflows_schema()).await?;
@@ -1044,6 +1096,7 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            history,
             share_links,
             workflows,
             writes: tokio::sync::Mutex::new(()),
@@ -1898,6 +1951,8 @@ impl MetaStore {
             name: name.to_string(),
             query: query.to_string(),
             created_ms: now_ms,
+            on_dashboard: false,
+            in_sidebar: false,
         };
         upsert(
             &self.saved_views,
@@ -1973,6 +2028,53 @@ impl MetaStore {
         let predicate = format!("{} = {view_id}", col::VIEW_ID);
         self.saved_views.delete(&predicate).await?;
         Ok(true)
+    }
+
+    /// Rename a saved view of `owner`'s and set its display flags. The name is
+    /// trimmed and checked as in [`Self::add_saved_view`]; the query and the
+    /// creation time stay. `Ok(None)` when the view is absent or belongs to
+    /// another owner, and nothing is written.
+    ///
+    /// # Errors
+    /// [`MetaError::InvalidView`] for a blank or over-long name (nothing is
+    /// written); [`MetaError::Store`] on a store failure.
+    pub async fn update_saved_view(
+        &self,
+        owner: Option<&str>,
+        view_id: u64,
+        name: &str,
+        on_dashboard: bool,
+        in_sidebar: bool,
+    ) -> Result<Option<SavedViewRow>, MetaError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(MetaError::InvalidView("name is empty"));
+        }
+        if !view_name_ok(name) {
+            return Err(MetaError::InvalidView("name is too long"));
+        }
+        let _write = self.writes.lock().await;
+        let Some(current) = self
+            .saved_view(view_id)
+            .await?
+            .filter(|v| v.owner.as_deref() == owner)
+        else {
+            return Ok(None);
+        };
+        let row = SavedViewRow {
+            name: name.to_string(),
+            on_dashboard,
+            in_sidebar,
+            ..current
+        };
+        upsert(
+            &self.saved_views,
+            &[col::VIEW_ID],
+            saved_view_batch(&row)?,
+            saved_views_schema(),
+        )
+        .await?;
+        Ok(Some(row))
     }
 
     /// Write saved-view rows back, under the caller's write lock (part of
@@ -2135,6 +2237,7 @@ impl MetaStore {
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
         self.trash.delete(&predicate).await?;
+        self.history.delete(&predicate).await?;
         self.share_links.delete(&predicate).await?;
         Ok(())
     }
@@ -2217,6 +2320,14 @@ impl MetaStore {
             .map(|t| t.content_sha256_hex.as_str())
             .collect();
         delete_hashes(&self.trash, &dead_trash).await?;
+        // History of documents that are gone is swept too, uncounted like trash.
+        let history_rows = self.all_history().await?;
+        let dead_history: HashSet<&str> = history_rows
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        self.drop_history_locked(&dead_history).await?;
         // Links of documents that are gone are swept too, uncounted like trash.
         let link_rows = self.all_share_links().await?;
         let dead_links: HashSet<&str> = link_rows
@@ -2251,6 +2362,7 @@ impl MetaStore {
         let details = self.all_details().await?;
         let notes = self.all_notes().await?;
         let saved_views = self.all_saved_views().await?;
+        let history = self.all_history().await?;
         let share_links = self.all_share_links().await?;
         let workflows = self.workflows().await?;
         let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
@@ -2264,6 +2376,7 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            history,
             share_links,
             workflows,
         })
@@ -2377,6 +2490,8 @@ impl MetaStore {
                 .await?;
             self.import_workflows_locked(&snapshot.workflows).await?;
         }
+        self.import_history_locked(&snapshot.history, live_hashes)
+            .await?;
         self.import_share_links_locked(&snapshot.share_links, live_hashes)
             .await?;
         self.import_trash_locked(&snapshot.trash, live_hashes).await
@@ -3728,6 +3843,90 @@ mod tests {
         assert_eq!(s.all_saved_views().await.expect("all").len(), 3);
     }
 
+    /// Renaming sets the name and both flags for the owner only; the query and
+    /// creation time stay. Another owner's update writes nothing.
+    /// Disable: drop the owner filter in `update_saved_view`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_view_is_updated_only_by_its_owner() {
+        let (_d, s) = fresh().await;
+        let v = s
+            .add_saved_view(Some("anna"), "Alt", "tag=1", 5)
+            .await
+            .expect("add");
+        assert!(!v.on_dashboard && !v.in_sidebar, "new views show nowhere");
+        assert_eq!(
+            s.update_saved_view(Some("bert"), v.view_id, "Fremd", true, true)
+                .await
+                .expect("bert"),
+            None
+        );
+        let got = s
+            .update_saved_view(Some("anna"), v.view_id, "  Neu  ", true, false)
+            .await
+            .expect("anna")
+            .expect("own view");
+        assert_eq!(
+            (got.name.as_str(), got.query.as_str(), got.created_ms),
+            ("Neu", "tag=1", 5)
+        );
+        let stored = s.saved_view(v.view_id).await.expect("read").expect("row");
+        assert!(stored.on_dashboard && !stored.in_sidebar);
+        assert_eq!(stored.name, "Neu");
+        assert!(matches!(
+            s.update_saved_view(Some("anna"), v.view_id, "  ", false, false)
+                .await,
+            Err(MetaError::InvalidView(_))
+        ));
+    }
+
+    /// A saved-views table created before the display flags existed is
+    /// migrated in place: its rows survive and read as shown nowhere, and a
+    /// flag can then be set. Disable: drop the `add_columns` migration in
+    /// `MetaStore::open` (every read fails on the missing column).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_saved_views_table_gains_the_display_flags() {
+        let (_dir, uri) = tmp_uri();
+        let db = lancedb::connect(&uri).execute().await.expect("connect");
+        let old_schema = Arc::new(Schema::new(vec![
+            Field::new(col::VIEW_ID, DataType::UInt64, false),
+            Field::new(col::OWNER, DataType::Utf8, true),
+            Field::new(col::NAME, DataType::Utf8, false),
+            Field::new(col::QUERY, DataType::Utf8, false),
+            Field::new(col::CREATED_MS, DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            old_schema,
+            vec![
+                Arc::new(UInt64Array::from(vec![7u64])),
+                Arc::new(StringArray::from(vec![Some("anna")])),
+                Arc::new(StringArray::from(vec!["Rechnungen"])),
+                Arc::new(StringArray::from(vec!["tag=1"])),
+                Arc::new(Int64Array::from(vec![3i64])),
+            ],
+        )
+        .expect("batch");
+        db.create_table(SAVED_VIEWS_TABLE, batch)
+            .execute()
+            .await
+            .expect("old table");
+        let s = MetaStore::open(&db).await.expect("open migrates");
+        let rows = s.saved_views_for(Some("anna")).await.expect("read");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Rechnungen");
+        assert!(!rows[0].on_dashboard && !rows[0].in_sidebar);
+        s.update_saved_view(Some("anna"), 7, "Rechnungen", false, true)
+            .await
+            .expect("update")
+            .expect("own");
+        assert!(
+            s.saved_view(7)
+                .await
+                .expect("read")
+                .expect("row")
+                .in_sidebar
+        );
+    }
+
     /// A view is deleted only by its own owner: another owner's delete and an
     /// absent id give `false` and the row survives.
     /// Disable: drop the owner comparison in `delete_saved_view`.
@@ -3816,6 +4015,8 @@ mod tests {
             name: "ok".to_string(),
             query: String::new(),
             created_ms: 1,
+            on_dashboard: true,
+            in_sidebar: false,
         };
         // Only the trim check rejects this one, only the length check the next.
         let padded = SavedViewRow {

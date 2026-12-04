@@ -19,6 +19,7 @@ mod ingest;
 mod replica;
 mod routes;
 mod s3;
+mod sidebar;
 mod state;
 mod tasks;
 

@@ -30,6 +30,7 @@
   header.shell .end { margin-left: auto; }
   nav.topnav-links { gap: .25rem .9rem; flex-basis: 100%; }
   nav.topnav-links a { color: var(--brand-side-fg); text-decoration: none; font-weight: 600; padding: .15rem 0; }
+  nav.topnav-links a.sub { font-weight: 400; }
   form.signout { display: inline; margin: 0; }
   header.shell .tools { display: inline-flex; align-items: center; gap: .75rem; }
   header.shell .tools a { color: inherit; }
@@ -89,6 +90,10 @@
       <a href="/inbox"{% if self.nav() == "inbox" %} aria-current="page"{% endif %}>{{ self.t("Inbox") }}</a>
       <a href="/documents"{% if self.nav() == "documents" %} aria-current="page"{% endif %}>{{ self.t("Documents") }}</a>
       <a href="/trash"{% if self.nav() == "trash" %} aria-current="page"{% endif %}>{{ self.t("Trash") }}</a>
+      <a href="/views"{% if self.nav() == "views" %} aria-current="page"{% endif %}>{{ self.t("Saved views") }}</a>
+      {% for v in self.sidebar_views() %}
+      <a class="sub" href="{{ v.href }}">{{ v.name }}</a>
+      {% endfor %}
       <a href="/tasks"{% if self.nav() == "tasks" %} aria-current="page"{% endif %}>{{ self.t("Tasks") }}</a>
       <a href="/share-links"{% if self.nav() == "share-links" %} aria-current="page"{% endif %}>{{ self.t("Share links") }}</a>
       <a href="/workflows"{% if self.nav() == "workflows" %} aria-current="page"{% endif %}>{{ self.t("Workflows") }}</a>
@@ -108,6 +113,10 @@
         <li><a href="/inbox"{% if self.nav() == "inbox" %} aria-current="page"{% endif %}>{{ self.t("Inbox") }}</a></li>
         <li><a href="/documents"{% if self.nav() == "documents" %} aria-current="page"{% endif %}>{{ self.t("Documents") }}</a></li>
         <li><a href="/trash"{% if self.nav() == "trash" %} aria-current="page"{% endif %}>{{ self.t("Trash") }}</a></li>
+        <li><a href="/views"{% if self.nav() == "views" %} aria-current="page"{% endif %}>{{ self.t("Saved views") }}</a></li>
+        {% for v in self.sidebar_views() %}
+        <li class="sub"><a href="{{ v.href }}">{{ v.name }}</a></li>
+        {% endfor %}
         <li><a href="/tasks"{% if self.nav() == "tasks" %} aria-current="page"{% endif %}>{{ self.t("Tasks") }}</a></li>
         <li><a href="/share-links"{% if self.nav() == "share-links" %} aria-current="page"{% endif %}>{{ self.t("Share links") }}</a></li>
         <li><a href="/workflows"{% if self.nav() == "workflows" %} aria-current="page"{% endif %}>{{ self.t("Workflows") }}</a></li>
