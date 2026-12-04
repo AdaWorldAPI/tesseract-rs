@@ -11,8 +11,8 @@
 //!
 //! | table | one row per | columns |
 //! |---|---|---|
-//! | [`STORAGE_PATHS_TABLE`] | storage path | path_id, name, template, retired, created_ms |
-//! | [`DOCUMENT_PATHS_TABLE`] | document with a storage path | content_sha256_hex, path_id, assigned_at_unix_ms |
+//! | [`STORAGE_PATHS_TABLE`] | storage path | `path_id`, `name`, `template`, `retired`, `created_ms` |
+//! | [`DOCUMENT_PATHS_TABLE`] | document with a storage path | `content_sha256_hex`, `path_id`, `assigned_at_unix_ms` |
 //!
 //! # Custom fields
 //!
@@ -20,8 +20,8 @@
 //!
 //! | table | one row per | columns |
 //! |---|---|---|
-//! | [`CUSTOM_FIELDS_TABLE`] | field | field_id, name, data_type, retired, created_ms |
-//! | [`FIELD_VALUES_TABLE`] | value of a field on a document | content_sha256_hex, field_id, value, updated_ms |
+//! | [`CUSTOM_FIELDS_TABLE`] | field | `field_id`, `name`, `data_type`, `retired`, `created_ms` |
+//! | [`FIELD_VALUES_TABLE`] | value of a field on a document | `content_sha256_hex`, `field_id`, `value`, `updated_ms` |
 //!
 //! A value is stored as text in its type's canonical form
 //! ([`FieldType::normalize`]); no type is stored as a float. A monetary
@@ -31,7 +31,12 @@
 //! path or field keeps its row and its existing assignments or values, and
 //! takes no new ones.
 
-use super::*;
+use super::{
+    col, collect, day_shape_ok, delete_hashes, sql_quote, typed, upsert, Arc, Array,
+    BooleanArray, DataType, ExecutableQuery, Field, HashSet, Int64Array, MetaError, MetaSnapshot,
+    MetaStore, QueryBase, RecordBatch, Schema, SchemaRef, StoreError, StringArray, TryStreamExt,
+    UInt32Array,
+};
 
 /// `'a', 'b'` for an SQL `IN (...)` list of hashes, each quoted.
 fn hash_list(hashes: &[String]) -> String {
