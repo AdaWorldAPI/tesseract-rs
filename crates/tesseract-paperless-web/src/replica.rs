@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
     AssignmentRow, DefinitionRow, DetailsRow, HistoryAction, HistoryRow, MetaKind, MetaSnapshot,
-    NoteRow, ReviewRow, SavedViewRow, Source, TrashRow,
+    NoteRow, ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, TrashRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -199,6 +199,10 @@ pub struct SnapshotFile {
     /// history existed, which then restores with none.
     #[serde(default)]
     history: Vec<HistoryJson>,
+    /// Every share link. Absent in a snapshot written before share links
+    /// existed, which then restores with none.
+    #[serde(default)]
+    share_links: Vec<ShareLinkJson>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +213,16 @@ struct HistoryJson {
     actor: Option<String>,
     action: String,
     detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ShareLinkJson {
+    slug: String,
+    content_sha256_hex: String,
+    owner: Option<String>,
+    file_version: String,
+    created_ms: i64,
+    expires_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +365,18 @@ impl SnapshotFile {
                     detail: h.detail.clone(),
                 })
                 .collect(),
+            share_links: s
+                .share_links
+                .iter()
+                .map(|l| ShareLinkJson {
+                    slug: l.slug.clone(),
+                    content_sha256_hex: l.content_sha256_hex.clone(),
+                    owner: l.owner.clone(),
+                    file_version: l.file_version.as_str().to_string(),
+                    created_ms: l.created_ms,
+                    expires_ms: l.expires_ms,
+                })
+                .collect(),
         }
     }
 
@@ -462,6 +488,22 @@ impl SnapshotFile {
                             ReplicaError::Invalid(format!("history action {}", h.action))
                         })?,
                         detail: h.detail.clone(),
+                    })
+                })
+                .collect::<Result<_, ReplicaError>>()?,
+            share_links: self
+                .share_links
+                .iter()
+                .map(|l| {
+                    Ok(ShareLinkRow {
+                        slug: l.slug.clone(),
+                        content_sha256_hex: l.content_sha256_hex.clone(),
+                        owner: l.owner.clone(),
+                        file_version: ShareFileVersion::parse(&l.file_version).ok_or_else(
+                            || ReplicaError::Invalid(format!("file version {}", l.file_version)),
+                        )?,
+                        created_ms: l.created_ms,
+                        expires_ms: l.expires_ms,
                     })
                 })
                 .collect::<Result<_, ReplicaError>>()?,

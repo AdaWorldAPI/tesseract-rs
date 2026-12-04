@@ -956,3 +956,15 @@ async fn a_framed_request_without_a_session_gets_a_new_tab_sign_in_link() {
     let r = app.oneshot(top).await.unwrap();
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
 }
+
+/// Only `/share/<slug>` skips sign-in: not the management page, not a deeper
+/// path, not an empty slug.
+/// Disable: make `is_share_download` match any `/share` prefix.
+#[test]
+fn only_a_share_download_path_is_public() {
+    assert!(is_public("/share/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    assert!(!is_public("/share/"));
+    assert!(!is_public("/share/abc/x"));
+    assert!(!is_public("/share-links"));
+    assert!(!is_public("/documents/abc/share"));
+}
