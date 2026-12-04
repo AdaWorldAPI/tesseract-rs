@@ -33,6 +33,15 @@
 
 use super::*;
 
+/// `'a', 'b'` for an SQL `IN (...)` list of hashes, each quoted.
+fn hash_list(hashes: &[String]) -> String {
+    hashes
+        .iter()
+        .map(|h| format!("'{}'", sql_quote(h)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Storage paths table name.
 pub const STORAGE_PATHS_TABLE: &str = "storage_paths";
 /// One row per document with a storage path.
@@ -752,7 +761,7 @@ impl MetaStore {
         }
         let _write = self.writes.lock().await;
         let Some(id) = path_id else {
-            let predicate = format!("{} IN ({})", col::HASH, sql_in_list(hashes));
+            let predicate = format!("{} IN ({})", col::HASH, hash_list(hashes));
             self.document_paths.delete(&predicate).await?;
             return Ok(());
         };
