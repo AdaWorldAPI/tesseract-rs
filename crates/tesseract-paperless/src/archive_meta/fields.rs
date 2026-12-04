@@ -1056,28 +1056,16 @@ impl MetaStore {
         field_values_from(&collect(&self.field_values, None).await?)
     }
 
-    /// Write a snapshot's storage paths, custom fields and their per-document
-    /// rows back, under the caller's write lock. Per-document rows of documents
-    /// not in `live_hashes` are skipped, and ids are kept. A definition is
-    /// skipped when another id already holds its name, and a field is skipped
-    /// when the local field with its id has another type, so a restore never
-    /// leaves local values under a type that refuses them. With
-    /// `keep_existing`, a storage path or field whose id already exists is
-    /// left as it is, so a held retry does not undo a local rename or
-    /// retirement. A snapshot definition is rejected when its template is
-    /// invalid, its name is taken (locally or by an earlier snapshot
-    /// definition), or, for a field, its id has another type locally. Path
-    /// assignments and field values are restored only for definitions that
-    /// were written or kept, and a value only when its field's type accepts
-    /// it unchanged.
-    pub(super) async fn import_fields_locked(
+    /// The storage-path half of [`Self::import_fields_locked`]: write the
+    /// accepted snapshot paths, then restore assignments only for paths
+    /// that were written or kept.
+    async fn import_paths_locked(
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
         keep_existing: bool,
     ) -> Result<(), StoreError> {
         let local_paths = self.storage_paths().await?;
-        let local_fields = self.custom_fields().await?;
 
         // Decide each snapshot path once. Rows that point at a path are
         // restored only when its id is in `path_ok`: the snapshot definition
@@ -1129,6 +1117,32 @@ impl MetaStore {
             )
             .await?;
         }
+        Ok(())
+    }
+
+    /// Write a snapshot's storage paths, custom fields and their per-document
+    /// rows back, under the caller's write lock. Per-document rows of documents
+    /// not in `live_hashes` are skipped, and ids are kept. A definition is
+    /// skipped when another id already holds its name, and a field is skipped
+    /// when the local field with its id has another type, so a restore never
+    /// leaves local values under a type that refuses them. With
+    /// `keep_existing`, a storage path or field whose id already exists is
+    /// left as it is, so a held retry does not undo a local rename or
+    /// retirement. A snapshot definition is rejected when its template is
+    /// invalid, its name is taken (locally or by an earlier snapshot
+    /// definition), or, for a field, its id has another type locally. Path
+    /// assignments and field values are restored only for definitions that
+    /// were written or kept, and a value only when its field's type accepts
+    /// it unchanged.
+    pub(super) async fn import_fields_locked(
+        &self,
+        snapshot: &MetaSnapshot,
+        live_hashes: &HashSet<String>,
+        keep_existing: bool,
+    ) -> Result<(), StoreError> {
+        self.import_paths_locked(snapshot, live_hashes, keep_existing)
+            .await?;
+        let local_fields = self.custom_fields().await?;
 
         // The same for fields. A field whose local definition under the same
         // id has another type is rejected, values included: a value the
