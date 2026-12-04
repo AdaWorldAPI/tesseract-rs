@@ -3853,6 +3853,8 @@ struct WorkflowActionView {
 /// One workflow on the workflows page.
 struct WorkflowView {
     workflow_id: u32,
+    /// Sent back by the forms, so a reused id is not changed.
+    created_ms: i64,
     name: String,
     enabled: bool,
     sort_order: i32,
@@ -3906,6 +3908,7 @@ async fn workflows_page(State(state): State<Arc<AppState>>) -> Html<String> {
         .iter()
         .map(|w| WorkflowView {
             workflow_id: w.workflow_id,
+            created_ms: w.created_ms,
             name: w.name.clone(),
             enabled: w.enabled,
             sort_order: w.sort_order,
@@ -4047,6 +4050,14 @@ async fn workflow_create(
 #[derive(serde::Deserialize)]
 struct WorkflowEnabledForm {
     enabled: bool,
+    /// The creation time the page showed, so a reused id is not changed.
+    created: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkflowDeleteForm {
+    /// As [`WorkflowEnabledForm::created`].
+    created: i64,
 }
 
 /// Turn a workflow on or off; 404 for an unknown id.
@@ -4058,7 +4069,7 @@ async fn workflow_enabled(
     let found = state
         .store
         .meta()
-        .set_workflow_enabled(id, f.enabled)
+        .set_workflow_enabled(id, f.created, f.enabled)
         .await
         .map_err(|e| store_fail(&e))?;
     if !found {
@@ -4072,11 +4083,12 @@ async fn workflow_enabled(
 async fn workflow_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u32>,
+    Form(f): Form<WorkflowDeleteForm>,
 ) -> Result<Redirect, Response> {
     let found = state
         .store
         .meta()
-        .delete_workflow(id)
+        .delete_workflow(id, f.created)
         .await
         .map_err(|e| store_fail(&e))?;
     if !found {
@@ -6515,19 +6527,64 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }
         let id = w.workflow_id;
+        let created = w.created_ms;
+        assert!(page.contains(&format!("name=\"created\" value=\"{created}\"")));
+        // A form from before the id was given to another workflow changes
+        // nothing.
+        let stale = created + 1;
         let (status, _, _) = send(
             &h,
-            post_form(&format!("/workflows/{id}/enabled"), "enabled=false"),
+            post_form(
+                &format!("/workflows/{id}/enabled"),
+                &format!("enabled=false&created={stale}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(meta.workflow(id).await.expect("get").expect("row").enabled);
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/enabled"),
+                &format!("enabled=false&created={created}"),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(!meta.workflow(id).await.expect("get").expect("row").enabled);
-        let (status, _, _) = send(&h, post_form("/workflows/99/enabled", "enabled=true")).await;
+        let (status, _, _) = send(
+            &h,
+            post_form("/workflows/99/enabled", "enabled=true&created=0"),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _, _) = send(&h, post_form(&format!("/workflows/{id}/delete"), "")).await;
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/delete"),
+                &format!("created={stale}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/delete"),
+                &format!("created={created}"),
+            ),
+        )
+        .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(meta.workflows().await.expect("list"), Vec::new());
-        let (status, _, _) = send(&h, post_form(&format!("/workflows/{id}/delete"), "")).await;
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/delete"),
+                &format!("created={created}"),
+            ),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 

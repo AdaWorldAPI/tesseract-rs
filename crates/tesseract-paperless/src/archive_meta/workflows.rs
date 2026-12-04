@@ -148,16 +148,20 @@ pub struct NewWorkflow {
 
 /// `true` when `name` matches the glob `pattern`, ignoring case. `*` matches
 /// any run of characters (including none), `?` exactly one; every other
-/// character matches itself.
+/// character matches itself. Characters are compared one by one, so `?`
+/// matches one character of `name` even where its lowercase form has two.
 #[must_use]
 pub fn glob_matches(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let n: Vec<char> = name.to_lowercase().chars().collect();
+    fn same(a: char, b: char) -> bool {
+        a == b || a.to_lowercase().eq(b.to_lowercase())
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
     // Iterative wildcard match with one backtrack point (the last `*`).
     let (mut pi, mut ni) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+        if pi < p.len() && p[pi] != '*' && (p[pi] == '?' || same(p[pi], n[ni])) {
             pi += 1;
             ni += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -388,7 +392,8 @@ impl MetaStore {
             .iter()
             .map(|e| e.workflow_id)
             .max()
-            .map_or(1, |m| m + 1);
+            .map_or(Some(1), |m| m.checked_add(1))
+            .ok_or(MetaError::InvalidWorkflow("no workflow id is left"))?;
         let row = WorkflowRow {
             workflow_id: next,
             name,
@@ -411,19 +416,26 @@ impl MetaStore {
         Ok(row)
     }
 
-    /// Turn a workflow on or off. `false` when there is no such workflow.
+    /// Turn a workflow on or off. `false` when there is no such workflow, or
+    /// when the workflow under this id was created at another time than
+    /// `created_ms`: an id freed by a delete can be given to a new workflow,
+    /// and a page loaded before that must not change the new one.
     ///
     /// # Errors
     /// [`StoreError::Db`] on a read or write failure.
     pub async fn set_workflow_enabled(
         &self,
         workflow_id: u32,
+        created_ms: i64,
         enabled: bool,
     ) -> Result<bool, StoreError> {
         let _write = self.writes.lock().await;
         let Some(mut row) = self.workflow(workflow_id).await? else {
             return Ok(false);
         };
+        if row.created_ms != created_ms {
+            return Ok(false);
+        }
         row.enabled = enabled;
         upsert(
             &self.workflows,
@@ -435,13 +447,23 @@ impl MetaStore {
         Ok(true)
     }
 
-    /// Delete a workflow. `true` when a row was removed.
+    /// Delete a workflow. `true` when a row was removed; `false` also when
+    /// the workflow under this id was created at another time than
+    /// `created_ms` (see [`Self::set_workflow_enabled`]).
     ///
     /// # Errors
     /// [`StoreError::Db`] on a read or delete failure.
-    pub async fn delete_workflow(&self, workflow_id: u32) -> Result<bool, StoreError> {
+    pub async fn delete_workflow(
+        &self,
+        workflow_id: u32,
+        created_ms: i64,
+    ) -> Result<bool, StoreError> {
         let _write = self.writes.lock().await;
-        if self.workflow(workflow_id).await?.is_none() {
+        if self
+            .workflow(workflow_id)
+            .await?
+            .is_none_or(|w| w.created_ms != created_ms)
+        {
             return Ok(false);
         }
         self.workflows
@@ -452,16 +474,60 @@ impl MetaStore {
 
     /// Write workflow rows back, under the caller's write lock (part of
     /// [`Self::import`]). Upserts on the id, so importing twice changes
-    /// nothing.
+    /// nothing. A row is skipped when [`Self::add_workflow`] would refuse it:
+    /// a bad name, filter, algorithm or action list, a name another workflow
+    /// already has, or an action whose definition is missing or retired
+    /// (definitions are imported first). Kept rows keep their id and action
+    /// order; the name and filename filter are stored trimmed.
     pub(super) async fn import_workflows_locked(
         &self,
         rows: &[WorkflowRow],
     ) -> Result<(), StoreError> {
+        let defs = self.definitions().await?;
+        let local = self.workflows().await?;
+        let mut names: Vec<(u32, String)> = local
+            .iter()
+            .map(|w| (w.workflow_id, w.name.clone()))
+            .collect();
         for w in rows {
+            let as_new = NewWorkflow {
+                name: w.name.clone(),
+                enabled: w.enabled,
+                sort_order: w.sort_order,
+                filename_filter: w.filename_filter.clone(),
+                match_algorithm: w.match_algorithm,
+                match_pattern: w.match_pattern.clone(),
+                match_insensitive: w.match_insensitive,
+                actions: w.actions.clone(),
+            };
+            let Ok(name) = check(&w.name, &as_new) else {
+                continue;
+            };
+            if names
+                .iter()
+                .any(|(id, n)| *id != w.workflow_id && n.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let defined = w.actions.iter().all(|a| {
+                let (WorkflowAction::Assign(kind, id) | WorkflowAction::Remove(kind, id)) = *a;
+                defs.iter()
+                    .any(|d| d.kind == kind && d.definition_id == id && !d.retired)
+            });
+            if !defined {
+                continue;
+            }
+            names.retain(|(id, _)| *id != w.workflow_id);
+            names.push((w.workflow_id, name.clone()));
+            let row = WorkflowRow {
+                name,
+                filename_filter: w.filename_filter.as_ref().map(|f| f.trim().to_string()),
+                ..w.clone()
+            };
             upsert(
                 &self.workflows,
                 &[WORKFLOW_ID],
-                workflow_batch(w)?,
+                workflow_batch(&row)?,
                 workflows_schema(),
             )
             .await?;
@@ -495,6 +561,21 @@ mod tests {
         }
     }
 
+    fn row_of(id: u32, actions: Vec<WorkflowAction>) -> WorkflowRow {
+        WorkflowRow {
+            workflow_id: id,
+            name: format!("w{id}"),
+            enabled: true,
+            sort_order: 0,
+            filename_filter: None,
+            match_algorithm: 0,
+            match_pattern: String::new(),
+            match_insensitive: true,
+            actions,
+            created_ms: 0,
+        }
+    }
+
     #[cfg(feature = "matching")]
     fn row(id: u32, order: i32, actions: Vec<WorkflowAction>) -> WorkflowRow {
         WorkflowRow {
@@ -523,6 +604,18 @@ mod tests {
         assert!(!glob_matches("inv-??.pdf", "inv-7.pdf"));
         assert!(!glob_matches("[ab].pdf", "a.pdf"), "sets are literal");
         assert!(glob_matches("[ab].pdf", "[AB].pdf"));
+    }
+
+    /// `?` takes one character of the name even where its lowercase form is
+    /// two (`İ`), and a `*` in the name is not taken by the pattern's `*` as
+    /// a literal. Disable: lowercase whole strings before matching, or drop
+    /// the `p[pi] != '*'` test.
+    #[test]
+    fn globs_keep_character_boundaries_and_wildcards() {
+        assert!(glob_matches("?.pdf", "İ.pdf"));
+        assert!(glob_matches("*.pdf", "*invoice.pdf"));
+        assert!(glob_matches("*.pdf", "invoice.pdf"));
+        assert!(!glob_matches("?.pdf", "ab.pdf"));
     }
 
     /// Actions round-trip through their stored spelling; anything else is
@@ -634,7 +727,7 @@ mod tests {
             Err(MetaError::InvalidWorkflow(_))
         ));
         assert!(s
-            .set_workflow_enabled(got.workflow_id, false)
+            .set_workflow_enabled(got.workflow_id, got.created_ms, false)
             .await
             .expect("toggle"));
         assert!(
@@ -644,9 +737,15 @@ mod tests {
                 .expect("row")
                 .enabled
         );
-        assert!(!s.set_workflow_enabled(99, true).await.expect("toggle"));
-        assert!(s.delete_workflow(got.workflow_id).await.expect("delete"));
-        assert!(!s.delete_workflow(got.workflow_id).await.expect("delete"));
+        assert!(!s.set_workflow_enabled(99, 7, true).await.expect("toggle"));
+        assert!(s
+            .delete_workflow(got.workflow_id, got.created_ms)
+            .await
+            .expect("delete"));
+        assert!(!s
+            .delete_workflow(got.workflow_id, got.created_ms)
+            .await
+            .expect("delete"));
         assert_eq!(s.workflows().await.expect("list"), Vec::new());
     }
 
@@ -674,5 +773,57 @@ mod tests {
         assert_eq!(dst.workflows().await.expect("list"), Vec::new());
         dst.import(&snap, &HashSet::new()).await.expect("import");
         assert_eq!(dst.workflows().await.expect("list"), snap.workflows);
+    }
+
+    /// Import skips a workflow `add_workflow` would refuse, and the id after
+    /// the largest possible one is an error, not a wrap. Disable: import
+    /// every row as given, or allocate `m + 1`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_checks_rows_and_ids_do_not_wrap() {
+        let (_d, s) = fresh().await;
+        let tag = s
+            .create_definition(MetaKind::Tag, "T", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let ok = |id: u32, name: &str| WorkflowRow {
+            name: name.into(),
+            ..row_of(id, vec![WorkflowAction::Assign(MetaKind::Tag, tag)])
+        };
+        let mut snap = crate::archive_meta::MetaSnapshot {
+            definitions: s.definitions().await.expect("defs"),
+            ..Default::default()
+        };
+        let mut auto = ok(1, "auto");
+        auto.match_algorithm = 6;
+        snap.workflows.push(auto);
+        snap.workflows.push(WorkflowRow {
+            actions: Vec::new(),
+            ..ok(2, "empty")
+        });
+        snap.workflows.push(WorkflowRow {
+            actions: vec![WorkflowAction::Assign(MetaKind::Tag, 999)],
+            ..ok(3, "missing")
+        });
+        snap.workflows.push(ok(4, " Kept "));
+        snap.workflows.push(ok(5, "kept"));
+        snap.workflows.push(ok(u32::MAX, "last"));
+        s.import(&snap, &HashSet::new()).await.expect("import");
+        let got: Vec<(u32, String)> = s
+            .workflows()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|w| (w.workflow_id, w.name))
+            .collect();
+        assert_eq!(got, vec![(4, "Kept".into()), (u32::MAX, "last".into())]);
+        assert!(matches!(
+            s.add_workflow(
+                &new("next", vec![WorkflowAction::Assign(MetaKind::Tag, tag)]),
+                9
+            )
+            .await,
+            Err(MetaError::InvalidWorkflow(_))
+        ));
     }
 }

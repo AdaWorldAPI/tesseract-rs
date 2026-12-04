@@ -43,9 +43,11 @@
       </ul>
       <form action="/workflows/{{ w.workflow_id }}/enabled" method="post">
         <input type="hidden" name="enabled" value="{% if w.enabled %}false{% else %}true{% endif %}">
+        <input type="hidden" name="created" value="{{ w.created_ms }}">
         <button type="submit" class="secondary">{% if w.enabled %}{{ self.t("Disable") }}{% else %}{{ self.t("Enable") }}{% endif %}</button>
       </form>
       <form action="/workflows/{{ w.workflow_id }}/delete" method="post" onsubmit="return confirm('{{ self.t("Delete this workflow?") }}');">
+        <input type="hidden" name="created" value="{{ w.created_ms }}">
         <button type="submit" class="danger">{{ self.t("Delete workflow") }}</button>
       </form>
     </li>

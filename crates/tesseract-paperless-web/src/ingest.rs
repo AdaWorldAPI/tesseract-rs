@@ -411,13 +411,17 @@ pub async fn ingest_for_customer(
     let display_name = filename.clone().unwrap_or_default();
     let st = state.clone();
     let hex_for_index = hex.clone();
-    tokio::task::spawn_blocking(move || {
+    // The index result is reported only after the rules and workflows below
+    // have run: the document is already committed, and a retry of the same
+    // file takes the duplicate path, so returning here would leave it without
+    // its rule assignments and workflow actions for good.
+    let indexed = tokio::task::spawn_blocking(move || {
         st.search
             .index_document(&hex_for_index, &display_name, &text_for_search)
     })
     .await
-    .map_err(|e| IngestError::Task(e.to_string()))?
-    .map_err(IngestError::Search)?;
+    .map_err(|e| IngestError::Task(e.to_string()))
+    .and_then(|r| r.map_err(IngestError::Search));
 
     // S-8 at ingest (spec R8): assign what the non-AUTO definitions' rules
     // match. The document is already archived, so a failure here is logged,
@@ -431,6 +435,7 @@ pub async fn ingest_for_customer(
     // The metadata the rules may have assigned. A failure there never fails
     // the upload (`docs/RECOVERY.md` §4).
     state.replicate_metadata();
+    indexed?;
 
     Ok(IngestOutcome::Stored {
         hash_hex: hex,
