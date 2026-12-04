@@ -238,7 +238,7 @@
       <select name="path_id" aria-label="{{ self.t("Storage path") }}">
         <option value="">{{ self.t("none") }}</option>
         {% for o in storage_path_options %}
-        <option value="{{ o.definition_id }}"{% if storage_path == Some(o.definition_id) %} selected{% endif %}>{{ o.name }}</option>
+        <option value="{{ o.path_id }}"{% if o.selected %} selected{% endif %}>{{ o.name }}</option>
         {% endfor %}
       </select>
       <button type="submit" class="act">{{ self.t("Set storage path") }}</button>

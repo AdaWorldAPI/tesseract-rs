@@ -337,12 +337,17 @@ pub fn check_template(t: &str) -> Result<(), &'static str> {
 /// as `none`, as in paperless-ngx.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PathContext {
+    /// The assigned correspondent's name.
     pub correspondent: Option<String>,
+    /// The assigned document type's name.
     pub document_type: Option<String>,
+    /// The document's title.
     pub title: Option<String>,
     /// `YYYY-MM-DD`.
     pub created_day: Option<String>,
+    /// The archive serial number.
     pub asn: Option<u32>,
+    /// The uploaded file's name.
     pub original_name: Option<String>,
     /// Tag names; joined with `,` in name order.
     pub tags: Vec<String>,

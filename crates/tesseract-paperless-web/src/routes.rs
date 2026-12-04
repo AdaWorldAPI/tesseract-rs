@@ -1534,15 +1534,21 @@ struct DocumentDetailTemplate {
     /// order (paperless-ngx's previous / next).
     newer: Option<String>,
     older: Option<String>,
-    /// The storage path chosen for the document, if any.
-    storage_path: Option<u32>,
     /// The storage paths that can be chosen (not retired), plus the current one.
-    storage_path_options: Vec<OptionView>,
+    storage_path_options: Vec<PathOption>,
     /// The document's storage path filled in; empty without one.
     rendered_path: String,
     /// One entry per usable custom field, plus retired fields with a value.
     custom_fields: Vec<FieldEntryView>,
     error: Option<String>,
+}
+
+/// One storage path in the document page's select.
+struct PathOption {
+    path_id: u32,
+    name: String,
+    /// The document's current storage path.
+    selected: bool,
 }
 
 /// One custom field on the document page.
@@ -1763,7 +1769,6 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         notes: Vec::new(),
         newer: None,
         older: None,
-        storage_path: None,
         storage_path_options: Vec::new(),
         rendered_path: String::new(),
         custom_fields: Vec::new(),
@@ -1884,7 +1889,7 @@ async fn document_detail_page(
             ))
         }
     };
-    let (paths, path_id, fields, values) = match (
+    let (paths, path_id, custom_defs, values) = match (
         meta.storage_paths().await,
         meta.path_of(&hash).await,
         meta.custom_fields().await,
@@ -1930,12 +1935,13 @@ async fn document_detail_page(
     let storage_path_options = paths
         .iter()
         .filter(|p| !p.retired || Some(p.path_id) == path_id)
-        .map(|p| OptionView {
-            definition_id: p.path_id,
+        .map(|p| PathOption {
+            path_id: p.path_id,
             name: p.name.clone(),
+            selected: Some(p.path_id) == path_id,
         })
         .collect();
-    let custom_fields = fields
+    let custom_fields = custom_defs
         .iter()
         .filter_map(|f| {
             let value = values
@@ -2010,7 +2016,6 @@ async fn document_detail_page(
         notes,
         newer,
         older,
-        storage_path: path_id,
         storage_path_options,
         rendered_path,
         custom_fields,
