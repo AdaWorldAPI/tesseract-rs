@@ -56,6 +56,9 @@ const MATCH_PATTERN: &str = "match_pattern";
 const MATCH_INSENSITIVE: &str = "match_insensitive";
 const ACTIONS: &str = "actions";
 const CREATED_MS: &str = "created_ms";
+/// A deleted workflow stays as a row with this set, so its id is never given
+/// to another workflow.
+const DELETED: &str = "deleted";
 
 /// Highest matching algorithm a workflow accepts (`5`, fuzzy). Auto (`6`) is
 /// the learned classifier, which never matches here, so a workflow with it
@@ -269,10 +272,11 @@ pub(super) fn workflows_schema() -> SchemaRef {
         Field::new(MATCH_INSENSITIVE, DataType::Boolean, false),
         Field::new(ACTIONS, DataType::Utf8, false),
         Field::new(CREATED_MS, DataType::Int64, false),
+        Field::new(DELETED, DataType::Boolean, false),
     ]))
 }
 
-fn workflow_batch(w: &WorkflowRow) -> Result<RecordBatch, StoreError> {
+fn workflow_batch(w: &WorkflowRow, deleted: bool) -> Result<RecordBatch, StoreError> {
     let actions = w
         .actions
         .iter()
@@ -292,12 +296,14 @@ fn workflow_batch(w: &WorkflowRow) -> Result<RecordBatch, StoreError> {
             Arc::new(BooleanArray::from(vec![w.match_insensitive])),
             Arc::new(StringArray::from(vec![actions.as_str()])),
             Arc::new(Int64Array::from(vec![w.created_ms])),
+            Arc::new(BooleanArray::from(vec![deleted])),
         ],
     )
     .map_err(|_| StoreError::Malformed("workflows batch assembly"))
 }
 
-fn workflows_from_batches(batches: &[RecordBatch]) -> Result<Vec<WorkflowRow>, StoreError> {
+/// Every stored row with whether it is deleted, in run order.
+fn workflows_from_batches(batches: &[RecordBatch]) -> Result<Vec<(WorkflowRow, bool)>, StoreError> {
     let mut out = Vec::new();
     for batch in batches {
         let id = super::typed::<UInt32Array>(batch, WORKFLOW_ID)?;
@@ -310,6 +316,7 @@ fn workflows_from_batches(batches: &[RecordBatch]) -> Result<Vec<WorkflowRow>, S
         let insensitive = super::typed::<BooleanArray>(batch, MATCH_INSENSITIVE)?;
         let actions = super::typed::<StringArray>(batch, ACTIONS)?;
         let created = super::typed::<Int64Array>(batch, CREATED_MS)?;
+        let deleted = super::typed::<BooleanArray>(batch, DELETED)?;
         for i in 0..batch.num_rows() {
             let parsed = actions
                 .value(i)
@@ -318,21 +325,24 @@ fn workflows_from_batches(batches: &[RecordBatch]) -> Result<Vec<WorkflowRow>, S
                 .map(WorkflowAction::parse)
                 .collect::<Option<Vec<_>>>()
                 .ok_or(StoreError::Malformed(ACTIONS))?;
-            out.push(WorkflowRow {
-                workflow_id: id.value(i),
-                name: name.value(i).to_string(),
-                enabled: enabled.value(i),
-                sort_order: order.value(i),
-                filename_filter: (!filter.is_null(i)).then(|| filter.value(i).to_string()),
-                match_algorithm: algorithm.value(i),
-                match_pattern: pattern.value(i).to_string(),
-                match_insensitive: insensitive.value(i),
-                actions: parsed,
-                created_ms: created.value(i),
-            });
+            out.push((
+                WorkflowRow {
+                    workflow_id: id.value(i),
+                    name: name.value(i).to_string(),
+                    enabled: enabled.value(i),
+                    sort_order: order.value(i),
+                    filename_filter: (!filter.is_null(i)).then(|| filter.value(i).to_string()),
+                    match_algorithm: algorithm.value(i),
+                    match_pattern: pattern.value(i).to_string(),
+                    match_insensitive: insensitive.value(i),
+                    actions: parsed,
+                    created_ms: created.value(i),
+                },
+                deleted.value(i),
+            ));
         }
     }
-    out.sort_by_key(|w| (w.sort_order, w.workflow_id));
+    out.sort_by_key(|(w, _)| (w.sort_order, w.workflow_id));
     Ok(out)
 }
 
@@ -343,7 +353,10 @@ impl MetaStore {
     /// As [`Self::definitions`].
     pub async fn workflows(&self) -> Result<Vec<WorkflowRow>, StoreError> {
         let batches = collect(&self.workflows, None).await?;
-        workflows_from_batches(&batches)
+        Ok(workflows_from_batches(&batches)?
+            .into_iter()
+            .filter_map(|(w, deleted)| (!deleted).then_some(w))
+            .collect())
     }
 
     /// The workflow with this id.
@@ -353,10 +366,13 @@ impl MetaStore {
     pub async fn workflow(&self, workflow_id: u32) -> Result<Option<WorkflowRow>, StoreError> {
         let predicate = format!("{WORKFLOW_ID} = {workflow_id}");
         let batches = collect(&self.workflows, Some(predicate)).await?;
-        Ok(workflows_from_batches(&batches)?.into_iter().next())
+        Ok(workflows_from_batches(&batches)?
+            .into_iter()
+            .find_map(|(w, deleted)| (!deleted).then_some(w)))
     }
 
-    /// Store a new workflow with the next free id. The name is trimmed and
+    /// Store a new workflow under an id no workflow, deleted or not, has held.
+    /// The name is trimmed and
     /// must be unique; every action must name a live definition.
     ///
     /// # Errors
@@ -388,9 +404,11 @@ impl MetaStore {
                 });
             }
         }
-        let next = existing
+        // Deleted workflows count too: their ids are never given out again,
+        // so a form loaded before a delete cannot reach a new workflow.
+        let next = workflows_from_batches(&collect(&self.workflows, None).await?)?
             .iter()
-            .map(|e| e.workflow_id)
+            .map(|(e, _)| e.workflow_id)
             .max()
             .map_or(Some(1), |m| m.checked_add(1))
             .ok_or(MetaError::InvalidWorkflow("no workflow id is left"))?;
@@ -409,7 +427,7 @@ impl MetaStore {
         upsert(
             &self.workflows,
             &[WORKFLOW_ID],
-            workflow_batch(&row)?,
+            workflow_batch(&row, false)?,
             workflows_schema(),
         )
         .await?;
@@ -418,8 +436,8 @@ impl MetaStore {
 
     /// Turn a workflow on or off. `false` when there is no such workflow, or
     /// when the workflow under this id was created at another time than
-    /// `created_ms`: an id freed by a delete can be given to a new workflow,
-    /// and a page loaded before that must not change the new one.
+    /// `created_ms`. Ids are never reused, so the id alone already names one
+    /// workflow; the creation time is a second check on what the page shows.
     ///
     /// # Errors
     /// [`StoreError::Db`] on a read or write failure.
@@ -440,14 +458,15 @@ impl MetaStore {
         upsert(
             &self.workflows,
             &[WORKFLOW_ID],
-            workflow_batch(&row)?,
+            workflow_batch(&row, false)?,
             workflows_schema(),
         )
         .await?;
         Ok(true)
     }
 
-    /// Delete a workflow. `true` when a row was removed; `false` also when
+    /// Delete a workflow. Its row stays, marked deleted, so the id is never
+    /// given out again. `true` when a workflow was deleted; `false` also when
     /// the workflow under this id was created at another time than
     /// `created_ms` (see [`Self::set_workflow_enabled`]).
     ///
@@ -459,16 +478,19 @@ impl MetaStore {
         created_ms: i64,
     ) -> Result<bool, StoreError> {
         let _write = self.writes.lock().await;
-        if self
-            .workflow(workflow_id)
-            .await?
-            .is_none_or(|w| w.created_ms != created_ms)
-        {
+        let Some(row) = self.workflow(workflow_id).await? else {
+            return Ok(false);
+        };
+        if row.created_ms != created_ms {
             return Ok(false);
         }
-        self.workflows
-            .delete(&format!("{WORKFLOW_ID} = {workflow_id}"))
-            .await?;
+        upsert(
+            &self.workflows,
+            &[WORKFLOW_ID],
+            workflow_batch(&row, true)?,
+            workflows_schema(),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -477,19 +499,31 @@ impl MetaStore {
     /// nothing. A row is skipped when [`Self::add_workflow`] would refuse it:
     /// a bad name, filter, algorithm or action list, a name another workflow
     /// already has, or an action whose definition is missing or retired
-    /// (definitions are imported first). Kept rows keep their id and action
-    /// order; the name and filename filter are stored trimmed.
+    /// (definitions are imported first), or an id a deleted workflow here
+    /// held, since deleted ids are never reused. Kept rows keep their id and
+    /// action order; the name and filename filter are stored trimmed.
     pub(super) async fn import_workflows_locked(
         &self,
         rows: &[WorkflowRow],
     ) -> Result<(), StoreError> {
         let defs = self.definitions().await?;
-        let local = self.workflows().await?;
+        let all = workflows_from_batches(&collect(&self.workflows, None).await?)?;
+        let deleted_ids: Vec<u32> = all
+            .iter()
+            .filter_map(|(w, deleted)| deleted.then_some(w.workflow_id))
+            .collect();
+        let local: Vec<WorkflowRow> = all
+            .into_iter()
+            .filter_map(|(w, deleted)| (!deleted).then_some(w))
+            .collect();
         let mut names: Vec<(u32, String)> = local
             .iter()
             .map(|w| (w.workflow_id, w.name.clone()))
             .collect();
         for w in rows {
+            if deleted_ids.contains(&w.workflow_id) {
+                continue;
+            }
             let as_new = NewWorkflow {
                 name: w.name.clone(),
                 enabled: w.enabled,
@@ -527,7 +561,7 @@ impl MetaStore {
             upsert(
                 &self.workflows,
                 &[WORKFLOW_ID],
-                workflow_batch(&row)?,
+                workflow_batch(&row, false)?,
                 workflows_schema(),
             )
             .await?;
@@ -773,6 +807,47 @@ mod tests {
         assert_eq!(dst.workflows().await.expect("list"), Vec::new());
         dst.import(&snap, &HashSet::new()).await.expect("import");
         assert_eq!(dst.workflows().await.expect("list"), snap.workflows);
+    }
+
+    /// A workflow deleted and recreated in the same millisecond gets a new id,
+    /// so a form loaded before the delete reaches nothing; an import does not
+    /// bring the deleted id back. Disable: allocate ids from live rows only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleted_ids_are_never_reused() {
+        let (_d, s) = fresh().await;
+        let tag = s
+            .create_definition(MetaKind::Tag, "T", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let w = new("W", vec![WorkflowAction::Assign(MetaKind::Tag, tag)]);
+        let old = s.add_workflow(&w, 5).await.expect("add");
+        assert!(s
+            .delete_workflow(old.workflow_id, old.created_ms)
+            .await
+            .expect("delete"));
+        let new_row = s.add_workflow(&w, 5).await.expect("re-add");
+        assert_ne!(new_row.workflow_id, old.workflow_id);
+        assert!(!s
+            .set_workflow_enabled(old.workflow_id, old.created_ms, false)
+            .await
+            .expect("stale toggle"));
+        assert!(!s
+            .delete_workflow(old.workflow_id, old.created_ms)
+            .await
+            .expect("stale delete"));
+        assert_eq!(s.workflows().await.expect("list"), vec![new_row.clone()]);
+        let snap = crate::archive_meta::MetaSnapshot {
+            definitions: s.definitions().await.expect("defs"),
+            workflows: vec![WorkflowRow {
+                name: "Revived".into(),
+                ..old.clone()
+            }],
+            ..Default::default()
+        };
+        s.import(&snap, &HashSet::new()).await.expect("import");
+        assert_eq!(s.workflows().await.expect("list"), vec![new_row]);
+        assert_eq!(s.workflow(old.workflow_id).await.expect("get"), None);
     }
 
     /// Import skips a workflow `add_workflow` would refuse, and the id after
