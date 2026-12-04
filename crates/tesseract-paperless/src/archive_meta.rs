@@ -628,6 +628,15 @@ fn sql_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+/// `'a', 'b', ...` for an SQL `IN` list.
+fn sql_in_list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|v| format!("'{}'", sql_quote(v)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn typed<'a, T: 'static>(batch: &'a RecordBatch, name: &'static str) -> Result<&'a T, StoreError> {
     batch
         .column_by_name(name)
@@ -1228,6 +1237,93 @@ impl MetaStore {
             assignments_schema(),
         )
         .await?;
+        Ok(())
+    }
+
+    /// [`Self::assign`] for many documents at once: one definition check, one
+    /// delete for a single-valued kind and one write for every row, so a batch
+    /// costs the same few table versions as one document. An empty list is a
+    /// no-op. Whether each document exists is the caller's check.
+    ///
+    /// # Errors
+    /// As [`Self::assign`]; on an unknown or retired definition nothing is
+    /// written.
+    pub async fn assign_many(
+        &self,
+        hashes: &[String],
+        kind: MetaKind,
+        definition_id: u32,
+        source: Source,
+        now_ms: i64,
+    ) -> Result<(), MetaError> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let _write = self.writes.lock().await;
+        let def = self.find_definition(kind, definition_id).await?;
+        if def.retired {
+            return Err(MetaError::UnknownDefinition {
+                kind,
+                definition_id,
+            });
+        }
+        if kind.is_single_valued() {
+            let predicate = format!(
+                "{} IN ({}) AND {} = '{}'",
+                col::HASH,
+                sql_in_list(hashes),
+                col::KIND,
+                kind.as_str()
+            );
+            self.assignments.delete(&predicate).await?;
+        }
+        let n = hashes.len();
+        let batch = RecordBatch::try_new(
+            assignments_schema(),
+            vec![
+                Arc::new(StringArray::from_iter_values(hashes.iter())),
+                Arc::new(StringArray::from(vec![kind.as_str(); n])),
+                Arc::new(UInt32Array::from(vec![definition_id; n])),
+                Arc::new(StringArray::from(vec![source.as_str(); n])),
+                Arc::new(Int64Array::from(vec![now_ms; n])),
+            ],
+        )
+        .map_err(|_| StoreError::Malformed("assignments batch assembly"))?;
+        upsert(
+            &self.assignments,
+            &[col::HASH, col::KIND, col::DEFINITION_ID],
+            batch,
+            assignments_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// [`Self::unassign`] for many documents at once, in one delete. Absent
+    /// assignments are not an error; an empty list is a no-op.
+    ///
+    /// # Errors
+    /// [`StoreError::Db`] on a delete failure.
+    pub async fn unassign_many(
+        &self,
+        hashes: &[String],
+        kind: MetaKind,
+        definition_id: u32,
+    ) -> Result<(), StoreError> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let _write = self.writes.lock().await;
+        let predicate = format!(
+            "{} IN ({}) AND {} = '{}' AND {} = {}",
+            col::HASH,
+            sql_in_list(hashes),
+            col::KIND,
+            kind.as_str(),
+            col::DEFINITION_ID,
+            definition_id
+        );
+        self.assignments.delete(&predicate).await?;
         Ok(())
     }
 
@@ -1890,6 +1986,46 @@ impl MetaStore {
         Ok(())
     }
 
+    /// [`Self::trash`] for many documents at once, in one write. Documents
+    /// already in the trash keep their first `trashed_ms` and `trashed_by`;
+    /// an empty list is a no-op.
+    ///
+    /// # Errors
+    /// [`MetaError::Store`] on a store failure.
+    pub async fn trash_many(
+        &self,
+        hashes: &[String],
+        now_ms: i64,
+        by: Option<&str>,
+    ) -> Result<(), MetaError> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let _write = self.writes.lock().await;
+        let already = self.trashed().await?;
+        let fresh: Vec<&String> = hashes
+            .iter()
+            .filter(|h| !already.contains_key(*h))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let n = fresh.len();
+        let batch = RecordBatch::try_new(
+            trash_schema(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    fresh.iter().map(|h| h.as_str()),
+                )),
+                Arc::new(Int64Array::from(vec![now_ms; n])),
+                Arc::new(StringArray::from(vec![by; n])),
+            ],
+        )
+        .map_err(|_| StoreError::Malformed("trash batch assembly"))?;
+        upsert(&self.trash, &[col::HASH], batch, trash_schema()).await?;
+        Ok(())
+    }
+
     /// Take a document out of the trash. `true` when it was there.
     ///
     /// # Errors
@@ -2495,6 +2631,131 @@ mod tests {
             wrong_kind,
             Err(MetaError::UnknownDefinition { .. })
         ));
+    }
+
+    fn hs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Bulk edit. A single-valued kind is replaced on every listed document
+    /// and on no other; a tag is added beside the tags already there.
+    /// Disables: drop the delete (two correspondents remain), or widen it to
+    /// the whole kind (the unlisted document loses its correspondent).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assign_many_replaces_single_valued_kinds_on_the_listed_documents_only() {
+        let (_d, s) = fresh().await;
+        s.create_definition(MetaKind::Correspondent, "old", 1)
+            .await
+            .expect("old");
+        s.create_definition(MetaKind::Correspondent, "new", 2)
+            .await
+            .expect("new");
+        s.create_definition(MetaKind::Tag, "a", 3).await.expect("a");
+        s.create_definition(MetaKind::Tag, "b", 4).await.expect("b");
+        for h in ["h1", "h2", "h3"] {
+            s.assign(h, MetaKind::Correspondent, 0, Source::Manual, 5)
+                .await
+                .expect("c");
+            s.assign(h, MetaKind::Tag, 0, Source::Manual, 5)
+                .await
+                .expect("t");
+        }
+        let batch = hs(&["h1", "h2"]);
+        s.assign_many(&batch, MetaKind::Correspondent, 1, Source::Manual, 6)
+            .await
+            .expect("bulk correspondent");
+        s.assign_many(&batch, MetaKind::Tag, 1, Source::Manual, 6)
+            .await
+            .expect("bulk tag");
+        let of = |rows: Vec<AssignmentRow>, kind: MetaKind| -> Vec<u32> {
+            let mut v: Vec<u32> = rows
+                .into_iter()
+                .filter(|r| r.kind == kind)
+                .map(|r| r.definition_id)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        for h in ["h1", "h2"] {
+            let rows = s.assignments_for(h).await.expect("for");
+            assert_eq!(of(rows.clone(), MetaKind::Correspondent), vec![1], "{h}");
+            assert_eq!(
+                of(rows, MetaKind::Tag),
+                vec![0, 1],
+                "{h}: the tag is added, not replaced"
+            );
+        }
+        let rows = s.assignments_for("h3").await.expect("for");
+        assert_eq!(
+            of(rows.clone(), MetaKind::Correspondent),
+            vec![0],
+            "h3 was not listed"
+        );
+        assert_eq!(of(rows, MetaKind::Tag), vec![0]);
+    }
+
+    /// A refused definition writes nothing, on any document.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assign_many_with_a_retired_definition_writes_nothing() {
+        let (_d, s) = fresh().await;
+        s.create_definition(MetaKind::Tag, "t", 1).await.expect("t");
+        s.retire_definition(MetaKind::Tag, 0).await.expect("retire");
+        let r = s
+            .assign_many(&hs(&["h1", "h2"]), MetaKind::Tag, 0, Source::Manual, 2)
+            .await;
+        assert!(matches!(r, Err(MetaError::UnknownDefinition { .. })));
+        assert!(s.all_assignments().await.expect("all").is_empty());
+    }
+
+    /// Disable: drop the definition-id clause (h1 also loses tag 0).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unassign_many_removes_one_definition_from_the_listed_documents() {
+        let (_d, s) = fresh().await;
+        s.create_definition(MetaKind::Tag, "a", 1).await.expect("a");
+        s.create_definition(MetaKind::Tag, "b", 2).await.expect("b");
+        for h in ["h1", "h2", "h3"] {
+            s.assign(h, MetaKind::Tag, 0, Source::Manual, 3)
+                .await
+                .expect("a");
+            s.assign(h, MetaKind::Tag, 1, Source::Manual, 3)
+                .await
+                .expect("b");
+        }
+        s.unassign_many(&hs(&["h1", "h2"]), MetaKind::Tag, 1)
+            .await
+            .expect("bulk unassign");
+        for (h, want) in [("h1", vec![0]), ("h2", vec![0]), ("h3", vec![0, 1])] {
+            let mut got: Vec<u32> = s
+                .assignments_for(h)
+                .await
+                .expect("for")
+                .into_iter()
+                .map(|r| r.definition_id)
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "{h}");
+        }
+    }
+
+    /// A document already in the trash keeps when and by whom it was trashed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trash_many_keeps_an_earlier_trash_entry() {
+        let (_d, s) = fresh().await;
+        s.trash("h1", 10, Some("first")).await.expect("trash");
+        s.trash_many(&hs(&["h1", "h2"]), 20, Some("bulk"))
+            .await
+            .expect("bulk trash");
+        let t = s.trashed().await.expect("trashed");
+        assert_eq!(t.len(), 2);
+        assert_eq!(
+            (t["h1"].trashed_ms, t["h1"].trashed_by.as_deref()),
+            (10, Some("first"))
+        );
+        assert_eq!(
+            (t["h2"].trashed_ms, t["h2"].trashed_by.as_deref()),
+            (20, Some("bulk"))
+        );
+        assert!(!s.is_trashed("h3").await.expect("is"));
     }
 
     /// G5 support. Disable: make `assign` (or `unassign`) call
