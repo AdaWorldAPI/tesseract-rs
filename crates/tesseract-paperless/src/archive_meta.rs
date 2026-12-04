@@ -2422,7 +2422,11 @@ impl MetaStore {
             .await?;
         self.import_trash_locked(&snapshot.trash, live_hashes)
             .await?;
-        self.import_fields_locked(snapshot, live_hashes).await
+        // A held retry (no saved views) keeps the live storage path and field
+        // definitions: they belong to no document, and the old snapshot would
+        // undo local renames and retirements.
+        self.import_fields_locked(snapshot, live_hashes, !saved_views)
+            .await
     }
 }
 

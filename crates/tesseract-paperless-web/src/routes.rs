@@ -2958,7 +2958,7 @@ fn meta_fail(e: &MetaError) -> Response {
         | MetaError::InvalidField(_)
         | MetaError::InvalidTemplate(_)
         | MetaError::InvalidValue(_) => StatusCode::BAD_REQUEST,
-        | MetaError::InvalidShareLink(_) => StatusCode::BAD_REQUEST,
+        MetaError::InvalidShareLink(_) => StatusCode::BAD_REQUEST,
         MetaError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     fail(status, e.to_string())
@@ -3485,12 +3485,15 @@ async fn document_fields(
                 .map_err(|why| fail(StatusCode::BAD_REQUEST, format!("{}: {why}", field.name)))?;
         }
     }
-    let now = now_unix_ms();
-    for (id, value) in &wanted {
-        meta.set_field_value(&hash, *id, Some(value), now)
-            .await
-            .map_err(|e| meta_fail(&e))?;
-    }
+    // Checked again and written under one lock, so a field retired since the
+    // check above fails the whole form instead of saving part of it.
+    let batch: Vec<(u32, Option<&str>)> = wanted
+        .iter()
+        .map(|(id, value)| (*id, Some(value.as_str())))
+        .collect();
+    meta.set_field_values(&hash, &batch, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
     state.replicate_metadata();
     Ok(back_to_document(&hash, from.as_deref()))
 }

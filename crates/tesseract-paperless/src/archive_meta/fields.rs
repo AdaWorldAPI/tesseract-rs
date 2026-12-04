@@ -938,17 +938,46 @@ impl MetaStore {
         value: Option<&str>,
         now_ms: i64,
     ) -> Result<(), MetaError> {
+        self.set_field_values(hash, &[(field_id, value)], now_ms)
+            .await
+    }
+
+    /// Set or clear several of a document's field values at once. Every value
+    /// is checked before anything is written, under one write lock, so a field
+    /// retired by a concurrent request either fails the whole batch or none of
+    /// it.
+    ///
+    /// # Errors
+    /// As [`Self::set_field_value`], for the first value that fails; nothing
+    /// is written then.
+    pub async fn set_field_values(
+        &self,
+        hash: &str,
+        values: &[(u32, Option<&str>)],
+        now_ms: i64,
+    ) -> Result<(), MetaError> {
         let _write = self.writes.lock().await;
-        let Some(field) = self
-            .custom_fields()
-            .await?
-            .into_iter()
-            .find(|f| f.field_id == field_id && !f.retired)
-        else {
-            return Err(MetaError::UnknownField(field_id));
-        };
-        let value = value.map(str::trim).filter(|v| !v.is_empty());
-        let Some(value) = value else {
+        let fields = self.custom_fields().await?;
+        let mut rows = Vec::new();
+        let mut clear = Vec::new();
+        for &(field_id, value) in values {
+            let Some(field) = fields.iter().find(|f| f.field_id == field_id && !f.retired) else {
+                return Err(MetaError::UnknownField(field_id));
+            };
+            match value.map(str::trim).filter(|v| !v.is_empty()) {
+                None => clear.push(field_id),
+                Some(v) => rows.push(FieldValueRow {
+                    content_sha256_hex: hash.to_string(),
+                    field_id,
+                    value: field
+                        .data_type
+                        .normalize(v)
+                        .map_err(MetaError::InvalidValue)?,
+                    updated_ms: now_ms,
+                }),
+            }
+        }
+        for field_id in clear {
             let predicate = format!(
                 "{} = '{}' AND {} = {}",
                 col::HASH,
@@ -957,25 +986,16 @@ impl MetaStore {
                 field_id
             );
             self.field_values.delete(&predicate).await?;
-            return Ok(());
-        };
-        let canonical = field
-            .data_type
-            .normalize(value)
-            .map_err(MetaError::InvalidValue)?;
-        let row = FieldValueRow {
-            content_sha256_hex: hash.to_string(),
-            field_id,
-            value: canonical,
-            updated_ms: now_ms,
-        };
-        upsert(
-            &self.field_values,
-            &[col::HASH, fcol::FIELD_ID],
-            field_values_batch(&[row])?,
-            field_values_schema(),
-        )
-        .await?;
+        }
+        if !rows.is_empty() {
+            upsert(
+                &self.field_values,
+                &[col::HASH, fcol::FIELD_ID],
+                field_values_batch(&rows)?,
+                field_values_schema(),
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -999,16 +1019,36 @@ impl MetaStore {
     /// Write a snapshot's storage paths, custom fields and their per-document
     /// rows back, under the caller's write lock. Per-document rows of documents
     /// not in `live_hashes` are skipped, a value its field's type refuses is
-    /// skipped, and ids are kept.
+    /// skipped, and ids are kept. With `keep_existing`, a storage path or
+    /// field whose id already exists is left as it is, so a held retry does
+    /// not undo a local rename or retirement.
     pub(super) async fn import_fields_locked(
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
+        keep_existing: bool,
     ) -> Result<(), StoreError> {
+        let (have_paths, have_fields): (HashSet<u32>, HashSet<u32>) = if keep_existing {
+            (
+                self.storage_paths()
+                    .await?
+                    .iter()
+                    .map(|p| p.path_id)
+                    .collect(),
+                self.custom_fields()
+                    .await?
+                    .iter()
+                    .map(|f| f.field_id)
+                    .collect(),
+            )
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
         let paths: Vec<StoragePathRow> = snapshot
             .storage_paths
             .iter()
             .filter(|p| check_template(&p.template).is_ok())
+            .filter(|p| !have_paths.contains(&p.path_id))
             .cloned()
             .collect();
         if !paths.is_empty() {
@@ -1035,11 +1075,17 @@ impl MetaStore {
             )
             .await?;
         }
-        if !snapshot.custom_fields.is_empty() {
+        let fields: Vec<CustomFieldRow> = snapshot
+            .custom_fields
+            .iter()
+            .filter(|f| !have_fields.contains(&f.field_id))
+            .cloned()
+            .collect();
+        if !fields.is_empty() {
             upsert(
                 &self.custom_fields,
                 &[fcol::FIELD_ID],
-                custom_fields_batch(&snapshot.custom_fields)?,
+                custom_fields_batch(&fields)?,
                 custom_fields_schema(),
             )
             .await?;
@@ -1297,6 +1343,94 @@ mod tests {
         assert_eq!(dst.path_of(&gone).await.expect("of"), None);
         assert_eq!(dst.values_for(&live).await.expect("for").len(), 1);
         assert_eq!(dst.values_for(&gone).await.expect("for"), Vec::new());
+    }
+
+    /// A batch with one retired field writes nothing, not even its valid
+    /// values; a batch of valid values writes all of them. Disable: write each
+    /// value as soon as it is checked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_field_batch_is_all_or_nothing() {
+        let (_d, s) = fresh().await;
+        let ok = s
+            .create_custom_field("Nummer", FieldType::Integer, 1)
+            .await
+            .expect("ok");
+        let gone = s
+            .create_custom_field("Alt", FieldType::Text, 1)
+            .await
+            .expect("gone");
+        s.retire_custom_field(gone.field_id).await.expect("retire");
+        let doc = h('a');
+        let err = s
+            .set_field_values(
+                &doc,
+                &[(ok.field_id, Some("5")), (gone.field_id, Some("x"))],
+                2,
+            )
+            .await
+            .expect_err("retired field");
+        assert!(matches!(err, MetaError::UnknownField(id) if id == gone.field_id));
+        assert_eq!(s.values_for(&doc).await.expect("for"), Vec::new());
+        let other = s
+            .create_custom_field("Zweit", FieldType::Text, 3)
+            .await
+            .expect("other");
+        s.set_field_values(
+            &doc,
+            &[(ok.field_id, Some("5")), (other.field_id, Some("y"))],
+            4,
+        )
+        .await
+        .expect("batch");
+        assert_eq!(s.values_for(&doc).await.expect("for").len(), 2);
+    }
+
+    /// A held retry keeps the live definitions: a field renamed and a path
+    /// retired after the first restore stay that way, while the retried
+    /// document's rows come back, and definitions missing locally are still
+    /// written. Disable: pass `false` for `keep_existing` in `import_inner`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_retry_keeps_local_definition_edits() {
+        let (_a, s) = fresh().await;
+        let p = s
+            .create_storage_path("Archiv", "{title}", 1)
+            .await
+            .expect("path");
+        let f = s
+            .create_custom_field("Kundennummer", FieldType::Integer, 1)
+            .await
+            .expect("field");
+        let doc = h('a');
+        s.set_document_path(std::slice::from_ref(&doc), Some(p.path_id), 2)
+            .await
+            .expect("set path");
+        s.set_field_value(&doc, f.field_id, Some("17"), 2)
+            .await
+            .expect("value");
+        let snap = s.export().await.expect("export");
+        s.rename_custom_field(f.field_id, "Kunde")
+            .await
+            .expect("rename");
+        s.retire_storage_path(p.path_id).await.expect("retire");
+        s.forget_document(&doc).await.expect("forget");
+        let live: HashSet<String> = std::iter::once(doc.clone()).collect();
+        s.import_held(&snap, &live).await.expect("held");
+        let fields = s.custom_fields().await.expect("fields");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "Kunde");
+        let paths = s.storage_paths().await.expect("paths");
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].retired);
+        assert_eq!(s.path_of(&doc).await.expect("of"), Some(p.path_id));
+        assert_eq!(s.values_for(&doc).await.expect("for").len(), 1);
+        // A definition missing locally is still restored.
+        let (_b, empty) = fresh().await;
+        empty.import_held(&snap, &live).await.expect("held");
+        assert_eq!(
+            empty.custom_fields().await.expect("fields")[0].name,
+            "Kundennummer"
+        );
+        assert_eq!(empty.storage_paths().await.expect("paths").len(), 1);
     }
 
     /// Forgetting a document removes its path and values; reconcile sweeps
