@@ -2439,10 +2439,13 @@ impl MetaStore {
 
     /// Write a snapshot back, keeping every definition id. Assignments and
     /// reviews whose document is not in `live_hashes` are dropped, as
-    /// [`Self::reconcile`] would drop them. Upserts, so importing the same
-    /// snapshot twice changes nothing. Returns the storage paths and fields
-    /// that were not written; a restore that holds documents passes them to
-    /// [`Self::import_held`].
+    /// [`Self::reconcile`] would drop them. Upserts, but importing the same
+    /// snapshot again can decide storage paths and fields differently: the
+    /// first import may have renamed the definition whose name made it reject
+    /// another. Only [`Self::import_resumed`] with the saved rejections (see
+    /// [`Self::plan_import_rejections`]) repeats the same result. Returns the
+    /// storage paths and fields that were not written; a restore that holds
+    /// documents passes them to [`Self::import_held`].
     ///
     /// # Errors
     /// [`StoreError::Db`] on a write failure.

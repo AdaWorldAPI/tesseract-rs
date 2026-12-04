@@ -7,7 +7,8 @@
 //! `{correspondent}/{created_year}/{title}`, that says where a document's
 //! original belongs. A document has at most one. The archive stores originals
 //! by content hash, so the path never moves bytes: [`render_storage_path`]
-//! turns it into the name the original is downloaded and exported under.
+//! fills it in for display on the document page. Originals are still
+//! downloaded under their upload name.
 //!
 //! | table | one row per | columns |
 //! |---|---|---|
@@ -699,6 +700,152 @@ fn checked_name(name: &str) -> Result<&str, MetaError> {
     }
 }
 
+/// The storage paths an import writes, the ids whose rows it restores, and
+/// the ids it rejects (sorted, without duplicates, `earlier` included).
+struct PathPlan {
+    write: Vec<StoragePathRow>,
+    ok: HashSet<u32>,
+    rejected: Vec<u32>,
+}
+
+/// Decide each snapshot storage path against `local`, writing nothing. A
+/// snapshot name is checked and trimmed as [`MetaStore::create_storage_path`]
+/// does; a name that fails the check rejects the path.
+fn decide_paths(
+    snapshot: &MetaSnapshot,
+    local: &[StoragePathRow],
+    held: bool,
+    earlier: &ImportRejections,
+) -> PathPlan {
+    let mut write: Vec<StoragePathRow> = Vec::new();
+    let mut ok: HashSet<u32> = HashSet::new();
+    let mut names: HashSet<String> = HashSet::new();
+    let mut rejected: Vec<u32> = Vec::new();
+    for p in &snapshot.storage_paths {
+        if ok.contains(&p.path_id) {
+            continue;
+        }
+        if check_template(&p.template).is_err() || earlier.storage_paths.contains(&p.path_id) {
+            rejected.push(p.path_id);
+            continue;
+        }
+        if let (true, Some(l)) = (held, local.iter().find(|l| l.path_id == p.path_id)) {
+            // The local path is kept. Its rows are restored only when it is
+            // the same definition (same creation time, possibly edited since);
+            // another path created later under this id is not.
+            if l.created_ms == p.created_ms {
+                ok.insert(p.path_id);
+            } else {
+                rejected.push(p.path_id);
+            }
+            continue;
+        }
+        let Ok(name) = checked_name(&p.name) else {
+            rejected.push(p.path_id);
+            continue;
+        };
+        let name_taken = names.contains(name)
+            || local
+                .iter()
+                .any(|l| l.path_id != p.path_id && l.name == name);
+        if name_taken {
+            rejected.push(p.path_id);
+            continue;
+        }
+        names.insert(name.to_string());
+        ok.insert(p.path_id);
+        write.push(StoragePathRow {
+            name: name.to_string(),
+            ..p.clone()
+        });
+    }
+    rejected.extend(&earlier.storage_paths);
+    rejected.sort_unstable();
+    rejected.dedup();
+    rejected.retain(|id| !ok.contains(id));
+    PathPlan {
+        write,
+        ok,
+        rejected,
+    }
+}
+
+/// [`PathPlan`] for custom fields: `types` holds the type of every field
+/// whose values the import restores.
+struct FieldPlan {
+    write: Vec<CustomFieldRow>,
+    types: std::collections::HashMap<u32, FieldType>,
+    rejected: Vec<u32>,
+}
+
+/// Decide each snapshot custom field against `local`, writing nothing. A
+/// field whose local definition under the same id has another type is
+/// rejected, values included: a value the local type happens to accept still
+/// means something else.
+fn decide_fields(
+    snapshot: &MetaSnapshot,
+    local: &[CustomFieldRow],
+    held: bool,
+    earlier: &ImportRejections,
+) -> FieldPlan {
+    let mut write: Vec<CustomFieldRow> = Vec::new();
+    let mut types: std::collections::HashMap<u32, FieldType> = std::collections::HashMap::new();
+    let mut names: HashSet<String> = HashSet::new();
+    let mut rejected: Vec<u32> = Vec::new();
+    for f in &snapshot.custom_fields {
+        if types.contains_key(&f.field_id) {
+            continue;
+        }
+        if earlier.custom_fields.contains(&f.field_id) {
+            rejected.push(f.field_id);
+            continue;
+        }
+        if let Some(l) = local.iter().find(|l| l.field_id == f.field_id) {
+            if l.data_type != f.data_type {
+                rejected.push(f.field_id);
+                continue;
+            }
+            if held {
+                // As for paths: values follow the local field only when it is
+                // the same definition, not a later one with this id.
+                if l.created_ms == f.created_ms {
+                    types.insert(f.field_id, l.data_type);
+                } else {
+                    rejected.push(f.field_id);
+                }
+                continue;
+            }
+        }
+        let Ok(name) = checked_name(&f.name) else {
+            rejected.push(f.field_id);
+            continue;
+        };
+        let name_taken = names.contains(name)
+            || local
+                .iter()
+                .any(|l| l.field_id != f.field_id && l.name == name);
+        if name_taken {
+            rejected.push(f.field_id);
+            continue;
+        }
+        names.insert(name.to_string());
+        types.insert(f.field_id, f.data_type);
+        write.push(CustomFieldRow {
+            name: name.to_string(),
+            ..f.clone()
+        });
+    }
+    rejected.extend(&earlier.custom_fields);
+    rejected.sort_unstable();
+    rejected.dedup();
+    rejected.retain(|id| !types.contains_key(id));
+    FieldPlan {
+        write,
+        types,
+        rejected,
+    }
+}
+
 impl MetaStore {
     /// Every storage path, retired ones included, by id.
     ///
@@ -1075,6 +1222,28 @@ impl MetaStore {
         field_values_from(&collect(&self.field_values, None).await?)
     }
 
+    /// What [`Self::import`] would reject from `snapshot` against the archive
+    /// as it is now, without writing anything. A first restore saves this
+    /// before it imports, so an interruption cannot change the decision: the
+    /// import may rename a definition, and deciding again afterwards could
+    /// accept a definition the first decision refused.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn plan_import_rejections(
+        &self,
+        snapshot: &MetaSnapshot,
+    ) -> Result<ImportRejections, StoreError> {
+        let _write = self.writes.lock().await;
+        let none = ImportRejections::default();
+        let paths = decide_paths(snapshot, &self.storage_paths().await?, false, &none);
+        let fields = decide_fields(snapshot, &self.custom_fields().await?, false, &none);
+        Ok(ImportRejections {
+            storage_paths: paths.rejected,
+            custom_fields: fields.rejected,
+        })
+    }
+
     /// The storage-path half of [`Self::import_fields_locked`]: write the
     /// accepted snapshot paths, then restore assignments only for paths
     /// that were written or kept.
@@ -1086,46 +1255,11 @@ impl MetaStore {
         earlier: &ImportRejections,
     ) -> Result<Vec<u32>, StoreError> {
         let local_paths = self.storage_paths().await?;
-
-        // Decide each snapshot path once. Rows that point at a path are
-        // restored only when its id is in `path_ok`: the snapshot definition
-        // was written, or it is kept locally under the same id.
-        let mut paths: Vec<StoragePathRow> = Vec::new();
-        let mut path_ok: HashSet<u32> = HashSet::new();
-        let mut path_names: HashSet<String> = HashSet::new();
-        let mut rejected: Vec<u32> = Vec::new();
-        for p in &snapshot.storage_paths {
-            if path_ok.contains(&p.path_id) {
-                continue;
-            }
-            if check_template(&p.template).is_err() || earlier.storage_paths.contains(&p.path_id) {
-                rejected.push(p.path_id);
-                continue;
-            }
-            let local = local_paths.iter().find(|l| l.path_id == p.path_id);
-            if let (true, Some(l)) = (held, local) {
-                // The local path is kept. Its rows are restored only when it
-                // is the same definition (same creation time, possibly edited
-                // since); another path created later under this id is not.
-                if l.created_ms == p.created_ms {
-                    path_ok.insert(p.path_id);
-                } else {
-                    rejected.push(p.path_id);
-                }
-                continue;
-            }
-            let name_taken = path_names.contains(&p.name)
-                || local_paths
-                    .iter()
-                    .any(|l| l.path_id != p.path_id && l.name == p.name);
-            if name_taken {
-                rejected.push(p.path_id);
-                continue;
-            }
-            path_names.insert(p.name.clone());
-            path_ok.insert(p.path_id);
-            paths.push(p.clone());
-        }
+        let PathPlan {
+            write: paths,
+            ok: path_ok,
+            rejected,
+        } = decide_paths(snapshot, &local_paths, held, earlier);
         if !paths.is_empty() {
             upsert(
                 &self.storage_paths,
@@ -1151,10 +1285,6 @@ impl MetaStore {
             )
             .await?;
         }
-        rejected.extend(&earlier.storage_paths);
-        rejected.sort_unstable();
-        rejected.dedup();
-        rejected.retain(|id| !path_ok.contains(id));
         Ok(rejected)
     }
 
@@ -1185,51 +1315,12 @@ impl MetaStore {
         let storage_paths = self
             .import_paths_locked(snapshot, live_hashes, held, earlier)
             .await?;
-        let mut rejected: Vec<u32> = Vec::new();
         let local_fields = self.custom_fields().await?;
-
-        // The same for fields. A field whose local definition under the same
-        // id has another type is rejected, values included: a value the
-        // local type happens to accept still means something else.
-        let mut fields: Vec<CustomFieldRow> = Vec::new();
-        let mut types: std::collections::HashMap<u32, FieldType> = std::collections::HashMap::new();
-        let mut field_names: HashSet<String> = HashSet::new();
-        for f in &snapshot.custom_fields {
-            if types.contains_key(&f.field_id) {
-                continue;
-            }
-            if earlier.custom_fields.contains(&f.field_id) {
-                rejected.push(f.field_id);
-                continue;
-            }
-            if let Some(l) = local_fields.iter().find(|l| l.field_id == f.field_id) {
-                if l.data_type != f.data_type {
-                    rejected.push(f.field_id);
-                    continue;
-                }
-                if held {
-                    // As for paths: values follow the local field only when it
-                    // is the same definition, not a later one with this id.
-                    if l.created_ms == f.created_ms {
-                        types.insert(f.field_id, l.data_type);
-                    } else {
-                        rejected.push(f.field_id);
-                    }
-                    continue;
-                }
-            }
-            let name_taken = field_names.contains(&f.name)
-                || local_fields
-                    .iter()
-                    .any(|l| l.field_id != f.field_id && l.name == f.name);
-            if name_taken {
-                rejected.push(f.field_id);
-                continue;
-            }
-            field_names.insert(f.name.clone());
-            types.insert(f.field_id, f.data_type);
-            fields.push(f.clone());
-        }
+        let FieldPlan {
+            write: fields,
+            types,
+            rejected,
+        } = decide_fields(snapshot, &local_fields, held, earlier);
         if !fields.is_empty() {
             upsert(
                 &self.custom_fields,
@@ -1259,10 +1350,6 @@ impl MetaStore {
             )
             .await?;
         }
-        rejected.extend(&earlier.custom_fields);
-        rejected.sort_unstable();
-        rejected.dedup();
-        rejected.retain(|id| !types.contains_key(id));
         Ok(ImportRejections {
             storage_paths,
             custom_fields: rejected,
@@ -2043,5 +2130,90 @@ mod tests {
                 vec!["Notiz".to_string(), "Datum".to_string()]
             )
         );
+    }
+
+    /// Planning decides what the import then decides, and writes nothing.
+    /// The snapshot renames local path 0 and brings path 1 under the name
+    /// path 0 had, so path 1 is rejected. Disable: plan with `held = true`.
+    #[tokio::test]
+    async fn planned_rejections_match_the_import_and_write_nothing() {
+        let (_d, s) = fresh().await;
+        let a = s
+            .create_storage_path("Archive", "{title}", 1)
+            .await
+            .expect("path");
+        let f = s
+            .create_custom_field("Notiz", FieldType::Text, 1)
+            .await
+            .expect("field");
+        let mut snap = MetaSnapshot::default();
+        snap.storage_paths.push(StoragePathRow {
+            name: "Old".into(),
+            ..a.clone()
+        });
+        snap.storage_paths.push(StoragePathRow {
+            path_id: a.path_id + 1,
+            name: "Archive".into(),
+            ..a.clone()
+        });
+        snap.custom_fields.push(CustomFieldRow {
+            field_id: f.field_id + 1,
+            name: "Notiz".into(),
+            ..f.clone()
+        });
+        let plan = s.plan_import_rejections(&snap).await.expect("plan");
+        assert_eq!(plan.storage_paths, vec![a.path_id + 1]);
+        assert_eq!(plan.custom_fields, vec![f.field_id + 1]);
+        assert_eq!(s.storage_paths().await.expect("paths"), vec![a]);
+        assert_eq!(s.custom_fields().await.expect("fields"), vec![f]);
+        let done = s
+            .import_resumed(&snap, &HashSet::new(), &plan)
+            .await
+            .expect("import");
+        assert_eq!(done, plan);
+    }
+
+    /// A snapshot name is checked as a new one is: trimmed, and refused when
+    /// empty. " Archive " beside a local "Archive" is a taken name, and a
+    /// valid " Notiz " is stored trimmed. Disable: compare the raw name.
+    #[tokio::test]
+    async fn snapshot_names_are_checked_and_trimmed() {
+        let (_d, s) = fresh().await;
+        let a = s
+            .create_storage_path("Archive", "{title}", 1)
+            .await
+            .expect("path");
+        let mut snap = MetaSnapshot::default();
+        snap.storage_paths.push(StoragePathRow {
+            path_id: a.path_id + 1,
+            name: " Archive ".into(),
+            ..a.clone()
+        });
+        snap.custom_fields.push(CustomFieldRow {
+            field_id: 0,
+            name: " Notiz ".into(),
+            data_type: FieldType::Text,
+            retired: false,
+            created_ms: 1,
+        });
+        snap.custom_fields.push(CustomFieldRow {
+            field_id: 1,
+            name: "  ".into(),
+            data_type: FieldType::Text,
+            retired: false,
+            created_ms: 1,
+        });
+        let r = s.import(&snap, &HashSet::new()).await.expect("import");
+        assert_eq!(r.storage_paths, vec![a.path_id + 1]);
+        assert_eq!(r.custom_fields, vec![1]);
+        let names: Vec<String> = s
+            .custom_fields()
+            .await
+            .expect("fields")
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["Notiz".to_string()]);
+        assert_eq!(s.storage_paths().await.expect("paths"), vec![a]);
     }
 }

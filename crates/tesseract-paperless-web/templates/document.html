@@ -316,7 +316,9 @@
       {% for f in custom_fields %}
       <label>{{ f.name }} <span class="note">({{ self.t(f.data_type) }}{% if f.retired %}, {{ self.t("retired") }}{% endif %})</span>
         {% if f.retired %}
-        <input value="{{ f.value }}" readonly>
+        {% if f.data_type == "text" %}<textarea rows="2" readonly>{{ f.value }}</textarea>{% else %}<input value="{{ f.value }}" readonly>{% endif %}
+        {% else if f.data_type == "text" %}
+        <textarea name="field_{{ f.field_id }}" rows="2">{{ f.value }}</textarea>
         {% else %}
         <input name="field_{{ f.field_id }}" value="{{ f.value }}"{% if f.data_type == "date" %} placeholder="YYYY-MM-DD"{% else if f.data_type == "monetary" %} placeholder="EUR12.50"{% else if f.data_type == "boolean" %} placeholder="true / false"{% else if f.data_type == "url" %} placeholder="https://"{% endif %}>
         {% endif %}
