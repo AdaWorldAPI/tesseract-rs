@@ -6007,7 +6007,9 @@ mod tests {
         )
         .await
         .expect("ingest");
-        let hash = outcome.hash_hex().to_string();
+        let IngestOutcome::Stored { hash_hex: hash, .. } = outcome else {
+            panic!("a new page is stored");
+        };
         let tags: Vec<(u32, Source)> = meta
             .assignments_for(&hash)
             .await
