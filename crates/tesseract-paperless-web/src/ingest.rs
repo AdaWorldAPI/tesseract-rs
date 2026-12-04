@@ -529,7 +529,7 @@ fn recognize_raster(
 }
 
 /// Reasoning layer over one grey raster: sentence assembly plus deepnsm
-/// SPO/`NarsTruth` extraction. It runs a second recognition pass
+/// SPO/`CausalEdge64` extraction. It runs a second recognition pass
 /// (`RecognizePageWords`, the typed `LineWords` surface `sentences.rs` needs,
 /// distinct from `RecognizeDocument`'s serialized `doc.v1` string).
 /// Mirrors `tesseract-ogar/examples/ocr_demo.rs`'s own step 6.
@@ -793,8 +793,8 @@ async fn s8_assign(state: &AppState, hash_hex: &str, text: &str) {
 
 /// Serialize the reasoning layer's per-sentence output to the JSON shape
 /// stored in [`tesseract_paperless::store::DocumentRow::spo_json`]: an array
-/// of `{text, coverage, truth: {frequency, confidence}, triples: [{subject,
-/// predicate, object}]}` objects, one per assembled sentence (including
+/// of `{text, resolved, tokens, f, c, triples: [{subject, predicate, object,
+/// w}]}` objects, one per assembled sentence (including
 /// sentences with zero triples — a low/zero-coverage sentence is still
 /// reported, matching `SentenceReasoner::analyze`'s own
 /// never-drop-a-sentence guarantee). Neither `SentenceBelief` nor its
@@ -802,6 +802,12 @@ async fn s8_assign(state: &AppState, hash_hex: &str, text: &str) {
 /// has no reason to carry a serde dependency for this crate's own storage
 /// shape), so this hand-builds the `Value` rather than adding derives
 /// upstream.
+///
+/// `f`/`c` are the 0..=255 frequency and confidence bytes of the sentence's
+/// `CausalEdge64`, and `w` is each triple's W slot. Rows written before this
+/// shape carry a float `coverage` and `truth: {frequency, confidence}`
+/// instead; the only reader, `routes::parse_spo_triples`, reads `text` and
+/// `triples` alone, so both shapes render.
 fn spo_beliefs_to_json(beliefs: &[SentenceBelief]) -> String {
     let sentences: Vec<Value> = beliefs
         .iter()
@@ -814,23 +820,22 @@ fn spo_beliefs_to_json(beliefs: &[SentenceBelief]) -> String {
                         "subject": t.subject,
                         "predicate": t.predicate,
                         "object": t.object,
+                        "w": t.edge.w_slot(),
                     })
                 })
                 .collect();
             serde_json::json!({
                 "text": b.sentence.text,
-                "coverage": b.coverage,
-                "truth": {
-                    "frequency": b.truth.frequency,
-                    "confidence": b.truth.confidence,
-                },
+                "resolved": b.resolved,
+                "tokens": b.tokens,
+                "f": b.edge.frequency_u8(),
+                "c": b.edge.confidence_u8(),
                 "triples": triples,
             })
         })
         .collect();
     // `Vec<Value>` -> JSON text never fails (every value here is already a
-    // valid `Value`, no NaN/Infinity floats can appear from this module's
-    // own `sentence_nars_truth` clamp), so a malformed-serialization branch
+    // valid `Value`, and none of them is a float), so a malformed-serialization branch
     // would be dead code -- collapse it to the empty array rather than
     // carry an unreachable `Result`.
     serde_json::to_string(&sentences).unwrap_or_else(|_| "[]".to_string())
@@ -1001,7 +1006,7 @@ mod tests {
         assert!(!is_pdf(b""));
     }
 
-    use tesseract_ogar::reasoning::{NarsTruth, ResolvedTriple};
+    use tesseract_ogar::reasoning::{CausalEdge64, ResolvedTriple};
     use tesseract_ogar::sentences::AssembledSentence;
 
     fn sample_belief(text: &str, triples: Vec<ResolvedTriple>) -> SentenceBelief {
@@ -1013,8 +1018,25 @@ mod tests {
                 mean_conf: 91.5,
             },
             triples,
-            coverage: 0.8,
-            truth: NarsTruth::new(0.9, 0.75),
+            resolved: 4,
+            tokens: 5,
+            edge: truth_edge(229, 191),
+        }
+    }
+
+    fn truth_edge(f: u8, c: u8) -> CausalEdge64 {
+        let mut e = CausalEdge64(0);
+        e.set_frequency_u8(f);
+        e.set_confidence_u8(c);
+        e
+    }
+
+    fn triple(s: &str, p: &str, o: Option<&str>, w: u8) -> ResolvedTriple {
+        ResolvedTriple {
+            subject: s.to_string(),
+            predicate: p.to_string(),
+            object: o.map(str::to_string),
+            edge: truth_edge(229, 191).with_w_slot(w),
         }
     }
 
@@ -1027,22 +1049,24 @@ mod tests {
     fn spo_beliefs_to_json_round_trips_a_real_triple() {
         let belief = sample_belief(
             "The dog sees the cat.",
-            vec![ResolvedTriple {
-                subject: "dog".to_string(),
-                predicate: "see".to_string(),
-                object: Some("cat".to_string()),
-            }],
+            vec![
+                triple("dog", "see", Some("cat"), 0),
+                triple("cat", "see", Some("dog"), 1),
+            ],
         );
         let json = spo_beliefs_to_json(std::slice::from_ref(&belief));
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed.as_array().expect("array").len(), 1);
         let s0 = &parsed[0];
         assert_eq!(s0["text"], "The dog sees the cat.");
-        assert!((s0["coverage"].as_f64().expect("coverage") - 0.8).abs() < 1e-6);
-        assert!((s0["truth"]["frequency"].as_f64().expect("frequency") - 0.9).abs() < 1e-6);
-        assert!((s0["truth"]["confidence"].as_f64().expect("confidence") - 0.75).abs() < 1e-6);
+        assert_eq!(s0["resolved"], 4);
+        assert_eq!(s0["tokens"], 5);
+        assert_eq!(s0["f"], 229);
+        assert_eq!(s0["c"], 191);
         let triples = s0["triples"].as_array().expect("triples array");
-        assert_eq!(triples.len(), 1);
+        assert_eq!(triples.len(), 2);
+        assert_eq!(triples[0]["w"], 0);
+        assert_eq!(triples[1]["w"], 1);
         assert_eq!(triples[0]["subject"], "dog");
         assert_eq!(triples[0]["predicate"], "see");
         assert_eq!(triples[0]["object"], "cat");
@@ -1053,14 +1077,7 @@ mod tests {
     /// distinction a reader needs to tell "no object" from "empty object".
     #[test]
     fn spo_beliefs_to_json_preserves_a_null_object() {
-        let belief = sample_belief(
-            "The dog barks.",
-            vec![ResolvedTriple {
-                subject: "dog".to_string(),
-                predicate: "bark".to_string(),
-                object: None,
-            }],
-        );
+        let belief = sample_belief("The dog barks.", vec![triple("dog", "bark", None, 0)]);
         let json = spo_beliefs_to_json(std::slice::from_ref(&belief));
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert!(parsed[0]["triples"][0]["object"].is_null());
@@ -1069,7 +1086,7 @@ mod tests {
     /// A sentence with zero triples (the reasoning layer's own
     /// never-drop-a-sentence guarantee) must still appear in the array —
     /// an implementation that filtered empty-triple sentences out would
-    /// silently lose the sentence's own text/coverage/truth from the
+    /// silently lose the sentence's own text, token counts and truth bytes from the
     /// stored record.
     #[test]
     fn spo_beliefs_to_json_never_drops_a_zero_triple_sentence() {

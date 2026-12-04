@@ -105,7 +105,8 @@ fn every_coca_d_lemma_is_tagged_modal_today() {
 }
 
 /// Exact sentences through `SentenceReasoner::analyze`: the triples and the
-/// coverage that land in `spo_json` today.
+/// resolved/total token counts that land in `spo_json` today (coverage
+/// 1.000 before the counts replaced the float).
 #[test]
 fn determiner_sentences_through_analyze_are_pinned() {
     let reasoner = SentenceReasoner::from_vocab_dir(&vocab_dir()).expect("load v1 vocab");
@@ -131,16 +132,16 @@ fn determiner_sentences_through_analyze_are_pinned() {
                     )
                 })
                 .collect();
-            format!("cov={:.3} {}", b.coverage, triples.join(" "))
+            format!("res={}/{} {}", b.resolved, b.tokens, triples.join(" "))
         })
         .collect();
     // `Each man took any bread`: `any` is COCA `d`, arrives as `Modal`, and
     // the parser reads it as a second predicate — the bogus `(man,any,bread)`.
     let want: [&str; 4] = [
-        "cov=1.000 (dog,see,man)",
-        "cov=1.000 (people,found,record)",
-        "cov=1.000 (man,take,-) (man,any,bread)",
-        "cov=1.000 (dog,bite,man)",
+        "res=6/6 (dog,see,man)",
+        "res=5/5 (people,found,record)",
+        "res=5/5 (man,take,-) (man,any,bread)",
+        "res=5/5 (dog,bite,man)",
     ];
     assert_eq!(got, want);
 }

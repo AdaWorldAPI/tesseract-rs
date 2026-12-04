@@ -29,6 +29,9 @@ tesseract-recognizer = { path = "../tesseract-recognizer" }
 # in this workspace — genuinely cheap, not a new external dependency
 # surface. Sibling checkout, path dep, fork-only policy (same as above).
 deepnsm = { path = "../../../lance-graph/crates/deepnsm" }
+# The reasoning module's belief register. Zero dependencies; its F/C bytes
+# carry the NARS truth, so the belief is never an f32 pair.
+causal-edge = { path = "../../../lance-graph/crates/causal-edge" }
 
 [features]
 # Pure-Rust encoded-image (PNG/JPEG/WebP/TIFF/GIF/BMP/PNM) → grey decode,

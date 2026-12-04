@@ -5,7 +5,7 @@
 # OGAR sibling) out of its build — "no C OCR libraries, no OGAR" is its whole
 # selling point. This image is the opposite trim: it KEEPS tesseract-ogar (the
 # OGAR-declared capability executor) and its `reasoning`/`sentences` modules
-# (deepnsm SPO extraction + NarsTruth beliefs over recognized text — see
+# (deepnsm SPO extraction + CausalEdge64 beliefs over recognized text — see
 # `tesseract-rs/CLAUDE.md`'s "Reasoning layer" section), and runs the
 # `ocr_demo` example: recognize a page, then assemble it into sentences and
 # extract what SPO triples + beliefs deepnsm can find. Still zero C OCR
@@ -18,7 +18,7 @@
 #   tesseract-core       → ../../../lance-graph/crates/lance-graph-contract
 #   tesseract-recognizer → ../../../ndarray
 #   tesseract-ogar       → ../../../OGAR/crates/ogar-vocab
-#                        → ../../../lance-graph/crates/deepnsm  (reasoning)
+#                        → ../../../lance-graph/crates/{deepnsm,causal-edge}  (reasoning)
 # i.e. cargo expects `lance-graph/`, `ndarray/`, AND `OGAR/` as SIBLINGS of the
 # repo (exactly how CI checks them out — see .github/workflows/rust.yml). The
 # builder stage clones all three itself with a plain `git clone`; pin with
