@@ -47,6 +47,24 @@
     {% endif %}
   </div>
 
+  {% for w in widgets %}
+  <div class="card">
+    <h2><a href="{{ w.href }}">{{ w.name }}</a></h2>
+    {% if let Some(e) = w.error %}
+    <p class="none">{{ e }}</p>
+    {% else if w.documents.is_empty() %}
+    <p class="none">{{ self.t("No documents in this view.") }}</p>
+    {% else %}
+    <ul class="recent">
+      {% for d in w.documents %}
+      <li><a href="/documents/{{ d.hash_hex }}">{{ d.filename }}</a> <span class="note">{{ d.ingested_at }}</span></li>
+      {% endfor %}
+    </ul>
+    {% if w.total > w.documents.len() %}<p class="note"><a href="{{ w.href }}">{{ self.t("Show all") }} ({{ w.total }})</a></p>{% endif %}
+    {% endif %}
+  </div>
+  {% endfor %}
+
   {% if let Some(line) = replica %}<p class="note">{{ line }}</p>{% endif %}
 
   <p><a class="go" href="/">{{ self.t("Upload a document") }}</a></p>
