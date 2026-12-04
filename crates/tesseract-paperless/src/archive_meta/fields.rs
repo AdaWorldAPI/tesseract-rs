@@ -1983,6 +1983,14 @@ mod tests {
                 .expect("field");
             (d, s)
         }
+        async fn names(s: &MetaStore) -> (Vec<String>, Vec<String>) {
+            let p = s.storage_paths().await.expect("paths");
+            let f = s.custom_fields().await.expect("fields");
+            (
+                p.into_iter().map(|p| p.name).collect(),
+                f.into_iter().map(|f| f.name).collect(),
+            )
+        }
         let path = |id, name: &str| StoragePathRow {
             path_id: id,
             name: name.into(),
@@ -1997,18 +2005,12 @@ mod tests {
             retired: false,
             created_ms: 9,
         };
-        let mut snap = MetaSnapshot::default();
-        snap.storage_paths = vec![path(0, "Review"), path(1, "Archive")];
-        snap.custom_fields = vec![field(0, "Notiz"), field(1, "Datum")];
+        let snap = MetaSnapshot {
+            storage_paths: vec![path(0, "Review"), path(1, "Archive")],
+            custom_fields: vec![field(0, "Notiz"), field(1, "Datum")],
+            ..MetaSnapshot::default()
+        };
         let none = HashSet::new();
-        async fn names(s: &MetaStore) -> (Vec<String>, Vec<String>) {
-            let p = s.storage_paths().await.expect("paths");
-            let f = s.custom_fields().await.expect("fields");
-            (
-                p.into_iter().map(|p| p.name).collect(),
-                f.into_iter().map(|f| f.name).collect(),
-            )
-        }
         let (_d, s) = local().await;
         let first = s.import(&snap, &none).await.expect("first");
         assert_eq!(
