@@ -347,6 +347,14 @@ pub fn de(en: &str) -> Option<&'static str> {
         // saved views
         "Saved views" => "Gespeicherte Ansichten",
         "No saved views yet." => "Noch keine gespeicherten Ansichten.",
+        "A saved view keeps a search and its filters. Save one from the document list." => {
+            "Eine gespeicherte Ansicht hält eine Suche und ihre Filter fest. Speichern Sie eine in der Dokumentliste."
+        }
+        "Show on dashboard" => "Auf der Übersicht zeigen",
+        "Show in menu" => "Im Menü zeigen",
+        "Save" => "Speichern",
+        "Show all" => "Alle zeigen",
+        "No documents in this view." => "Keine Dokumente in dieser Ansicht.",
         "Delete view" => "Ansicht löschen",
         "Save view" => "Ansicht speichern",
         "View name" => "Name der Ansicht",

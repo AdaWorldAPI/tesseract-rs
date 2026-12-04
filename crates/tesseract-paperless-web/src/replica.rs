@@ -239,6 +239,11 @@ struct SavedViewJson {
     name: String,
     query: String,
     created_ms: i64,
+    /// Absent in a snapshot written before the display flags existed.
+    #[serde(default)]
+    on_dashboard: bool,
+    #[serde(default)]
+    in_sidebar: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +347,8 @@ impl SnapshotFile {
                     name: v.name.clone(),
                     query: v.query.clone(),
                     created_ms: v.created_ms,
+                    on_dashboard: v.on_dashboard,
+                    in_sidebar: v.in_sidebar,
                 })
                 .collect(),
             trash: s
@@ -464,6 +471,8 @@ impl SnapshotFile {
                     name: v.name.clone(),
                     query: v.query.clone(),
                     created_ms: v.created_ms,
+                    on_dashboard: v.on_dashboard,
+                    in_sidebar: v.in_sidebar,
                 })
                 .collect(),
             trash: self
@@ -2113,6 +2122,8 @@ mod tests {
                     name: "Offene Rechnungen".into(),
                     query: "tag=2&q=rechnung".into(),
                     created_ms: 9,
+                    on_dashboard: true,
+                    in_sidebar: false,
                 },
                 SavedViewRow {
                     view_id: 4,
@@ -2120,6 +2131,8 @@ mod tests {
                     name: "Alle".into(),
                     query: String::new(),
                     created_ms: 10,
+                    on_dashboard: false,
+                    in_sidebar: true,
                 },
             ],
             ..MetaSnapshot::default()
