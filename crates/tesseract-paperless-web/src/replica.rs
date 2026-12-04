@@ -2580,4 +2580,46 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["Notes".to_string()]);
     }
+
+    /// A first restore that stopped after removing its marker but before
+    /// removing its rejection list leaves the list with nothing held. The
+    /// next restore drops it and decides nothing from it: local path id 0
+    /// "Other" keeps its name although the stale list does not name it.
+    /// (Before the marker is removed the list is still there, which
+    /// `a_resumed_restore_keeps_the_saved_rejections` covers.) Disable: keep
+    /// a list that has no hold beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_left_after_the_marker_is_dropped() {
+        let bucket = Arc::new(MemoryStore::default());
+        let r = replica(&bucket);
+        let src = local().await;
+        add(&src, b"after marker", "a.png", 1, true).await;
+        src.store
+            .meta()
+            .create_storage_path("Review", "{title}", 1)
+            .await
+            .expect("path");
+        r.replicate(&src.store, &src.blobs, &no_lock)
+            .await
+            .expect("replicate");
+
+        let dst = local().await;
+        add(&dst, b"after marker", "a.png", 1, true).await;
+        let dmeta = dst.store.meta();
+        dmeta
+            .create_storage_path("Other", "{title}", 1)
+            .await
+            .expect("path");
+        std::fs::write(dst.blobs.root().join(HOLD_REJECTED), "field 7\n").expect("list");
+        restore(&r, &dst.store, &dst.blobs).await.expect("restore");
+        assert!(!dst.blobs.root().join(HOLD_REJECTED).exists());
+        let names: Vec<String> = dmeta
+            .storage_paths()
+            .await
+            .expect("paths")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, vec!["Other".to_string()]);
+    }
 }
