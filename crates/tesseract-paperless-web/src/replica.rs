@@ -2012,6 +2012,48 @@ mod tests {
         assert!(old.to_snapshot().expect("snapshot").notes.is_empty());
     }
 
+    /// History travels through the S3 snapshot JSON with its action and actor,
+    /// a snapshot written before history existed still loads with none, and
+    /// an unknown action is refused rather than dropped. Disable: drop
+    /// `history` from `from_snapshot` or `to_snapshot`, or the `serde(default)`.
+    #[test]
+    fn history_survives_the_snapshot_json_and_old_snapshots_still_load() {
+        let snapshot = MetaSnapshot {
+            history: vec![
+                HistoryRow {
+                    entry_id: 7,
+                    content_sha256_hex: "h1".into(),
+                    at_ms: 9,
+                    actor: Some("anna".into()),
+                    action: HistoryAction::Assigned,
+                    detail: "tag: Strom".into(),
+                },
+                HistoryRow {
+                    entry_id: 8,
+                    content_sha256_hex: "h1".into(),
+                    at_ms: 10,
+                    actor: None,
+                    action: HistoryAction::Trashed,
+                    detail: String::new(),
+                },
+            ],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.to_snapshot().expect("snapshot").history, snapshot.history);
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("history");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert_eq!(old.to_snapshot().expect("snapshot").history, Vec::new());
+
+        let bad = json.replace("\"assigned\"", "\"teleported\"");
+        assert_ne!(bad, json, "the action string is in the JSON");
+        let bad: SnapshotFile = serde_json::from_str(&bad).expect("parse");
+        assert!(bad.to_snapshot().is_err());
+    }
+
     /// Saved views travel through the S3 snapshot JSON with their owner (a
     /// view without one keeps `None`), and a snapshot written before saved
     /// views existed still loads, with none. Disable: drop `saved_views` from
