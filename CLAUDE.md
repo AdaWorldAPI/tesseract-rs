@@ -4905,3 +4905,34 @@ Falsifiers in `auto_match::certification_tests` (associated → Supports,
 negatively associated → Open, past capacity → Open, certification outranks
 expectation, integer expectation exact, W slots and the 64 cap).
 
+
+## ★ paperless strips printed table borders, only on pages with a ruled table (2026-12-03)
+
+`OcrRequest::RecognizeDocument` has a new field `ruled_tables`. It maps to
+`DocumentOptions { strip_borders, ruled_tables_only }`, and the paperless
+archive sets it on every upload.
+
+- **Ruled tables only.** A block is kept whole as a table, and labelled a table,
+  only with printed-rule evidence (`nhb > 1 || nvb > 2`) counted on the original
+  page (`xy_cut_table_aware_with(.., require_ruled)`). The whitespace-only
+  verdict still fires on multi-column prose and is not used here.
+- **Strip only when a ruled table exists** (`page_has_ruled_table`). Any other
+  page takes the default path, byte for byte. This guard is needed:
+  - Without it, an unevenly lit page (`uneven_vignette_060`) changed from
+    correct text to fragments, because Otsu reads rules into the lighting and
+    stripping removes them.
+  - The 8-column grid and `page_01` are also pinned unchanged.
+  - Pinned two-sided in
+    `lab_table_columns.rs::ruled_tables_only_is_a_no_op_without_a_ruled_table_and_strips_with_one`.
+    Each half went red under its disable run (gate forced true, gate forced false).
+
+Measured with `examples/ruled_tables_ab`:
+- **20 of 23** committed pages are byte-identical.
+- **`lab_table_ruled`:** no `|` border glyphs left.
+- **`uneven_*_085`:** Otsu floods these pages into a false ruled-table verdict,
+  so they still strip. Their text was already unreadable without stripping.
+- **The OCR-D `gutachten` report (deu):**
+  - The ruled header reads cleanly (`gemeldete Schadenursacheee Sturm`,
+    `Versicherungsnehmer. Uwe Unglück`; before: `Schadenunusachee —.,1,$turm`).
+  - Some lines read worse (`Stellun nahme`), and one signature line moved in
+    reading order.

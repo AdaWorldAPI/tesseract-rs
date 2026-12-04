@@ -127,6 +127,16 @@ pub struct DocumentOptions {
     /// function cannot express that split, because by the time it has a
     /// `Document` both decisions are already made.
     pub strip_borders: bool,
+    /// With [`Self::strip_borders`]: treat a block as a table only when it has
+    /// printed rules. `strip_borders` alone also accepts tables found from
+    /// whitespace alone, and that verdict fires on ordinary multi-column text
+    /// (measured: the 8-column resolution grid merged into 6 full-width
+    /// strips), so it is only safe when the caller knows the page holds a
+    /// table. With this flag the rules are counted on the original page, where
+    /// they are still present, and borders are stripped only when the page
+    /// holds a ruled table: a page without one is recognized exactly as with
+    /// both flags off, so the pair is safe to switch on for every page.
+    pub ruled_tables_only: bool,
 }
 
 /// The result of [`LstmRecognizer::recognize_document`] — the rendered
@@ -277,10 +287,31 @@ fn apply_grid_raster(
     binary: &[u8],
     w: usize,
 ) -> Vec<crate::xy_cut::PageRect> {
-    let Some(r) = crate::grid_raster::detect_column_raster(&blocks) else {
+    let keep = vec![false; blocks.len()];
+    apply_grid_raster_keeping(blocks, binary, w, &keep)
+}
+
+/// [`apply_grid_raster`] with some blocks held out: a block whose `keep` flag
+/// is set neither shapes the raster nor is split by it, and stays in place.
+/// A kept table's own columns are a lattice, so letting it in would re-split
+/// the table the table-aware cut kept whole.
+fn apply_grid_raster_keeping(
+    blocks: Vec<crate::xy_cut::PageRect>,
+    binary: &[u8],
+    w: usize,
+    keep: &[bool],
+) -> Vec<crate::xy_cut::PageRect> {
+    debug_assert_eq!(blocks.len(), keep.len());
+    let free: Vec<crate::xy_cut::PageRect> = blocks
+        .iter()
+        .zip(keep)
+        .filter(|(_, k)| !**k)
+        .map(|(b, _)| *b)
+        .collect();
+    let Some(r) = crate::grid_raster::detect_column_raster(&free) else {
         return blocks;
     };
-    let mut lines: Vec<usize> = blocks
+    let mut lines: Vec<usize> = free
         .iter()
         .filter(|b| r.spanned(**b) == 1)
         .map(|b| text_lines_in(binary, w, *b))
@@ -289,7 +320,82 @@ fn apply_grid_raster(
     if lines.get(lines.len() / 2).copied().unwrap_or(0) < RASTER_MIN_LINES {
         return blocks;
     }
-    crate::grid_raster::split_nonconforming(&blocks, &r)
+    let mut out = Vec::with_capacity(blocks.len());
+    for (b, k) in blocks.into_iter().zip(keep) {
+        if *k {
+            out.push(b);
+        } else {
+            out.extend(crate::grid_raster::split_nonconforming(&[b], &r));
+        }
+    }
+    out
+}
+
+/// Whether any layout block of the page is a table with printed rules, judged
+/// on the original binarization (the table-aware cut keeps a ruled table whole,
+/// so its rules are counted in one block).
+fn page_has_ruled_table(
+    grey: &[u8],
+    w: usize,
+    h: usize,
+    xy_params: &crate::xy_cut::XyCutParams,
+    binary: &[u8],
+) -> bool {
+    crate::xy_cut::xy_cut_table_aware_with(grey, w, h, xy_params, binary, true)
+        .into_iter()
+        .any(|r| is_ruled_table(binary, w, h, r))
+}
+
+/// Whether one layout block is a table with printed rules on `binary`.
+fn is_ruled_table(binary: &[u8], w: usize, h: usize, r: crate::xy_cut::PageRect) -> bool {
+    crate::pageseg::region_table_decision(
+        binary,
+        w,
+        h,
+        (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32),
+    )
+    .is_some_and(|d| d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD && d.has_ruled_evidence())
+}
+
+/// The layout blocks [`LstmRecognizer::recognize_document_with_options`]
+/// segments `grey` into, for both its recognition and its classification
+/// lists (the two must agree on where a table falls).
+///
+/// - `strip_borders` off: plain `xy_cut` plus the column raster.
+/// - `strip_borders` on: the table-aware cut, which keeps a table whole.
+/// - with `ruled_tables_only`, only a ruled table is kept whole, and the column
+///   raster runs over the other blocks. A kept ruled table is held out of the
+///   raster: its own columns are a lattice and would be re-split.
+fn segment_for_document(
+    grey: &[u8],
+    w: usize,
+    h: usize,
+    xy_params: &crate::xy_cut::XyCutParams,
+    binary: &[u8],
+    opts: DocumentOptions,
+) -> Vec<crate::xy_cut::PageRect> {
+    if !opts.strip_borders {
+        return apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, xy_params), binary, w);
+    }
+    let aware = crate::xy_cut::xy_cut_table_aware_with(
+        grey,
+        w,
+        h,
+        xy_params,
+        binary,
+        opts.ruled_tables_only,
+    );
+    if opts.ruled_tables_only {
+        // The ruled tables the cut kept whole are held out of the raster on
+        // every path, so recognition and classification see the same table;
+        // the rest of the page still gets the raster.
+        let keep: Vec<bool> = aware
+            .iter()
+            .map(|r| is_ruled_table(binary, w, h, *r))
+            .collect();
+        return apply_grid_raster_keeping(aware, binary, w, &keep);
+    }
+    aware
 }
 
 /// The fewest text lines a column-raster cell holds at the median before the
@@ -1271,6 +1377,27 @@ impl LstmRecognizer {
         // RECOGNIZER sees; see `DocumentOptions::strip_borders` for why those
         // two must not be the same buffer.
         let binary = Self::binarize_page_with(grey, w, h, binarize_mode);
+        let xy_params = crate::xy_cut::XyCutParams {
+            binarize_mode,
+            ..crate::xy_cut::XyCutParams::default()
+        };
+        // `ruled_tables_only`: strip only when the page holds a ruled table.
+        // A page without one then takes exactly the default path, so the
+        // option is a no-op there (stripping an unevenly lit page removes
+        // "rules" Otsu invented and changes recognition; measured on
+        // `uneven_vignette_060`).
+        let opts = if opts.strip_borders
+            && opts.ruled_tables_only
+            && !page_has_ruled_table(grey, w, h, &xy_params, &binary)
+        {
+            DocumentOptions {
+                strip_borders: false,
+                ruled_tables_only: false,
+                ..opts
+            }
+        } else {
+            opts
+        };
         let stripped = if opts.strip_borders {
             crate::pageseg::strip_borders_grey(grey, &binary, w, h)
         } else {
@@ -1284,11 +1411,6 @@ impl LstmRecognizer {
             std::borrow::Cow::Owned(Self::binarize_page_with(recog_grey, w, h, binarize_mode))
         } else {
             std::borrow::Cow::Borrowed(&binary)
-        };
-
-        let xy_params = crate::xy_cut::XyCutParams {
-            binarize_mode,
-            ..crate::xy_cut::XyCutParams::default()
         };
 
         // Table-aware recognition (table ingredient 3): a plain `xy_cut` over
@@ -1321,15 +1443,7 @@ impl LstmRecognizer {
         // keeping the fix live for its actual, tested scenario: a caller
         // who already opted in to border-stripping for tables also wants
         // the resulting bare table treated as one region, not fragmented.
-        let rec_blocks = if opts.strip_borders {
-            crate::xy_cut::xy_cut_table_aware(recog_grey, w, h, &xy_params, &binary)
-        } else {
-            apply_grid_raster(
-                crate::xy_cut::xy_cut(recog_grey, w, h, &xy_params),
-                &binary,
-                w,
-            )
-        };
+        let rec_blocks = segment_for_document(recog_grey, w, h, &xy_params, &binary, opts);
         let lines = if rec_blocks.len() <= 1 {
             self.recognize_page_makerow_words_with_mode(recog_grey, w, h, dict, binarize_mode)?
         } else {
@@ -1365,14 +1479,11 @@ impl LstmRecognizer {
         // rect — `grey` (not `recog_grey`) is used here deliberately,
         // unchanged from before this fix, since classification block
         // BOUNDARIES for non-table regions are not part of this fix's scope.
-        let blocks: Vec<(i32, i32, i32, i32)> = if opts.strip_borders {
-            crate::xy_cut::xy_cut_table_aware(grey, w, h, &xy_params, &binary)
-        } else {
-            apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, &xy_params), &binary, w)
-        }
-        .into_iter()
-        .map(|r| (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32))
-        .collect();
+        let blocks: Vec<(i32, i32, i32, i32)> =
+            segment_for_document(grey, w, h, &xy_params, &binary, opts)
+                .into_iter()
+                .map(|r| (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32))
+                .collect();
 
         // MEASURED font sizing. Replaces the statistical `xheight + ascrise -
         // descdrop` fit, which is unstable on short rows — two table rows of
@@ -1404,7 +1515,15 @@ impl LstmRecognizer {
         // this narrows the EVIDENCE rather than switching detection off.
         let table_blocks: Vec<bool> = blocks
             .iter()
-            .map(|&blk| Self::block_is_table(&binary, w, h, blk, !opts.strip_borders))
+            .map(|&blk| {
+                Self::block_is_table(
+                    &binary,
+                    w,
+                    h,
+                    blk,
+                    !opts.strip_borders || opts.ruled_tables_only,
+                )
+            })
             .collect();
         let regions = crate::structured::build_regions(
             &page,
@@ -1852,6 +1971,32 @@ mod tests {
     fn multi_line_cells_still_re_split_a_merged_block() {
         let (binary, w, blocks) = raster_page(3);
         assert!(apply_grid_raster(blocks.clone(), &binary, w).len() > blocks.len());
+    }
+
+    /// A kept table is never split by the raster, while the rest of the page
+    /// still is. The merged full-width block is the one the raster would cut.
+    #[test]
+    fn a_kept_block_is_held_out_of_the_raster() {
+        let (binary, w, blocks) = raster_page(3);
+        let merged = blocks.len() - 1;
+        // Anti-vacuity: without the hold-out the merged block is split.
+        let free = apply_grid_raster(blocks.clone(), &binary, w);
+        assert!(!free.contains(&blocks[merged]));
+
+        let mut keep = vec![false; blocks.len()];
+        keep[merged] = true;
+        let kept = apply_grid_raster_keeping(blocks.clone(), &binary, w, &keep);
+        assert_eq!(
+            kept, blocks,
+            "the kept block stays whole, nothing else changes"
+        );
+
+        // A kept cell does not stop the raster from cutting a free block.
+        let mut keep = vec![false; blocks.len()];
+        keep[0] = true;
+        let one_cell_kept = apply_grid_raster_keeping(blocks.clone(), &binary, w, &keep);
+        assert_eq!(one_cell_kept[0], blocks[0]);
+        assert!(!one_cell_kept.contains(&blocks[merged]));
     }
 
     /// The trailing-field parse on hand-built bytes: an empty "network" is not

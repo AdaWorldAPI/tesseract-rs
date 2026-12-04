@@ -101,6 +101,7 @@ fn main() {
             width: w,
             height: h,
             binarize: tesseract_ogar::BinarizeMode::default(),
+            ruled_tables: false,
             with_dict: true,
             harvest_profile: Some("german_invoice"),
         })
