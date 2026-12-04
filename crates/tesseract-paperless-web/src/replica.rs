@@ -2586,8 +2586,9 @@ mod tests {
     /// next restore drops it and decides nothing from it: local path id 0
     /// "Other" keeps its name although the stale list does not name it.
     /// (Before the marker is removed the list is still there, which
-    /// `a_resumed_restore_keeps_the_saved_rejections` covers.) Disable: keep
-    /// a list that has no hold beside it.
+    /// `a_resumed_restore_keeps_the_saved_rejections` covers.) Both the
+    /// start of the next restore and its end remove such a list. Disable:
+    /// keep a list that has no hold beside it, at both places.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_list_left_after_the_marker_is_dropped() {
         let bucket = Arc::new(MemoryStore::default());
