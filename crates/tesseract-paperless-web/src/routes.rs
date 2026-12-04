@@ -9357,14 +9357,17 @@ mod tests {
             .add_saved_view(Some("oidc:anna"), "Versteckt", "", 2)
             .await
             .expect("hidden");
+        // `/documents` also lists every saved view in its own block, so the
+        // menu is told apart by its own markup.
+        let menu = |id: u64| format!("<li class=\"sub\"><a href=\"/views/{id}\">");
         let (_, _, page) = send(&h, as_subject(get_req("/documents"), "oidc:anna")).await;
         assert!(
-            page.contains(&format!("<a href=\"/views/{}\">Steuer</a>", shown.view_id)),
+            page.contains(&format!("{}Steuer</a>", menu(shown.view_id))),
             "{page}"
         );
-        assert!(!page.contains(&format!("<a href=\"/views/{}\">", hidden.view_id)));
+        assert!(!page.contains(&menu(hidden.view_id)));
         let (_, _, page) = send(&h, as_subject(get_req("/documents"), "oidc:bert")).await;
-        assert!(!page.contains("Steuer"));
+        assert!(!page.contains(&menu(shown.view_id)));
     }
 
     /// A view marked for the dashboard shows the documents opening it would
