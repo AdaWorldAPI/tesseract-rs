@@ -149,6 +149,49 @@
     </form>
   </div>
 
+  <div class="card" id="share-links">
+    <h2>{{ self.t("Share links") }}</h2>
+    {% if share_links.is_empty() %}
+    <p class="none">{{ self.t("No share links yet.") }}</p>
+    {% else %}
+    <ul class="notes">
+      {% for l in share_links %}
+      <li>
+        <p class="note-text"><a href="/share/{{ l.slug }}">/share/{{ l.slug }}</a></p>
+        <div class="note-foot">
+          <span>{{ self.t(l.version) }} &middot; {{ self.t("Expires") }} {{ l.expires }}{% if l.expired %} &middot; <strong>{{ self.t("expired") }}</strong>{% endif %}</span>
+          <form class="inline" action="/documents/{{ hash_hex }}/share/{{ l.slug }}/delete" method="post">
+            {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
+            <button type="submit" class="secondary">{{ self.t("Delete link") }}</button>
+          </form>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% if has_original %}
+    <form class="note-add" action="/documents/{{ hash_hex }}/share" method="post">
+      {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
+      <label>{{ self.t("File") }}
+        <select name="file_version">
+          <option value="archive">{{ self.t("Archived PDF") }}</option>
+          <option value="original">{{ self.t("Original file") }}</option>
+        </select>
+      </label>
+      <label>{{ self.t("Expires") }}
+        <select name="expires_days">
+          <option value="7">{{ self.t("in 7 days") }}</option>
+          <option value="1">{{ self.t("in 1 day") }}</option>
+          <option value="30">{{ self.t("in 30 days") }}</option>
+          <option value="365">{{ self.t("in 1 year") }}</option>
+          <option value="0">{{ self.t("never") }}</option>
+        </select>
+      </label>
+      <button type="submit" class="act">{{ self.t("Create share link") }}</button>
+    </form>
+    {% endif %}
+  </div>
+
   <div class="card">
     <h2>{{ self.t("Metadata") }}</h2>
     <div class="customer">

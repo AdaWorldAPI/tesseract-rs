@@ -88,6 +88,7 @@
       <a href="/inbox"{% if self.nav() == "inbox" %} aria-current="page"{% endif %}>{{ self.t("Inbox") }}</a>
       <a href="/documents"{% if self.nav() == "documents" %} aria-current="page"{% endif %}>{{ self.t("Documents") }}</a>
       <a href="/trash"{% if self.nav() == "trash" %} aria-current="page"{% endif %}>{{ self.t("Trash") }}</a>
+      <a href="/share-links"{% if self.nav() == "share-links" %} aria-current="page"{% endif %}>{{ self.t("Share links") }}</a>
       <a href="/definitions?kind=correspondent"{% if self.nav() == "correspondent" %} aria-current="page"{% endif %}>{{ self.t("Correspondents") }}</a>
       <a href="/definitions?kind=tag"{% if self.nav() == "tag" %} aria-current="page"{% endif %}>{{ self.t("Tags") }}</a>
       <a href="/definitions?kind=document_type"{% if self.nav() == "document_type" %} aria-current="page"{% endif %}>{{ self.t("Document types") }}</a>
@@ -105,6 +106,7 @@
         <li><a href="/inbox"{% if self.nav() == "inbox" %} aria-current="page"{% endif %}>{{ self.t("Inbox") }}</a></li>
         <li><a href="/documents"{% if self.nav() == "documents" %} aria-current="page"{% endif %}>{{ self.t("Documents") }}</a></li>
         <li><a href="/trash"{% if self.nav() == "trash" %} aria-current="page"{% endif %}>{{ self.t("Trash") }}</a></li>
+        <li><a href="/share-links"{% if self.nav() == "share-links" %} aria-current="page"{% endif %}>{{ self.t("Share links") }}</a></li>
         <li><a href="/definitions?kind=correspondent"{% if self.nav() == "correspondent" %} aria-current="page"{% endif %}>{{ self.t("Correspondents") }}</a></li>
         <li><a href="/definitions?kind=tag"{% if self.nav() == "tag" %} aria-current="page"{% endif %}>{{ self.t("Tags") }}</a></li>
         <li><a href="/definitions?kind=document_type"{% if self.nav() == "document_type" %} aria-current="page"{% endif %}>{{ self.t("Document types") }}</a></li>

@@ -1110,7 +1110,14 @@ fn cookie_header(headers: &HeaderMap) -> Option<&str> {
 
 /// Paths that never need a session.
 fn is_public(path: &str) -> bool {
-    path.starts_with("/auth/") || path == "/healthz"
+    path.starts_with("/auth/") || path == "/healthz" || is_share_download(path)
+}
+
+/// `/share/<slug>` and nothing deeper: a share link opens its file without
+/// sign-in (the slug is the permission). The handler checks the slug itself.
+fn is_share_download(path: &str) -> bool {
+    path.strip_prefix("/share/")
+        .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
 }
 
 /// The token of exactly one `Authorization: Bearer <token>` header.

@@ -134,6 +134,11 @@ pub use fields::{
     PathContext, StoragePathRow, CUSTOM_FIELDS_TABLE, DOCUMENT_PATHS_TABLE, FIELD_VALUES_TABLE,
     MAX_NAME_CHARS, MAX_TEMPLATE_CHARS, PATH_PLACEHOLDERS, STORAGE_PATHS_TABLE,
 };
+mod share_links;
+pub use share_links::{
+    valid_share_slug, ShareFileVersion, ShareLinkRow, MAX_SHARE_SLUG_CHARS, MIN_SHARE_SLUG_CHARS,
+    SHARE_LINKS_TABLE,
+};
 
 /// Definitions table name.
 pub const TAXONOMY_TABLE: &str = "taxonomy";
@@ -441,6 +446,9 @@ pub struct MetaSnapshot {
     pub custom_fields: Vec<CustomFieldRow>,
     /// Every custom field value, by hash then field.
     pub field_values: Vec<FieldValueRow>,
+    /// Every share link, oldest first. A snapshot taken before share links
+    /// existed has none.
+    pub share_links: Vec<ShareLinkRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -504,6 +512,9 @@ pub enum MetaError {
     UnknownStoragePath(u32),
     /// No such custom field, or it is retired and takes no new values.
     UnknownField(u32),
+    /// A share link [`MetaStore::add_share_link`] refuses; the text names the
+    /// problem.
+    InvalidShareLink(&'static str),
 }
 
 impl core::fmt::Display for MetaError {
@@ -537,6 +548,7 @@ impl core::fmt::Display for MetaError {
             }
             Self::UnknownStoragePath(id) => write!(f, "no usable storage path with id {id}"),
             Self::UnknownField(id) => write!(f, "no usable custom field with id {id}"),
+            Self::InvalidShareLink(what) => write!(f, "invalid share link: {what}"),
         }
     }
 }
@@ -1021,6 +1033,7 @@ pub struct MetaStore {
     document_paths: Table,
     custom_fields: Table,
     field_values: Table,
+    share_links: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -1048,6 +1061,8 @@ impl MetaStore {
             open_or_create(db, CUSTOM_FIELDS_TABLE, fields::custom_fields_schema()).await?;
         let field_values =
             open_or_create(db, FIELD_VALUES_TABLE, fields::field_values_schema()).await?;
+        let share_links =
+            open_or_create(db, SHARE_LINKS_TABLE, share_links::share_links_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -1061,6 +1076,7 @@ impl MetaStore {
             document_paths,
             custom_fields,
             field_values,
+            share_links,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -2152,6 +2168,7 @@ impl MetaStore {
         self.trash.delete(&predicate).await?;
         self.document_paths.delete(&predicate).await?;
         self.field_values.delete(&predicate).await?;
+        self.share_links.delete(&predicate).await?;
         Ok(())
     }
 
@@ -2236,6 +2253,14 @@ impl MetaStore {
         // Storage path and custom field rows of documents that are gone, also
         // uncounted.
         self.reconcile_fields_locked(live_hashes).await?;
+        // Links of documents that are gone are swept too, uncounted like trash.
+        let link_rows = self.all_share_links().await?;
+        let dead_links: HashSet<&str> = link_rows
+            .iter()
+            .map(|l| l.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        self.drop_share_links_locked(&dead_links).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
@@ -2262,6 +2287,7 @@ impl MetaStore {
         let details = self.all_details().await?;
         let notes = self.all_notes().await?;
         let saved_views = self.all_saved_views().await?;
+        let share_links = self.all_share_links().await?;
         let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
         trash.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
         let storage_paths = self.storage_paths().await?;
@@ -2281,6 +2307,7 @@ impl MetaStore {
             document_paths,
             custom_fields,
             field_values,
+            share_links,
         })
     }
 
@@ -2391,6 +2418,8 @@ impl MetaStore {
             self.import_saved_views_locked(&snapshot.saved_views)
                 .await?;
         }
+        self.import_share_links_locked(&snapshot.share_links, live_hashes)
+            .await?;
         self.import_trash_locked(&snapshot.trash, live_hashes)
             .await?;
         self.import_fields_locked(snapshot, live_hashes).await
