@@ -61,6 +61,11 @@ macro_rules! branded {
             fn t(&self, en: &'static str) -> &'static str {
                 crate::i18n::t(en)
             }
+            /// The caller's saved views marked for the main menu
+            /// ([`crate::sidebar`]).
+            fn sidebar_views(&self) -> Vec<crate::sidebar::SidebarView> {
+                crate::sidebar::current()
+            }
             /// The request's interface language, for `<html lang>`.
             fn lang(&self) -> &'static str {
                 crate::i18n::current().code()
@@ -74,7 +79,8 @@ branded!(
     DocumentDetailTemplate,
     DefinitionsTemplate,
     DashboardTemplate,
-    TrashTemplate
+    TrashTemplate,
+    ViewsTemplate
 );
 
 // Which main-menu entry a page belongs to (`base.html` marks it current).
@@ -110,6 +116,11 @@ impl DashboardTemplate {
 impl TrashTemplate {
     fn nav(&self) -> &'static str {
         "trash"
+    }
+}
+impl ViewsTemplate {
+    fn nav(&self) -> &'static str {
+        "views"
     }
 }
 
@@ -151,8 +162,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/notes", post(note_add))
         .route("/documents/:hash/notes/:id/delete", post(note_delete))
         .route("/asn/:n", get(asn_redirect))
-        .route("/views", post(view_save))
-        .route("/views/:id", get(view_open))
+        .route("/views", get(views_page).post(view_save))
+        .route("/views/:id", get(view_open).post(view_update))
         .route("/views/:id/delete", post(view_delete))
         .route(
             "/api/v1/customers/:code/documents",
@@ -172,6 +183,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(crate::glass::WALLPAPER_ROUTE, get(crate::glass::wallpaper))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .layer(RequestBodyLimitLayer::new(MAX_UPLOAD))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::sidebar::load,
+        ))
         .layer(axum::middleware::from_fn(crate::i18n::negotiate))
         .with_state(state)
 }
@@ -1243,72 +1258,9 @@ async fn documents(
         }
         Err(e) => eprintln!("documents: saved views read failed: {e}"),
     }
-    let assignments = if filter.needs_assignments() {
-        match state.store.meta().all_assignments().await {
-            Ok(a) => a,
-            Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
-        }
-    } else {
-        Vec::new()
-    };
-    // The whole table is read and the scope applied before anything is cut, so
-    // a scoped caller's list and count are exactly their own documents.
-    let mut rows = match visible_rows(&state, &scope).await {
+    let (selected, hits) = match select_listed(&state, &scope, &query, &filter).await {
         Ok(r) => r,
-        Err(e) => return documents_error(query, view, format!("archive read failed: {e}")),
-    };
-    // One read of the details table for the whole page, never one per row.
-    // Display only, as in the inbox: a failed read leaves the filenames in
-    // place rather than failing the list.
-    match state.store.meta().all_details().await {
-        Ok(details) => overlay_titles(&mut rows, &details),
-        Err(e) => eprintln!("documents: details read failed: {e} (filenames shown)"),
-    }
-
-    let mut hits = None;
-    let selected = if query.trim().is_empty() {
-        select_documents(rows, &assignments, &filter)
-    } else {
-        // Ranked full-text search (BM25 + snippet generation) is CPU/disk work,
-        // dispatched off the async runtime the same way OCR and the
-        // search-index write are. Every match is taken: the filters and the
-        // paging come after, so a hit they would keep is never cut before them.
-        let st = state.clone();
-        let q_for_search = query.clone();
-        let results =
-            match tokio::task::spawn_blocking(move || st.search.search_every_match(&q_for_search))
-                .await
-            {
-                Ok(Ok(results)) => results,
-                Ok(Err(e)) => return documents_error(query, view, format!("search failed: {e}")),
-                Err(e) => return documents_error(query, view, format!("search task failed: {e}")),
-            };
-        // Each hit is joined back to its archive row for the metadata the
-        // index does not carry. A hit with no row is another customer's
-        // document (dropped by the scope above) or, for a caller who sees
-        // everything, a stale index entry -- see `ingest.rs`'s doc comment on
-        // the store/index consistency gap.
-        let mut by_hash: HashMap<String, DocumentRow> = rows
-            .into_iter()
-            .map(|r| (r.content_sha256_hex.clone(), r))
-            .collect();
-        let mut ordered = Vec::with_capacity(results.hits.len());
-        for hit in &results.hits {
-            match by_hash.remove(&hit.hash_hex) {
-                Some(row) => ordered.push(row),
-                None if scope == Scope::All => eprintln!(
-                    "search hit {} has no matching archive row (index/archive drift)",
-                    hit.hash_hex
-                ),
-                None => {}
-            }
-        }
-        let mut ordered = filter_documents(ordered, &assignments, &filter);
-        if let Some(order) = filter.sort {
-            sort_documents(&mut ordered, order);
-        }
-        hits = Some(results);
-        ordered
+        Err(e) => return documents_error(query, view, e),
     };
 
     let total = selected.len();
@@ -1359,6 +1311,89 @@ async fn documents(
         error: problem,
         filters: view,
     })
+}
+
+/// The documents a list query shows the caller, in list order: the caller's
+/// visible rows (titles overlaid), narrowed by `filter` and, with a search
+/// text, by the full-text index in rank order. The document list and the
+/// dashboard's saved-view widgets both use this, so a widget shows exactly
+/// what opening the view shows. The hits are returned for the snippets.
+async fn select_listed(
+    state: &Arc<AppState>,
+    scope: &Scope,
+    query: &str,
+    filter: &ListFilter,
+) -> Result<
+    (
+        Vec<DocumentRow>,
+        Option<tesseract_paperless::search::SearchResults>,
+    ),
+    String,
+> {
+    let assignments = if filter.needs_assignments() {
+        state
+            .store
+            .meta()
+            .all_assignments()
+            .await
+            .map_err(|e| format!("archive read failed: {e}"))?
+    } else {
+        Vec::new()
+    };
+    // The whole table is read and the scope applied before anything is cut, so
+    // a scoped caller's list and count are exactly their own documents.
+    let mut rows = visible_rows(state, scope)
+        .await
+        .map_err(|e| format!("archive read failed: {e}"))?;
+    // One read of the details table for the whole page, never one per row.
+    // Display only, as in the inbox: a failed read leaves the filenames in
+    // place rather than failing the list.
+    match state.store.meta().all_details().await {
+        Ok(details) => overlay_titles(&mut rows, &details),
+        Err(e) => eprintln!("documents: details read failed: {e} (filenames shown)"),
+    }
+    if query.trim().is_empty() {
+        return Ok((select_documents(rows, &assignments, filter), None));
+    }
+    // Ranked full-text search (BM25 + snippet generation) is CPU/disk work,
+    // dispatched off the async runtime the same way OCR and the search-index
+    // write are. Every match is taken: the filters and the paging come after,
+    // so a hit they would keep is never cut before them.
+    let st = state.clone();
+    let q_for_search = query.to_string();
+    let results =
+        match tokio::task::spawn_blocking(move || st.search.search_every_match(&q_for_search))
+            .await
+        {
+            Ok(Ok(results)) => results,
+            Ok(Err(e)) => return Err(format!("search failed: {e}")),
+            Err(e) => return Err(format!("search task failed: {e}")),
+        };
+    // Each hit is joined back to its archive row for the metadata the index
+    // does not carry. A hit with no row is another customer's document
+    // (dropped by the scope above) or, for a caller who sees everything, a
+    // stale index entry -- see `ingest.rs`'s doc comment on the store/index
+    // consistency gap.
+    let mut by_hash: HashMap<String, DocumentRow> = rows
+        .into_iter()
+        .map(|r| (r.content_sha256_hex.clone(), r))
+        .collect();
+    let mut ordered = Vec::with_capacity(results.hits.len());
+    for hit in &results.hits {
+        match by_hash.remove(&hit.hash_hex) {
+            Some(row) => ordered.push(row),
+            None if *scope == Scope::All => eprintln!(
+                "search hit {} has no matching archive row (index/archive drift)",
+                hit.hash_hex
+            ),
+            None => {}
+        }
+    }
+    let mut ordered = filter_documents(ordered, &assignments, filter);
+    if let Some(order) = filter.sort {
+        sort_documents(&mut ordered, order);
+    }
+    Ok((ordered, Some(results)))
 }
 
 /// One region, flattened for display — the detail page shows a document as a
@@ -3238,6 +3273,7 @@ async fn view_delete(
     State(state): State<Arc<AppState>>,
     caller: Option<Extension<Caller>>,
     Path(id): Path<String>,
+    Form(f): Form<ViewOriginForm>,
 ) -> Result<Redirect, Response> {
     let not_found = || fail(StatusCode::NOT_FOUND, "no saved view with this id");
     let Ok(view_id) = id.parse::<u64>() else {
@@ -3253,7 +3289,193 @@ async fn view_delete(
         return Err(not_found());
     }
     state.replicate_metadata();
-    Ok(Redirect::to("/documents"))
+    Ok(Redirect::to(if f.from.as_deref() == Some("views") {
+        "/views"
+    } else {
+        "/documents"
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct ViewOriginForm {
+    /// `views` when the form is on the saved-views page, which it returns to.
+    #[serde(default)]
+    from: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ViewUpdateForm {
+    #[serde(default)]
+    name: String,
+    /// A checkbox: present when ticked.
+    #[serde(default)]
+    on_dashboard: Option<String>,
+    #[serde(default)]
+    in_sidebar: Option<String>,
+}
+
+/// Rename one of the caller's saved views and set where it is shown
+/// (paperless-ngx's saved-views settings). Another owner's view and an absent
+/// one are the same 404 and nothing changes.
+async fn view_update(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+    Form(f): Form<ViewUpdateForm>,
+) -> Result<Redirect, Response> {
+    let not_found = || fail(StatusCode::NOT_FOUND, "no saved view with this id");
+    let Ok(view_id) = id.parse::<u64>() else {
+        return Err(not_found());
+    };
+    let updated = state
+        .store
+        .meta()
+        .update_saved_view(
+            view_owner(caller.as_ref()),
+            view_id,
+            &f.name,
+            f.on_dashboard.is_some(),
+            f.in_sidebar.is_some(),
+        )
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    if updated.is_none() {
+        return Err(not_found());
+    }
+    state.replicate_metadata();
+    Ok(Redirect::to("/views"))
+}
+
+/// One saved view on the saved-views page.
+struct ViewRowView {
+    id: u64,
+    name: String,
+    /// `/views/{id}`.
+    href: String,
+    /// The stored query, shown so a person can tell two views apart; empty
+    /// for "all documents".
+    query: String,
+    on_dashboard: bool,
+    in_sidebar: bool,
+}
+
+#[derive(Template)]
+#[template(path = "views.html")]
+struct ViewsTemplate {
+    views: Vec<ViewRowView>,
+    error: Option<String>,
+}
+
+/// `/views`: the caller's saved views, to open, rename, show on the dashboard
+/// or in the menu, and delete (paperless-ngx's saved-views settings page).
+async fn views_page(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Html<String> {
+    match state
+        .store
+        .meta()
+        .saved_views_for(view_owner(caller.as_ref()))
+        .await
+    {
+        Ok(rows) => render(&ViewsTemplate {
+            views: rows
+                .into_iter()
+                .map(|v| ViewRowView {
+                    href: format!("/views/{}", v.view_id),
+                    id: v.view_id,
+                    name: v.name,
+                    query: v.query,
+                    on_dashboard: v.on_dashboard,
+                    in_sidebar: v.in_sidebar,
+                })
+                .collect(),
+            error: None,
+        }),
+        Err(e) => render(&ViewsTemplate {
+            views: Vec::new(),
+            error: Some(format!("archive read failed: {e}")),
+        }),
+    }
+}
+
+/// A stored view query read back as the list's search text and filter.
+/// `None` for a query that does not parse (a restored snapshot can hold one).
+fn parse_view_query(raw: &str) -> Option<(String, ListFilter)> {
+    let uri: Uri = format!("/documents?{raw}").parse().ok()?;
+    let Query(q) = Query::<DocumentsQuery>::try_from_uri(&uri).ok()?;
+    let (filter, problems) = ListFilter::from_query(&q);
+    if !problems.is_empty() {
+        return None;
+    }
+    let text = q.q.as_deref().map(str::trim).unwrap_or_default().to_string();
+    Some((text, filter))
+}
+
+/// Documents a dashboard widget lists, at most.
+const WIDGET_ROWS: usize = 10;
+
+/// One saved view shown on the dashboard.
+struct ViewWidget {
+    name: String,
+    /// `/views/{id}`, the whole list.
+    href: String,
+    /// How many documents the view shows in total.
+    total: usize,
+    documents: Vec<RecentItem>,
+    /// Why the widget is empty when it could not be computed.
+    error: Option<String>,
+}
+
+/// The caller's dashboard widgets: one per saved view marked for the
+/// dashboard, listing the first documents the view shows, in the view's order.
+async fn view_widgets(
+    state: &Arc<AppState>,
+    caller: Option<&Extension<Caller>>,
+    scope: &Scope,
+) -> Vec<ViewWidget> {
+    let views = match state.store.meta().saved_views_for(view_owner(caller)).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("dashboard: saved views read failed: {e}");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for v in views.into_iter().filter(|v| v.on_dashboard) {
+        let href = format!("/views/{}", v.view_id);
+        let selected = match parse_view_query(&v.query) {
+            Some((text, filter)) => select_listed(state, scope, &text, &filter)
+                .await
+                .map(|(rows, _)| rows),
+            None => Err("the saved query is not a valid document-list query".to_string()),
+        };
+        out.push(match selected {
+            Ok(rows) => ViewWidget {
+                name: v.name,
+                href,
+                total: rows.len(),
+                documents: rows
+                    .into_iter()
+                    .take(WIDGET_ROWS)
+                    .map(|r| RecentItem {
+                        hash_hex: r.content_sha256_hex,
+                        filename: r.filename.unwrap_or_else(|| "(untitled)".to_string()),
+                        ingested_at: format_unix_ms(r.ingested_at_unix_ms),
+                    })
+                    .collect(),
+                error: None,
+            },
+            Err(e) => ViewWidget {
+                name: v.name,
+                href,
+                total: 0,
+                documents: Vec::new(),
+                error: Some(e),
+            },
+        });
+    }
+    out
 }
 
 // ---- inbox and dashboard ---------------------------------------------------
@@ -3395,6 +3617,8 @@ struct DashboardTemplate {
     recent: Vec<RecentItem>,
     /// The S3 copy's state, `None` when no copy is configured.
     replica: Option<String>,
+    /// The caller's saved views marked for the dashboard.
+    widgets: Vec<ViewWidget>,
     error: Option<String>,
 }
 
@@ -3442,6 +3666,7 @@ async fn dashboard(
     } else {
         None
     };
+    let widgets = view_widgets(&state, caller.as_ref(), &scope).await;
     let read = async {
         let unreviewed = unreviewed_rows(&state, &scope).await?;
         // The total a scoped caller sees counts only its own documents.
@@ -3486,6 +3711,7 @@ async fn dashboard(
                 })
                 .collect(),
             replica: replica.clone(),
+            widgets,
             error: None,
         }),
         Err(e) => render(&DashboardTemplate {
@@ -3494,6 +3720,7 @@ async fn dashboard(
             kinds: Vec::new(),
             recent: Vec::new(),
             replica,
+            widgets: Vec::new(),
             error: Some(format!("archive read failed: {e}")),
         }),
     }
@@ -8889,5 +9116,126 @@ mod tests {
         ] {
             assert_eq!(download_mime(other), "application/octet-stream", "{other}");
         }
+    }
+
+
+    // ---- saved views management ---------------------------------------------
+
+    /// `req` as sent by a signed-in caller with this subject and no grants.
+    fn as_subject(mut req: Request<Body>, subject: &str) -> Request<Body> {
+        req.extensions_mut().insert(Caller {
+            subject: subject.to_string(),
+            grants: Vec::new(),
+        });
+        req
+    }
+
+    /// The owner renames a view and sets its flags on `/views`; another
+    /// signed-in caller gets a 404 for the same id and changes nothing.
+    /// Disable: pass `None` as the owner in `view_update`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_view_is_managed_only_by_its_owner() {
+        let h = harness().await;
+        let v = h
+            .state
+            .store
+            .meta()
+            .add_saved_view(Some("oidc:anna"), "Alt", "tags=1", 1)
+            .await
+            .expect("view");
+        let uri = format!("/views/{}", v.view_id);
+        let (status, _, _) = send(
+            &h,
+            as_subject(post_form(&uri, "name=Fremd&on_dashboard=on"), "oidc:bert"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, loc, _) = send(
+            &h,
+            as_subject(
+                post_form(&uri, "name=Rechnungen&in_sidebar=on"),
+                "oidc:anna",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/views"));
+        let got = h
+            .state
+            .store
+            .meta()
+            .saved_view(v.view_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(got.name, "Rechnungen");
+        assert!(got.in_sidebar && !got.on_dashboard);
+
+        // The page lists the owner's view and not to anyone else.
+        let (_, _, page) = send(&h, as_subject(get_req("/views"), "oidc:anna")).await;
+        assert!(page.contains("Rechnungen"), "{page}");
+        let (_, _, page) = send(&h, as_subject(get_req("/views"), "oidc:bert")).await;
+        assert!(!page.contains("Rechnungen"));
+    }
+
+    /// A view marked for the menu is listed in every page's menu for its
+    /// owner, and an unmarked one is not. Disable: drop the `in_sidebar`
+    /// filter in `sidebar::load`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_marked_for_the_menu_is_in_the_menu() {
+        let h = harness().await;
+        let meta = h.state.store.meta();
+        let shown = meta
+            .add_saved_view(Some("oidc:anna"), "Steuer", "", 1)
+            .await
+            .expect("shown");
+        meta.update_saved_view(Some("oidc:anna"), shown.view_id, "Steuer", false, true)
+            .await
+            .expect("update");
+        let hidden = meta
+            .add_saved_view(Some("oidc:anna"), "Versteckt", "", 2)
+            .await
+            .expect("hidden");
+        let (_, _, page) = send(&h, as_subject(get_req("/documents"), "oidc:anna")).await;
+        assert!(
+            page.contains(&format!("<a href=\"/views/{}\">Steuer</a>", shown.view_id)),
+            "{page}"
+        );
+        assert!(!page.contains(&format!("<a href=\"/views/{}\">", hidden.view_id)));
+        let (_, _, page) = send(&h, as_subject(get_req("/documents"), "oidc:bert")).await;
+        assert!(!page.contains("Steuer"));
+    }
+
+    /// A view marked for the dashboard shows the documents opening it would
+    /// show: here, only the tagged one.
+    /// Disable: build the widget from every visible row, ignoring the filter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dashboard_widget_lists_the_views_documents() {
+        let h = harness().await;
+        let tagged = seed(&h, b"widget tagged").await;
+        let other = seed(&h, b"widget other").await;
+        let meta = h.state.store.meta();
+        let tag = meta
+            .create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        meta.assign(&tagged, MetaKind::Tag, tag, Source::Manual, 1)
+            .await
+            .expect("assign");
+        let v = meta
+            .add_saved_view(None, "Stromrechnungen", &format!("tags={tag}"), 1)
+            .await
+            .expect("view");
+        let (_, _, page) = send(&h, get_req("/dashboard")).await;
+        assert!(!page.contains("Stromrechnungen"), "not on the dashboard yet");
+        meta.update_saved_view(None, v.view_id, "Stromrechnungen", true, false)
+            .await
+            .expect("update");
+        let (_, _, page) = send(&h, get_req("/dashboard")).await;
+        assert!(page.contains("Stromrechnungen"), "{page}");
+        // The inbox card links with `?from=inbox`; the widget links plainly.
+        assert!(page.contains(&format!("href=\"/documents/{tagged}\"")), "{page}");
+        assert!(!page.contains(&format!("href=\"/documents/{other}\"")));
     }
 }

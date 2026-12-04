@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}{{ self.t("Saved views") }} — {{ self.brand().name }}{% endblock %}
+{% block style %}
+  .view { border-top: 1px solid var(--brand-border); padding: .75rem 0; }
+  .forms { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-top: .5rem; align-items: center; }
+  form.inline { display: inline-flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin: 0; }
+  input[type=text] {
+    padding: .35rem .5rem; border-radius: var(--brand-radius-sm);
+    border: 1px solid var(--brand-border);
+    background: var(--brand-card-bg); color: var(--brand-fg); font-size: .9rem;
+  }
+  button {
+    padding: .35rem .8rem; font-weight: 600; border: 0; border-radius: var(--brand-radius-sm); cursor: pointer;
+    background: var(--brand-accent); color: var(--brand-on-accent);
+  }
+  button.danger { background: #ef4444; color: #fff; }
+  .error { color: #ef4444; }
+{% endblock %}
+{% block content %}
+  <h1>{{ self.t("Saved views") }}</h1>
+  {% if let Some(e) = error %}<p class="error" role="alert">{{ e }}</p>{% endif %}
+  <p class="muted">{{ self.t("A saved view keeps a search and its filters. Save one from the document list.") }}</p>
+  <div class="card">
+    {% if views.is_empty() %}
+    <p class="none">{{ self.t("No saved views yet.") }}</p>
+    {% endif %}
+    {% for v in views %}
+    <div class="view">
+      <div>
+        <a href="{{ v.href }}"><strong>{{ v.name }}</strong></a>
+        <span class="muted">{% if v.query.is_empty() %}{{ self.t("All documents") }}{% else %}<code>{{ v.query }}</code>{% endif %}</span>
+      </div>
+      <div class="forms">
+        <form class="inline" action="/views/{{ v.id }}" method="post">
+          <input type="text" name="name" value="{{ v.name }}" maxlength="128" aria-label="{{ self.t("View name") }}" required>
+          <label><input type="checkbox" name="on_dashboard" value="on"{% if v.on_dashboard %} checked{% endif %}> {{ self.t("Show on dashboard") }}</label>
+          <label><input type="checkbox" name="in_sidebar" value="on"{% if v.in_sidebar %} checked{% endif %}> {{ self.t("Show in menu") }}</label>
+          <button type="submit">{{ self.t("Save") }}</button>
+        </form>
+        <form class="inline" action="/views/{{ v.id }}/delete" method="post">
+          <input type="hidden" name="from" value="views">
+          <button type="submit" class="danger">{{ self.t("Delete view") }}</button>
+        </form>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+{% endblock %}
