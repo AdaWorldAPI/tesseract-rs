@@ -4966,3 +4966,30 @@ already saturates and maps NaN to 0, so the clamp was removed as redundant.
 Not measured: the real-page effect on `page_01`. The cam96 codebook assets are
 not in this container; CI's `ocr+token` line fetches them and runs
 `analyze_extracts_real_triples_from_a_recognized_page`.
+
+## ★ The branch overlay producer: `consistency::branch_overlay` (2026-12-04)
+
+`recover()` now branches every correction of a page from ONE `SlotPool`, so
+the conflicts of a page hold distinct thought-git lanes side by side (a
+conflict is decided as soon as its two lanes are written; past 63 lanes the
+oldest, already decided thought gives way). `ConsistencyCorrection` records
+the sentence `bbox`, the two `lanes` (keep, fix) and the `landed` lane or
+`None` for an open conflict; `endorsed` is `landed == fix lane`.
+
+`branch_overlay(corrections, &ogar_doc_ir::DocPage)` turns one page's
+corrections into `ogar_doc_ir::branch::AreaBranches` records, the DTO the
+a2ui page skin's branch overlay renders (OGAR #425, a2ui-rs #85):
+
+- only a correction with a lexical candidate is a conflict; one record each,
+  two offers (keep the OCR text, take the candidate) with each lane's F/C
+  bytes, or 0 where the lane has no evidence;
+- the area is the top-level region containing the sentence box's centre,
+  quantized with `ogar_from_docv1::quantize_px` exactly as the regions were
+  (made public for this); nested regions: the smallest wins, as in the page
+  skin's hit test;
+- the outcome is the resolver's, never re-ranked; a correction no area
+  contains is counted in `unplaced`, not dropped.
+
+Disable-verified red: placing in the largest instead of the smallest area,
+and dropping the candidate filter. The page-wide lane test runs on real
+cam96 data (fetched as CI does) and fails with a per-correction pool.
