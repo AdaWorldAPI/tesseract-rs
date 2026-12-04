@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow,
-    HistoryAction, HistoryRow, SavedViewRow, Source, TrashRow,
+    AssignmentRow, DefinitionRow, DetailsRow, HistoryAction, HistoryRow, MetaKind, MetaSnapshot,
+    NoteRow, ReviewRow, SavedViewRow, Source, TrashRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -2041,7 +2041,10 @@ mod tests {
         };
         let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
         let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
-        assert_eq!(back.to_snapshot().expect("snapshot").history, snapshot.history);
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").history,
+            snapshot.history
+        );
 
         let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
         old.as_object_mut().expect("object").remove("history");

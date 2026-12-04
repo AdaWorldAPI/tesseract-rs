@@ -2897,7 +2897,14 @@ async fn document_assign(
         .await
         .map_err(|e| meta_fail(&e))?;
     let detail = definition_detail(&state, kind, f.definition_id).await;
-    record(&state, caller.as_ref(), &hash, HistoryAction::Assigned, &detail).await;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::Assigned,
+        &detail,
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -2923,7 +2930,14 @@ async fn document_unassign(
         .await
         .map_err(|e| store_fail(&e))?;
     let detail = definition_detail(&state, kind, f.definition_id).await;
-    record(&state, caller.as_ref(), &hash, HistoryAction::Unassigned, &detail).await;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::Unassigned,
+        &detail,
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3294,7 +3308,14 @@ async fn document_details(
         shown(created.map(str::to_string)),
         shown(asn.map(|n| n.to_string())),
     );
-    record(&state, caller.as_ref(), &hash, HistoryAction::DetailsChanged, &detail).await;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::DetailsChanged,
+        &detail,
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
@@ -3338,7 +3359,14 @@ async fn note_add(
         .add_note(&hash, &f.text, author, now_unix_ms())
         .await
         .map_err(|e| meta_fail(&e))?;
-    record(&state, caller.as_ref(), &hash, HistoryAction::NoteAdded, f.text.trim()).await;
+    record(
+        &state,
+        caller.as_ref(),
+        &hash,
+        HistoryAction::NoteAdded,
+        f.text.trim(),
+    )
+    .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
 }
