@@ -229,6 +229,46 @@
   </div>
 
   <div class="card">
+    <h2>{{ self.t("Storage path") }}</h2>
+    {% if storage_path_options.is_empty() %}
+    <p class="none">{{ self.t("No storage paths yet") }} &mdash; <a href="/attributes">{{ self.t("create one") }}</a>.</p>
+    {% else %}
+    <form class="inline" action="/documents/{{ hash_hex }}/storage-path" method="post">
+      {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
+      <select name="path_id" aria-label="{{ self.t("Storage path") }}">
+        <option value="">{{ self.t("none") }}</option>
+        {% for o in storage_path_options %}
+        <option value="{{ o.definition_id }}"{% if storage_path == Some(o.definition_id) %} selected{% endif %}>{{ o.name }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="act">{{ self.t("Set storage path") }}</button>
+    </form>
+    {% endif %}
+    {% if !rendered_path.is_empty() %}<p class="note">{{ self.t("Filed as") }} <code>{{ rendered_path }}</code></p>{% endif %}
+  </div>
+
+  <div class="card">
+    <h2>{{ self.t("Custom fields") }}</h2>
+    {% if custom_fields.is_empty() %}
+    <p class="none">{{ self.t("No custom fields yet") }} &mdash; <a href="/attributes">{{ self.t("create one") }}</a>.</p>
+    {% else %}
+    <form class="details" action="/documents/{{ hash_hex }}/fields" method="post">
+      {% if from_inbox %}<input type="hidden" name="from" value="inbox">{% endif %}
+      {% for f in custom_fields %}
+      <label>{{ f.name }} <span class="note">({{ self.t(f.data_type) }}{% if f.retired %}, {{ self.t("retired") }}{% endif %})</span>
+        {% if f.retired %}
+        <input value="{{ f.value }}" readonly>
+        {% else %}
+        <input name="field_{{ f.field_id }}" value="{{ f.value }}"{% if f.data_type == "date" %} placeholder="YYYY-MM-DD"{% else if f.data_type == "monetary" %} placeholder="EUR12.50"{% else if f.data_type == "boolean" %} placeholder="true / false"{% else if f.data_type == "url" %} placeholder="https://"{% endif %}>
+        {% endif %}
+      </label>
+      {% endfor %}
+      <button type="submit" class="act">{{ self.t("Save fields") }}</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <div class="card">
     <h2>{{ self.t("Suggestions") }}</h2>
     {% if let Some(note) = suggestions_note %}
     <p class="none">{{ note }}</p>

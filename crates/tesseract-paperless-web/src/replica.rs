@@ -18,8 +18,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow,
-    SavedViewRow, Source, TrashRow,
+    AssignmentRow, CustomFieldRow, DefinitionRow, DetailsRow, DocumentPathRow, FieldType,
+    FieldValueRow, MetaKind, MetaSnapshot, NoteRow, ReviewRow, SavedViewRow, Source,
+    StoragePathRow, TrashRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -195,6 +196,49 @@ pub struct SnapshotFile {
     /// trash existed, which then restores with none.
     #[serde(default)]
     trash: Vec<TrashJson>,
+    /// Storage paths, custom fields and their per-document rows. Absent in a
+    /// snapshot written before they existed, which then restores with none.
+    #[serde(default)]
+    storage_paths: Vec<StoragePathJson>,
+    #[serde(default)]
+    document_paths: Vec<DocumentPathJson>,
+    #[serde(default)]
+    custom_fields: Vec<CustomFieldJson>,
+    #[serde(default)]
+    field_values: Vec<FieldValueJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoragePathJson {
+    path_id: u32,
+    name: String,
+    template: String,
+    retired: bool,
+    created_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DocumentPathJson {
+    content_sha256_hex: String,
+    path_id: u32,
+    assigned_at_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CustomFieldJson {
+    field_id: u32,
+    name: String,
+    data_type: String,
+    retired: bool,
+    created_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FieldValueJson {
+    content_sha256_hex: String,
+    field_id: u32,
+    value: String,
+    updated_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +369,47 @@ impl SnapshotFile {
                     trashed_by: t.trashed_by.clone(),
                 })
                 .collect(),
+            storage_paths: s
+                .storage_paths
+                .iter()
+                .map(|p| StoragePathJson {
+                    path_id: p.path_id,
+                    name: p.name.clone(),
+                    template: p.template.clone(),
+                    retired: p.retired,
+                    created_ms: p.created_ms,
+                })
+                .collect(),
+            document_paths: s
+                .document_paths
+                .iter()
+                .map(|r| DocumentPathJson {
+                    content_sha256_hex: r.content_sha256_hex.clone(),
+                    path_id: r.path_id,
+                    assigned_at_unix_ms: r.assigned_at_unix_ms,
+                })
+                .collect(),
+            custom_fields: s
+                .custom_fields
+                .iter()
+                .map(|f| CustomFieldJson {
+                    field_id: f.field_id,
+                    name: f.name.clone(),
+                    data_type: f.data_type.as_str().to_string(),
+                    retired: f.retired,
+                    created_ms: f.created_ms,
+                })
+                .collect(),
+            field_values: s
+                .field_values
+                .iter()
+                .map(|v| FieldValueJson {
+                    content_sha256_hex: v.content_sha256_hex.clone(),
+                    field_id: v.field_id,
+                    value: v.value.clone(),
+                    updated_ms: v.updated_ms,
+                })
+                .collect(),
         }
     }
 
@@ -421,6 +506,51 @@ impl SnapshotFile {
                     content_sha256_hex: t.content_sha256_hex.clone(),
                     trashed_ms: t.trashed_ms,
                     trashed_by: t.trashed_by.clone(),
+                })
+                .collect(),
+            storage_paths: self
+                .storage_paths
+                .iter()
+                .map(|p| StoragePathRow {
+                    path_id: p.path_id,
+                    name: p.name.clone(),
+                    template: p.template.clone(),
+                    retired: p.retired,
+                    created_ms: p.created_ms,
+                })
+                .collect(),
+            document_paths: self
+                .document_paths
+                .iter()
+                .map(|r| DocumentPathRow {
+                    content_sha256_hex: r.content_sha256_hex.clone(),
+                    path_id: r.path_id,
+                    assigned_at_unix_ms: r.assigned_at_unix_ms,
+                })
+                .collect(),
+            custom_fields: self
+                .custom_fields
+                .iter()
+                .map(|f| {
+                    Ok(CustomFieldRow {
+                        field_id: f.field_id,
+                        name: f.name.clone(),
+                        data_type: FieldType::parse(&f.data_type).ok_or_else(|| {
+                            ReplicaError::Invalid(format!("field type {}", f.data_type))
+                        })?,
+                        retired: f.retired,
+                        created_ms: f.created_ms,
+                    })
+                })
+                .collect::<Result<_, ReplicaError>>()?,
+            field_values: self
+                .field_values
+                .iter()
+                .map(|v| FieldValueRow {
+                    content_sha256_hex: v.content_sha256_hex.clone(),
+                    field_id: v.field_id,
+                    value: v.value.clone(),
+                    updated_ms: v.updated_ms,
                 })
                 .collect(),
         })

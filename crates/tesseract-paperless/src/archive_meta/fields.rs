@@ -1,0 +1,1317 @@
+//! Storage paths and custom fields: the two paperless-ngx filing features that
+//! are not a [`MetaKind`].
+//!
+//! # Storage paths
+//!
+//! A storage path is a named template, such as
+//! `{correspondent}/{created_year}/{title}`, that says where a document's
+//! original belongs. A document has at most one. The archive stores originals
+//! by content hash, so the path never moves bytes: [`render_storage_path`]
+//! turns it into the name the original is downloaded and exported under.
+//!
+//! | table | one row per | columns |
+//! |---|---|---|
+//! | [`STORAGE_PATHS_TABLE`] | storage path | path_id, name, template, retired, created_ms |
+//! | [`DOCUMENT_PATHS_TABLE`] | document with a storage path | content_sha256_hex, path_id, assigned_at_unix_ms |
+//!
+//! # Custom fields
+//!
+//! A custom field is a named, typed slot every document can fill:
+//!
+//! | table | one row per | columns |
+//! |---|---|---|
+//! | [`CUSTOM_FIELDS_TABLE`] | field | field_id, name, data_type, retired, created_ms |
+//! | [`FIELD_VALUES_TABLE`] | value of a field on a document | content_sha256_hex, field_id, value, updated_ms |
+//!
+//! A value is stored as text in its type's canonical form
+//! ([`FieldType::normalize`]); no type is stored as a float. A monetary
+//! amount is integer cents with its currency (`EUR12.34`).
+//!
+//! Ids are allocated `max + 1` and never reused, as for definitions. A retired
+//! path or field keeps its row and its existing assignments or values, and
+//! takes no new ones.
+
+use super::*;
+
+/// Storage paths table name.
+pub const STORAGE_PATHS_TABLE: &str = "storage_paths";
+/// One row per document with a storage path.
+pub const DOCUMENT_PATHS_TABLE: &str = "document_paths";
+/// Custom fields table name.
+pub const CUSTOM_FIELDS_TABLE: &str = "custom_fields";
+/// One row per value of a custom field on a document.
+pub const FIELD_VALUES_TABLE: &str = "custom_field_values";
+
+/// Longest storage path or custom field name accepted, in characters.
+pub const MAX_NAME_CHARS: usize = 128;
+/// Longest storage path template accepted, in characters.
+pub const MAX_TEMPLATE_CHARS: usize = 512;
+/// Longest text value accepted, in characters.
+pub const MAX_TEXT_VALUE_CHARS: usize = 128;
+/// Longest URL value accepted, in characters.
+pub const MAX_URL_CHARS: usize = 2000;
+
+mod fcol {
+    pub const PATH_ID: &str = "path_id";
+    pub const TEMPLATE: &str = "template";
+    pub const FIELD_ID: &str = "field_id";
+    pub const DATA_TYPE: &str = "data_type";
+    pub const VALUE: &str = "value";
+}
+
+/// The placeholders a storage path template may use.
+pub const PATH_PLACEHOLDERS: &[&str] = &[
+    "correspondent",
+    "document_type",
+    "title",
+    "created_year",
+    "created_month",
+    "created_day",
+    "asn",
+    "original_name",
+    "tag_list",
+];
+
+/// One storage path, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoragePathRow {
+    /// Never reused.
+    pub path_id: u32,
+    /// Display name, unique among storage paths (retired ones included).
+    pub name: String,
+    /// The template, checked by [`check_template`].
+    pub template: String,
+    /// A retired path takes no new documents.
+    pub retired: bool,
+    /// Creation time, milliseconds since the Unix epoch.
+    pub created_ms: i64,
+}
+
+/// A document's storage path, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentPathRow {
+    /// Hex `content_sha256` of the document.
+    pub content_sha256_hex: String,
+    /// The assigned storage path.
+    pub path_id: u32,
+    /// Assignment time, milliseconds since the Unix epoch.
+    pub assigned_at_unix_ms: i64,
+}
+
+/// What a custom field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FieldType {
+    /// Text, 1 to [`MAX_TEXT_VALUE_CHARS`] characters.
+    Text,
+    /// A whole number (`i64`).
+    Integer,
+    /// An amount of money: integer cents and a three-letter currency.
+    Monetary,
+    /// A day, `YYYY-MM-DD`.
+    Date,
+    /// Yes or no.
+    Boolean,
+    /// An `http` or `https` link.
+    Url,
+}
+
+impl FieldType {
+    /// Every type, in the order forms list them.
+    pub const ALL: [Self; 6] = [
+        Self::Text,
+        Self::Integer,
+        Self::Monetary,
+        Self::Date,
+        Self::Boolean,
+        Self::Url,
+    ];
+
+    /// The stored spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Integer => "integer",
+            Self::Monetary => "monetary",
+            Self::Date => "date",
+            Self::Boolean => "boolean",
+            Self::Url => "url",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`].
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    /// The canonical stored form of `input`, or what is wrong with it.
+    ///
+    /// - text: trimmed;
+    /// - integer: decimal `i64`, without leading `+` or zeros;
+    /// - monetary: `CCC` + integer units + `.` + two digits, from input such as
+    ///   `12.5`, `12,50`, `EUR 12.50` or `-3`; without a currency, `EUR`;
+    /// - date: `YYYY-MM-DD`, a real calendar day;
+    /// - boolean: `true` or `false` (`1`, `on`, `yes`, `ja` read as true;
+    ///   `0`, `off`, `no`, `nein` as false);
+    /// - url: unchanged, must start with `http://` or `https://`.
+    ///
+    /// # Errors
+    /// A short reason when the input is not a value of this type.
+    pub fn normalize(self, input: &str) -> Result<String, &'static str> {
+        let s = input.trim();
+        if s.is_empty() {
+            return Err("empty value");
+        }
+        match self {
+            Self::Text => {
+                if s.chars().count() > MAX_TEXT_VALUE_CHARS {
+                    Err("text is too long")
+                } else {
+                    Ok(s.to_string())
+                }
+            }
+            Self::Integer => s
+                .parse::<i64>()
+                .map(|n| n.to_string())
+                .map_err(|_| "not a whole number"),
+            Self::Monetary => normalize_money(s),
+            Self::Date => {
+                if real_day(s) {
+                    Ok(s.to_string())
+                } else {
+                    Err("not a date (YYYY-MM-DD)")
+                }
+            }
+            Self::Boolean => match s.to_ascii_lowercase().as_str() {
+                "true" | "1" | "on" | "yes" | "ja" => Ok("true".into()),
+                "false" | "0" | "off" | "no" | "nein" => Ok("false".into()),
+                _ => Err("not yes or no"),
+            },
+            Self::Url => {
+                let lower = s.to_ascii_lowercase();
+                if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                    Err("a link starts with http:// or https://")
+                } else if s.chars().count() > MAX_URL_CHARS || s.chars().any(char::is_whitespace) {
+                    Err("not a link")
+                } else {
+                    Ok(s.to_string())
+                }
+            }
+        }
+    }
+}
+
+/// `CCC` + units + `.` + two cents digits. Integer arithmetic only.
+fn normalize_money(s: &str) -> Result<String, &'static str> {
+    let letters: String = s.chars().take_while(char::is_ascii_alphabetic).collect();
+    let currency = match letters.len() {
+        0 => "EUR".to_string(),
+        3 => letters.to_ascii_uppercase(),
+        _ => return Err("a currency is three letters"),
+    };
+    let rest = s[letters.len()..].trim();
+    let (negative, digits) = match rest.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let (units, cents) = match digits.find(['.', ',']) {
+        Some(i) => (&digits[..i], &digits[i + 1..]),
+        None => (digits, ""),
+    };
+    let all_digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if units.is_empty() || !all_digits(units) || !all_digits(cents) || cents.len() > 2 {
+        return Err("not an amount (for example 12.50)");
+    }
+    let units: i64 = units.parse().map_err(|_| "amount too large")?;
+    let cents: i64 = match cents.len() {
+        0 => 0,
+        1 => i64::from(cents.as_bytes()[0] - b'0') * 10,
+        _ => cents.parse().map_err(|_| "not an amount")?,
+    };
+    let total = units
+        .checked_mul(100)
+        .and_then(|u| u.checked_add(cents))
+        .ok_or("amount too large")?;
+    let sign = if negative && total != 0 { "-" } else { "" };
+    Ok(format!(
+        "{currency}{sign}{}.{:02}",
+        total / 100,
+        total % 100
+    ))
+}
+
+/// `YYYY-MM-DD` naming a day that exists (leap years included).
+fn real_day(s: &str) -> bool {
+    if !day_shape_ok(s) {
+        return false;
+    }
+    let (y, m, d): (u32, u32, u32) = (
+        s[0..4].parse().unwrap_or(0),
+        s[5..7].parse().unwrap_or(0),
+        s[8..10].parse().unwrap_or(0),
+    );
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&d)
+}
+
+/// One custom field, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomFieldRow {
+    /// Never reused.
+    pub field_id: u32,
+    /// Display name, unique among fields (retired ones included).
+    pub name: String,
+    /// What it holds.
+    pub data_type: FieldType,
+    /// A retired field takes no new values; existing ones stay.
+    pub retired: bool,
+    /// Creation time, milliseconds since the Unix epoch.
+    pub created_ms: i64,
+}
+
+/// A custom field's value on a document, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldValueRow {
+    /// Hex `content_sha256` of the document.
+    pub content_sha256_hex: String,
+    /// The field.
+    pub field_id: u32,
+    /// The canonical value ([`FieldType::normalize`]).
+    pub value: String,
+    /// When it was last written, milliseconds since the Unix epoch.
+    pub updated_ms: i64,
+}
+
+/// Check a storage path template: not empty, at most
+/// [`MAX_TEMPLATE_CHARS`], every `{...}` a known placeholder, no `..`
+/// segment, no leading `/` or `\`, no control characters.
+///
+/// # Errors
+/// A short reason.
+pub fn check_template(t: &str) -> Result<(), &'static str> {
+    if t.is_empty() || t.chars().count() > MAX_TEMPLATE_CHARS {
+        return Err("a template is 1 to 512 characters");
+    }
+    if t.starts_with('/') || t.starts_with('\\') {
+        return Err("a template must not start with a slash");
+    }
+    if t.chars().any(char::is_control) {
+        return Err("a template must not contain control characters");
+    }
+    if t.split(['/', '\\']).any(|seg| seg == ".." || seg == ".") {
+        return Err("a template must not contain . or .. segments");
+    }
+    let mut rest = t;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let close = after.find('}').ok_or("an unclosed {")?;
+        if !PATH_PLACEHOLDERS.contains(&&after[..close]) {
+            return Err("an unknown placeholder");
+        }
+        rest = &after[close + 1..];
+    }
+    if rest.contains('}') {
+        return Err("a } without {");
+    }
+    Ok(())
+}
+
+/// What [`render_storage_path`] fills placeholders from. Empty values render
+/// as `none`, as in paperless-ngx.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathContext {
+    pub correspondent: Option<String>,
+    pub document_type: Option<String>,
+    pub title: Option<String>,
+    /// `YYYY-MM-DD`.
+    pub created_day: Option<String>,
+    pub asn: Option<u32>,
+    pub original_name: Option<String>,
+    /// Tag names; joined with `,` in name order.
+    pub tags: Vec<String>,
+}
+
+/// Replace characters that would make a value leave its path segment or be
+/// refused by a file system.
+fn path_segment(v: &str) -> String {
+    let cleaned: String = v
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').trim();
+    if cleaned.is_empty() {
+        "none".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Fill a checked template. Every value is made a single safe path segment
+/// ([`path_segment`]), so a value cannot add a directory level or climb out.
+#[must_use]
+pub fn render_storage_path(template: &str, ctx: &PathContext) -> String {
+    let day = ctx.created_day.as_deref().filter(|d| day_shape_ok(d));
+    let value = |name: &str| -> String {
+        let raw: Option<String> = match name {
+            "correspondent" => ctx.correspondent.clone(),
+            "document_type" => ctx.document_type.clone(),
+            "title" => ctx.title.clone(),
+            "created_year" => day.map(|d| d[0..4].to_string()),
+            "created_month" => day.map(|d| d[5..7].to_string()),
+            "created_day" => day.map(|d| d[8..10].to_string()),
+            "asn" => ctx.asn.map(|n| format!("{n:07}")),
+            "original_name" => ctx.original_name.clone(),
+            "tag_list" => {
+                let mut t = ctx.tags.clone();
+                t.sort();
+                (!t.is_empty()).then(|| t.join(","))
+            }
+            _ => None,
+        };
+        path_segment(raw.as_deref().unwrap_or(""))
+    };
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        out.push_str(&value(&after[..close]));
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(super) fn storage_paths_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(fcol::PATH_ID, DataType::UInt32, false),
+        Field::new(col::NAME, DataType::Utf8, false),
+        Field::new(fcol::TEMPLATE, DataType::Utf8, false),
+        Field::new(col::RETIRED, DataType::Boolean, false),
+        Field::new(col::CREATED_MS, DataType::Int64, false),
+    ]))
+}
+
+pub(super) fn document_paths_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(col::HASH, DataType::Utf8, false),
+        Field::new(fcol::PATH_ID, DataType::UInt32, false),
+        Field::new(col::ASSIGNED_AT, DataType::Int64, false),
+    ]))
+}
+
+pub(super) fn custom_fields_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(fcol::FIELD_ID, DataType::UInt32, false),
+        Field::new(col::NAME, DataType::Utf8, false),
+        Field::new(fcol::DATA_TYPE, DataType::Utf8, false),
+        Field::new(col::RETIRED, DataType::Boolean, false),
+        Field::new(col::CREATED_MS, DataType::Int64, false),
+    ]))
+}
+
+pub(super) fn field_values_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(col::HASH, DataType::Utf8, false),
+        Field::new(fcol::FIELD_ID, DataType::UInt32, false),
+        Field::new(fcol::VALUE, DataType::Utf8, false),
+        Field::new(col::UPDATED_AT, DataType::Int64, false),
+    ]))
+}
+
+fn storage_paths_batch(rows: &[StoragePathRow]) -> Result<RecordBatch, StoreError> {
+    RecordBatch::try_new(
+        storage_paths_schema(),
+        vec![
+            Arc::new(UInt32Array::from_iter_values(
+                rows.iter().map(|r| r.path_id),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.name.as_str()),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.template.as_str()),
+            )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.retired).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter().map(|r| r.created_ms),
+            )),
+        ],
+    )
+    .map_err(|_| StoreError::Malformed("storage paths batch assembly"))
+}
+
+fn storage_paths_from(batches: &[RecordBatch]) -> Result<Vec<StoragePathRow>, StoreError> {
+    let mut out = Vec::new();
+    for b in batches {
+        let id = typed::<UInt32Array>(b, fcol::PATH_ID)?;
+        let name = typed::<StringArray>(b, col::NAME)?;
+        let template = typed::<StringArray>(b, fcol::TEMPLATE)?;
+        let retired = typed::<BooleanArray>(b, col::RETIRED)?;
+        let created = typed::<Int64Array>(b, col::CREATED_MS)?;
+        for i in 0..b.num_rows() {
+            out.push(StoragePathRow {
+                path_id: id.value(i),
+                name: name.value(i).to_string(),
+                template: template.value(i).to_string(),
+                retired: retired.value(i),
+                created_ms: created.value(i),
+            });
+        }
+    }
+    out.sort_by_key(|r| r.path_id);
+    Ok(out)
+}
+
+fn document_paths_batch(rows: &[DocumentPathRow]) -> Result<RecordBatch, StoreError> {
+    RecordBatch::try_new(
+        document_paths_schema(),
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.content_sha256_hex.as_str()),
+            )),
+            Arc::new(UInt32Array::from_iter_values(
+                rows.iter().map(|r| r.path_id),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter().map(|r| r.assigned_at_unix_ms),
+            )),
+        ],
+    )
+    .map_err(|_| StoreError::Malformed("document paths batch assembly"))
+}
+
+fn document_paths_from(batches: &[RecordBatch]) -> Result<Vec<DocumentPathRow>, StoreError> {
+    let mut out = Vec::new();
+    for b in batches {
+        let hash = typed::<StringArray>(b, col::HASH)?;
+        let id = typed::<UInt32Array>(b, fcol::PATH_ID)?;
+        let at = typed::<Int64Array>(b, col::ASSIGNED_AT)?;
+        for i in 0..b.num_rows() {
+            out.push(DocumentPathRow {
+                content_sha256_hex: hash.value(i).to_string(),
+                path_id: id.value(i),
+                assigned_at_unix_ms: at.value(i),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
+    Ok(out)
+}
+
+fn custom_fields_batch(rows: &[CustomFieldRow]) -> Result<RecordBatch, StoreError> {
+    RecordBatch::try_new(
+        custom_fields_schema(),
+        vec![
+            Arc::new(UInt32Array::from_iter_values(
+                rows.iter().map(|r| r.field_id),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.name.as_str()),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.data_type.as_str()),
+            )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.retired).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter().map(|r| r.created_ms),
+            )),
+        ],
+    )
+    .map_err(|_| StoreError::Malformed("custom fields batch assembly"))
+}
+
+fn custom_fields_from(batches: &[RecordBatch]) -> Result<Vec<CustomFieldRow>, StoreError> {
+    let mut out = Vec::new();
+    for b in batches {
+        let id = typed::<UInt32Array>(b, fcol::FIELD_ID)?;
+        let name = typed::<StringArray>(b, col::NAME)?;
+        let ty = typed::<StringArray>(b, fcol::DATA_TYPE)?;
+        let retired = typed::<BooleanArray>(b, col::RETIRED)?;
+        let created = typed::<Int64Array>(b, col::CREATED_MS)?;
+        for i in 0..b.num_rows() {
+            out.push(CustomFieldRow {
+                field_id: id.value(i),
+                name: name.value(i).to_string(),
+                data_type: FieldType::parse(ty.value(i))
+                    .ok_or(StoreError::Malformed(fcol::DATA_TYPE))?,
+                retired: retired.value(i),
+                created_ms: created.value(i),
+            });
+        }
+    }
+    out.sort_by_key(|r| r.field_id);
+    Ok(out)
+}
+
+fn field_values_batch(rows: &[FieldValueRow]) -> Result<RecordBatch, StoreError> {
+    RecordBatch::try_new(
+        field_values_schema(),
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.content_sha256_hex.as_str()),
+            )),
+            Arc::new(UInt32Array::from_iter_values(
+                rows.iter().map(|r| r.field_id),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.value.as_str()),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter().map(|r| r.updated_ms),
+            )),
+        ],
+    )
+    .map_err(|_| StoreError::Malformed("field values batch assembly"))
+}
+
+fn field_values_from(batches: &[RecordBatch]) -> Result<Vec<FieldValueRow>, StoreError> {
+    let mut out = Vec::new();
+    for b in batches {
+        let hash = typed::<StringArray>(b, col::HASH)?;
+        let id = typed::<UInt32Array>(b, fcol::FIELD_ID)?;
+        let value = typed::<StringArray>(b, fcol::VALUE)?;
+        let at = typed::<Int64Array>(b, col::UPDATED_AT)?;
+        for i in 0..b.num_rows() {
+            out.push(FieldValueRow {
+                content_sha256_hex: hash.value(i).to_string(),
+                field_id: id.value(i),
+                value: value.value(i).to_string(),
+                updated_ms: at.value(i),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.content_sha256_hex
+            .cmp(&b.content_sha256_hex)
+            .then(a.field_id.cmp(&b.field_id))
+    });
+    Ok(out)
+}
+
+/// A checked, trimmed name, or the reason it is refused.
+fn checked_name(name: &str) -> Result<&str, MetaError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        Err(MetaError::InvalidField("a name is 1 to 128 characters"))
+    } else {
+        Ok(name)
+    }
+}
+
+impl MetaStore {
+    /// Every storage path, retired ones included, by id.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn storage_paths(&self) -> Result<Vec<StoragePathRow>, StoreError> {
+        storage_paths_from(&collect(&self.storage_paths, None).await?)
+    }
+
+    /// Create a storage path.
+    ///
+    /// # Errors
+    /// [`MetaError::InvalidField`] for a bad name, [`MetaError::InvalidTemplate`]
+    /// for a template [`check_template`] refuses, [`MetaError::NameInUse`] when
+    /// another path has the name; nothing is written on any of them.
+    pub async fn create_storage_path(
+        &self,
+        name: &str,
+        template: &str,
+        now_ms: i64,
+    ) -> Result<StoragePathRow, MetaError> {
+        let name = checked_name(name)?;
+        let template = template.trim();
+        check_template(template).map_err(MetaError::InvalidTemplate)?;
+        let _write = self.writes.lock().await;
+        let existing = self.storage_paths().await?;
+        if existing.iter().any(|p| p.name == name) {
+            return Err(MetaError::NameInUse(name.to_string()));
+        }
+        let path_id = match existing.iter().map(|p| p.path_id).max() {
+            None => 0,
+            Some(m) => m
+                .checked_add(1)
+                .ok_or(StoreError::Malformed("path_id overflow"))?,
+        };
+        let row = StoragePathRow {
+            path_id,
+            name: name.to_string(),
+            template: template.to_string(),
+            retired: false,
+            created_ms: now_ms,
+        };
+        upsert(
+            &self.storage_paths,
+            &[fcol::PATH_ID],
+            storage_paths_batch(std::slice::from_ref(&row))?,
+            storage_paths_schema(),
+        )
+        .await?;
+        Ok(row)
+    }
+
+    /// Change a storage path's name and template.
+    ///
+    /// # Errors
+    /// As [`Self::create_storage_path`], and [`MetaError::UnknownStoragePath`].
+    pub async fn update_storage_path(
+        &self,
+        path_id: u32,
+        name: &str,
+        template: &str,
+    ) -> Result<(), MetaError> {
+        let name = checked_name(name)?;
+        let template = template.trim();
+        check_template(template).map_err(MetaError::InvalidTemplate)?;
+        let _write = self.writes.lock().await;
+        let existing = self.storage_paths().await?;
+        let Some(mut row) = existing.iter().find(|p| p.path_id == path_id).cloned() else {
+            return Err(MetaError::UnknownStoragePath(path_id));
+        };
+        if existing
+            .iter()
+            .any(|p| p.path_id != path_id && p.name == name)
+        {
+            return Err(MetaError::NameInUse(name.to_string()));
+        }
+        row.name = name.to_string();
+        row.template = template.to_string();
+        upsert(
+            &self.storage_paths,
+            &[fcol::PATH_ID],
+            storage_paths_batch(&[row])?,
+            storage_paths_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Retire a storage path: it keeps its documents and takes no new ones.
+    ///
+    /// # Errors
+    /// [`MetaError::UnknownStoragePath`]; [`MetaError::Store`].
+    pub async fn retire_storage_path(&self, path_id: u32) -> Result<(), MetaError> {
+        let _write = self.writes.lock().await;
+        let Some(mut row) = self
+            .storage_paths()
+            .await?
+            .into_iter()
+            .find(|p| p.path_id == path_id)
+        else {
+            return Err(MetaError::UnknownStoragePath(path_id));
+        };
+        row.retired = true;
+        upsert(
+            &self.storage_paths,
+            &[fcol::PATH_ID],
+            storage_paths_batch(&[row])?,
+            storage_paths_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Give documents a storage path, or take it away (`None`). One write for
+    /// the whole list; an empty list is a no-op.
+    ///
+    /// # Errors
+    /// [`MetaError::UnknownStoragePath`] for an absent or retired path;
+    /// nothing is written then.
+    pub async fn set_document_path(
+        &self,
+        hashes: &[String],
+        path_id: Option<u32>,
+        now_ms: i64,
+    ) -> Result<(), MetaError> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let _write = self.writes.lock().await;
+        let Some(id) = path_id else {
+            let predicate = format!("{} IN ({})", col::HASH, sql_in_list(hashes));
+            self.document_paths.delete(&predicate).await?;
+            return Ok(());
+        };
+        if !self
+            .storage_paths()
+            .await?
+            .iter()
+            .any(|p| p.path_id == id && !p.retired)
+        {
+            return Err(MetaError::UnknownStoragePath(id));
+        }
+        let rows: Vec<DocumentPathRow> = hashes
+            .iter()
+            .map(|h| DocumentPathRow {
+                content_sha256_hex: h.clone(),
+                path_id: id,
+                assigned_at_unix_ms: now_ms,
+            })
+            .collect();
+        upsert(
+            &self.document_paths,
+            &[col::HASH],
+            document_paths_batch(&rows)?,
+            document_paths_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A document's storage path id, if it has one.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn path_of(&self, hash: &str) -> Result<Option<u32>, StoreError> {
+        let predicate = format!("{} = '{}'", col::HASH, sql_quote(hash));
+        Ok(
+            document_paths_from(&collect(&self.document_paths, Some(predicate)).await?)?
+                .first()
+                .map(|r| r.path_id),
+        )
+    }
+
+    /// Every document's storage path, by hash.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn all_document_paths(&self) -> Result<Vec<DocumentPathRow>, StoreError> {
+        document_paths_from(&collect(&self.document_paths, None).await?)
+    }
+
+    /// Every custom field, retired ones included, by id.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn custom_fields(&self) -> Result<Vec<CustomFieldRow>, StoreError> {
+        custom_fields_from(&collect(&self.custom_fields, None).await?)
+    }
+
+    /// Create a custom field.
+    ///
+    /// # Errors
+    /// [`MetaError::InvalidField`] for a bad name, [`MetaError::NameInUse`]
+    /// when another field has it.
+    pub async fn create_custom_field(
+        &self,
+        name: &str,
+        data_type: FieldType,
+        now_ms: i64,
+    ) -> Result<CustomFieldRow, MetaError> {
+        let name = checked_name(name)?;
+        let _write = self.writes.lock().await;
+        let existing = self.custom_fields().await?;
+        if existing.iter().any(|f| f.name == name) {
+            return Err(MetaError::NameInUse(name.to_string()));
+        }
+        let field_id = match existing.iter().map(|f| f.field_id).max() {
+            None => 0,
+            Some(m) => m
+                .checked_add(1)
+                .ok_or(StoreError::Malformed("field_id overflow"))?,
+        };
+        let row = CustomFieldRow {
+            field_id,
+            name: name.to_string(),
+            data_type,
+            retired: false,
+            created_ms: now_ms,
+        };
+        upsert(
+            &self.custom_fields,
+            &[fcol::FIELD_ID],
+            custom_fields_batch(std::slice::from_ref(&row))?,
+            custom_fields_schema(),
+        )
+        .await?;
+        Ok(row)
+    }
+
+    /// Rename a custom field. Its type never changes: values already stored
+    /// are canonical for it.
+    ///
+    /// # Errors
+    /// [`MetaError::InvalidField`], [`MetaError::NameInUse`],
+    /// [`MetaError::UnknownField`].
+    pub async fn rename_custom_field(&self, field_id: u32, name: &str) -> Result<(), MetaError> {
+        let name = checked_name(name)?;
+        let _write = self.writes.lock().await;
+        let existing = self.custom_fields().await?;
+        let Some(mut row) = existing.iter().find(|f| f.field_id == field_id).cloned() else {
+            return Err(MetaError::UnknownField(field_id));
+        };
+        if existing
+            .iter()
+            .any(|f| f.field_id != field_id && f.name == name)
+        {
+            return Err(MetaError::NameInUse(name.to_string()));
+        }
+        row.name = name.to_string();
+        upsert(
+            &self.custom_fields,
+            &[fcol::FIELD_ID],
+            custom_fields_batch(&[row])?,
+            custom_fields_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Retire a custom field: its values stay, it takes no new ones.
+    ///
+    /// # Errors
+    /// [`MetaError::UnknownField`]; [`MetaError::Store`].
+    pub async fn retire_custom_field(&self, field_id: u32) -> Result<(), MetaError> {
+        let _write = self.writes.lock().await;
+        let Some(mut row) = self
+            .custom_fields()
+            .await?
+            .into_iter()
+            .find(|f| f.field_id == field_id)
+        else {
+            return Err(MetaError::UnknownField(field_id));
+        };
+        row.retired = true;
+        upsert(
+            &self.custom_fields,
+            &[fcol::FIELD_ID],
+            custom_fields_batch(&[row])?,
+            custom_fields_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Set (`Some`) or clear (`None` or blank) a field's value on a document.
+    /// The value is stored in its type's canonical form.
+    ///
+    /// # Errors
+    /// [`MetaError::UnknownField`] for an absent or retired field;
+    /// [`MetaError::InvalidValue`] for a value its type refuses. Nothing is
+    /// written on either.
+    pub async fn set_field_value(
+        &self,
+        hash: &str,
+        field_id: u32,
+        value: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), MetaError> {
+        let _write = self.writes.lock().await;
+        let Some(field) = self
+            .custom_fields()
+            .await?
+            .into_iter()
+            .find(|f| f.field_id == field_id && !f.retired)
+        else {
+            return Err(MetaError::UnknownField(field_id));
+        };
+        let value = value.map(str::trim).filter(|v| !v.is_empty());
+        let Some(value) = value else {
+            let predicate = format!(
+                "{} = '{}' AND {} = {}",
+                col::HASH,
+                sql_quote(hash),
+                fcol::FIELD_ID,
+                field_id
+            );
+            self.field_values.delete(&predicate).await?;
+            return Ok(());
+        };
+        let canonical = field
+            .data_type
+            .normalize(value)
+            .map_err(MetaError::InvalidValue)?;
+        let row = FieldValueRow {
+            content_sha256_hex: hash.to_string(),
+            field_id,
+            value: canonical,
+            updated_ms: now_ms,
+        };
+        upsert(
+            &self.field_values,
+            &[col::HASH, fcol::FIELD_ID],
+            field_values_batch(&[row])?,
+            field_values_schema(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// One document's custom field values, by field id.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn values_for(&self, hash: &str) -> Result<Vec<FieldValueRow>, StoreError> {
+        let predicate = format!("{} = '{}'", col::HASH, sql_quote(hash));
+        field_values_from(&collect(&self.field_values, Some(predicate)).await?)
+    }
+
+    /// Every custom field value, by hash then field.
+    ///
+    /// # Errors
+    /// As [`Self::definitions`].
+    pub async fn all_field_values(&self) -> Result<Vec<FieldValueRow>, StoreError> {
+        field_values_from(&collect(&self.field_values, None).await?)
+    }
+
+    /// Write a snapshot's storage paths, custom fields and their per-document
+    /// rows back, under the caller's write lock. Per-document rows of documents
+    /// not in `live_hashes` are skipped, a value its field's type refuses is
+    /// skipped, and ids are kept.
+    pub(super) async fn import_fields_locked(
+        &self,
+        snapshot: &MetaSnapshot,
+        live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        let paths: Vec<StoragePathRow> = snapshot
+            .storage_paths
+            .iter()
+            .filter(|p| check_template(&p.template).is_ok())
+            .cloned()
+            .collect();
+        if !paths.is_empty() {
+            upsert(
+                &self.storage_paths,
+                &[fcol::PATH_ID],
+                storage_paths_batch(&paths)?,
+                storage_paths_schema(),
+            )
+            .await?;
+        }
+        let doc_paths: Vec<DocumentPathRow> = snapshot
+            .document_paths
+            .iter()
+            .filter(|r| live_hashes.contains(&r.content_sha256_hex))
+            .cloned()
+            .collect();
+        if !doc_paths.is_empty() {
+            upsert(
+                &self.document_paths,
+                &[col::HASH],
+                document_paths_batch(&doc_paths)?,
+                document_paths_schema(),
+            )
+            .await?;
+        }
+        if !snapshot.custom_fields.is_empty() {
+            upsert(
+                &self.custom_fields,
+                &[fcol::FIELD_ID],
+                custom_fields_batch(&snapshot.custom_fields)?,
+                custom_fields_schema(),
+            )
+            .await?;
+        }
+        let types: std::collections::HashMap<u32, FieldType> = snapshot
+            .custom_fields
+            .iter()
+            .map(|f| (f.field_id, f.data_type))
+            .collect();
+        let values: Vec<FieldValueRow> = snapshot
+            .field_values
+            .iter()
+            .filter(|v| live_hashes.contains(&v.content_sha256_hex))
+            .filter(|v| {
+                types
+                    .get(&v.field_id)
+                    .is_some_and(|t| t.normalize(&v.value).as_deref() == Ok(v.value.as_str()))
+            })
+            .cloned()
+            .collect();
+        if !values.is_empty() {
+            upsert(
+                &self.field_values,
+                &[col::HASH, fcol::FIELD_ID],
+                field_values_batch(&values)?,
+                field_values_schema(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete the per-document path and value rows of documents not in
+    /// `live_hashes`. Under the caller's write lock.
+    pub(super) async fn reconcile_fields_locked(
+        &self,
+        live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        let paths = self.all_document_paths().await?;
+        let dead: HashSet<&str> = paths
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        delete_hashes(&self.document_paths, &dead).await?;
+        let values = self.all_field_values().await?;
+        let dead: HashSet<&str> = values
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        delete_hashes(&self.field_values, &dead).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn fresh() -> (tempfile::TempDir, MetaStore) {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = lancedb::connect(&dir.path().to_string_lossy())
+            .execute()
+            .await
+            .expect("connect");
+        let store = MetaStore::open(&db).await.expect("open");
+        (dir, store)
+    }
+
+    fn h(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    /// Each type's canonical form, and the inputs it refuses. Monetary is
+    /// integer cents: no rounding error can enter. Disable: let `Integer`
+    /// accept `12.5`, or make monetary keep a third cents digit.
+    #[test]
+    fn values_are_stored_in_their_canonical_form() {
+        use FieldType::*;
+        for (ty, input, want) in [
+            (Text, "  Rechnung  ", "Rechnung"),
+            (Integer, "+0042", "42"),
+            (Integer, "-7", "-7"),
+            (Monetary, "12,5", "EUR12.50"),
+            (Monetary, "usd 3", "USD3.00"),
+            (Monetary, "EUR-0.05", "EUR-0.05"),
+            (Monetary, "-0", "EUR0.00"),
+            (Date, "2024-02-29", "2024-02-29"),
+            (Boolean, "Ja", "true"),
+            (Boolean, "off", "false"),
+            (Url, "https://example.org/a", "https://example.org/a"),
+        ] {
+            assert_eq!(ty.normalize(input).as_deref(), Ok(want), "{ty:?} {input:?}");
+        }
+        for (ty, input) in [
+            (Integer, "12.5"),
+            (Integer, "9223372036854775808"),
+            (Monetary, "12.505"),
+            (Monetary, "EURO 1"),
+            (Monetary, "1e3"),
+            (Date, "2023-02-29"),
+            (Date, "2024-13-01"),
+            (Boolean, "maybe"),
+            (Url, "ftp://x"),
+            (Url, "https://a b"),
+            (Text, "   "),
+        ] {
+            assert!(ty.normalize(input).is_err(), "{ty:?} accepted {input:?}");
+        }
+        let long = "x".repeat(MAX_TEXT_VALUE_CHARS + 1);
+        assert!(Text.normalize(&long).is_err());
+    }
+
+    #[test]
+    fn templates_name_only_known_placeholders_and_stay_relative() {
+        assert!(check_template("{correspondent}/{created_year}/{title}").is_ok());
+        for bad in [
+            "",
+            "/abs/{title}",
+            "a/../b",
+            "{nope}",
+            "{title",
+            "title}",
+            "a\u{7}b",
+        ] {
+            assert!(check_template(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    /// A value cannot add a directory or climb out of its segment; empty
+    /// values read `none`. Disable: drop the `/` replacement in `path_segment`.
+    #[test]
+    fn rendering_keeps_every_value_in_one_segment() {
+        let ctx = PathContext {
+            correspondent: Some("Stadtwerke/../etc".into()),
+            title: Some("..".into()),
+            created_day: Some("2024-03-09".into()),
+            asn: Some(42),
+            tags: vec!["b".into(), "a".into()],
+            ..PathContext::default()
+        };
+        let out = render_storage_path(
+            "{correspondent}/{created_year}-{created_month}/{title}-{asn}-{tag_list}-{document_type}",
+            &ctx,
+        );
+        assert_eq!(out, "Stadtwerke_.._etc/2024-03/none-0000042-a,b-none");
+        assert_eq!(out.split('/').count(), 3, "the template's two slashes only");
+    }
+
+    /// Store round trip: create, assign, rename; a retired path takes no new
+    /// documents but keeps its own. Disable: drop the `retired` check in
+    /// `set_document_path`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_paths_assign_and_retire() {
+        let (_d, s) = fresh().await;
+        let p = s
+            .create_storage_path("Rechnungen", "{correspondent}/{title}", 1)
+            .await
+            .expect("create");
+        assert!(matches!(
+            s.create_storage_path(" Rechnungen ", "{title}", 2).await,
+            Err(MetaError::NameInUse(_))
+        ));
+        let (a, b) = (h('a'), h('b'));
+        s.set_document_path(&[a.clone(), b.clone()], Some(p.path_id), 3)
+            .await
+            .expect("assign");
+        assert_eq!(s.path_of(&a).await.expect("of"), Some(p.path_id));
+        s.set_document_path(std::slice::from_ref(&b), None, 4)
+            .await
+            .expect("clear");
+        assert_eq!(s.path_of(&b).await.expect("of"), None);
+        s.retire_storage_path(p.path_id).await.expect("retire");
+        assert!(matches!(
+            s.set_document_path(std::slice::from_ref(&b), Some(p.path_id), 5)
+                .await,
+            Err(MetaError::UnknownStoragePath(_))
+        ));
+        assert_eq!(s.path_of(&a).await.expect("of"), Some(p.path_id), "kept");
+    }
+
+    /// A value is checked against its field's type before anything is
+    /// written, a blank value clears, and a retired field refuses new values.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn field_values_are_typed_and_clearable() {
+        let (_d, s) = fresh().await;
+        let amount = s
+            .create_custom_field("Betrag", FieldType::Monetary, 1)
+            .await
+            .expect("field");
+        let a = h('a');
+        assert!(matches!(
+            s.set_field_value(&a, amount.field_id, Some("zwölf"), 2)
+                .await,
+            Err(MetaError::InvalidValue(_))
+        ));
+        assert!(
+            s.values_for(&a).await.expect("for").is_empty(),
+            "nothing written"
+        );
+        s.set_field_value(&a, amount.field_id, Some("12,5"), 3)
+            .await
+            .expect("set");
+        assert_eq!(s.values_for(&a).await.expect("for")[0].value, "EUR12.50");
+        s.set_field_value(&a, amount.field_id, Some("  "), 4)
+            .await
+            .expect("clear");
+        assert!(s.values_for(&a).await.expect("for").is_empty());
+        s.retire_custom_field(amount.field_id)
+            .await
+            .expect("retire");
+        assert!(matches!(
+            s.set_field_value(&a, amount.field_id, Some("1"), 5).await,
+            Err(MetaError::UnknownField(_))
+        ));
+    }
+
+    /// Export then import into an empty store reproduces paths, fields, and
+    /// the per-document rows of live documents; rows of documents that are
+    /// gone are dropped. Disable: drop `import_fields_locked` from the import.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fields_survive_export_and_import() {
+        let (_a, src) = fresh().await;
+        let p = src
+            .create_storage_path("Archiv", "{title}", 1)
+            .await
+            .expect("path");
+        let f = src
+            .create_custom_field("Kundennummer", FieldType::Integer, 1)
+            .await
+            .expect("field");
+        let (live, gone) = (h('a'), h('b'));
+        src.set_document_path(&[live.clone(), gone.clone()], Some(p.path_id), 2)
+            .await
+            .expect("paths");
+        for d in [&live, &gone] {
+            src.set_field_value(d, f.field_id, Some("17"), 2)
+                .await
+                .expect("value");
+        }
+        let snap = src.export().await.expect("export");
+        let (_b, dst) = fresh().await;
+        dst.import(&snap, &std::iter::once(live.clone()).collect())
+            .await
+            .expect("import");
+        assert_eq!(
+            dst.storage_paths().await.expect("paths"),
+            src.storage_paths().await.expect("paths")
+        );
+        assert_eq!(
+            dst.custom_fields().await.expect("fields"),
+            src.custom_fields().await.expect("fields")
+        );
+        assert_eq!(dst.path_of(&live).await.expect("of"), Some(p.path_id));
+        assert_eq!(dst.path_of(&gone).await.expect("of"), None);
+        assert_eq!(dst.values_for(&live).await.expect("for").len(), 1);
+        assert!(dst.values_for(&gone).await.expect("for").is_empty());
+    }
+
+    /// Forgetting a document removes its path and values; reconcile sweeps
+    /// rows of documents that are gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_and_reconcile_sweep_per_document_rows() {
+        let (_d, s) = fresh().await;
+        let p = s.create_storage_path("P", "{title}", 1).await.expect("p");
+        let f = s
+            .create_custom_field("F", FieldType::Text, 1)
+            .await
+            .expect("f");
+        let (a, b, c) = (h('a'), h('b'), h('c'));
+        s.set_document_path(&[a.clone(), b.clone(), c.clone()], Some(p.path_id), 2)
+            .await
+            .expect("paths");
+        for d in [&a, &b, &c] {
+            s.set_field_value(d, f.field_id, Some("x"), 2)
+                .await
+                .expect("v");
+        }
+        s.forget_document(&a).await.expect("forget");
+        assert_eq!(s.path_of(&a).await.expect("of"), None);
+        assert!(s.values_for(&a).await.expect("for").is_empty());
+        s.reconcile(&std::iter::once(b.clone()).collect())
+            .await
+            .expect("reconcile");
+        assert_eq!(s.path_of(&c).await.expect("of"), None);
+        assert!(s.values_for(&c).await.expect("for").is_empty());
+        assert_eq!(
+            s.path_of(&b).await.expect("of"),
+            Some(p.path_id),
+            "live doc kept"
+        );
+    }
+}

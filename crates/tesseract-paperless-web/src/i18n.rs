@@ -346,6 +346,30 @@ pub fn de(en: &str) -> Option<&'static str> {
         "of" => "von",
         "Use the document search for the rest." => "Den Rest finden Sie über die Dokumentsuche.",
         "Archive" => "Archiv",
+        // storage paths and custom fields
+        "Storage paths and fields" => "Speicherpfade und Felder",
+        "Storage paths" => "Speicherpfade",
+        "Storage path" => "Speicherpfad",
+        "A storage path is a template for where a document is filed. Placeholders:" => {
+            "Ein Speicherpfad ist eine Vorlage dafür, wo ein Dokument abgelegt wird. Platzhalter:"
+        }
+        "Template" => "Vorlage",
+        "Save" => "Speichern",
+        "New storage path" => "Neuer Speicherpfad",
+        "Custom fields" => "Eigene Felder",
+        "New custom field" => "Neues eigenes Feld",
+        "Type" => "Typ",
+        "No storage paths yet" => "Noch keine Speicherpfade",
+        "No custom fields yet" => "Noch keine eigenen Felder",
+        "none" => "keiner",
+        "Set storage path" => "Speicherpfad setzen",
+        "Filed as" => "Abgelegt als",
+        "Save fields" => "Felder speichern",
+        "integer" => "Ganzzahl",
+        "monetary" => "Geldbetrag",
+        "date" => "Datum",
+        "boolean" => "Ja/Nein",
+        "url" => "URL",
         // labels the code passes to templates (`DYNAMIC` lists them)
         "header" => "Kopfzeile",
         "footer" => "Fußzeile",
@@ -392,6 +416,11 @@ const DYNAMIC: &[&str] = &[
     "Unknown",
     "Archive",
     "All documents",
+    "integer",
+    "monetary",
+    "date",
+    "boolean",
+    "url",
 ];
 
 #[cfg(test)]

@@ -128,6 +128,13 @@ use lancedb::{Connection, Table};
 
 use crate::store::StoreError;
 
+mod fields;
+pub use fields::{
+    check_template, render_storage_path, CustomFieldRow, DocumentPathRow, FieldType, FieldValueRow,
+    PathContext, StoragePathRow, CUSTOM_FIELDS_TABLE, DOCUMENT_PATHS_TABLE, FIELD_VALUES_TABLE,
+    MAX_NAME_CHARS, MAX_TEMPLATE_CHARS, PATH_PLACEHOLDERS, STORAGE_PATHS_TABLE,
+};
+
 /// Definitions table name.
 pub const TAXONOMY_TABLE: &str = "taxonomy";
 /// Assignments table name.
@@ -425,6 +432,15 @@ pub struct MetaSnapshot {
     /// Every document in the trash, sorted by hash. A snapshot taken before
     /// the trash existed has none.
     pub trash: Vec<TrashRow>,
+    /// Every storage path, retired ones included, by id. A snapshot taken
+    /// before storage paths existed has none.
+    pub storage_paths: Vec<StoragePathRow>,
+    /// Every document's storage path, by hash.
+    pub document_paths: Vec<DocumentPathRow>,
+    /// Every custom field, retired ones included, by id.
+    pub custom_fields: Vec<CustomFieldRow>,
+    /// Every custom field value, by hash then field.
+    pub field_values: Vec<FieldValueRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -476,6 +492,18 @@ pub enum MetaError {
     /// A saved-view name or query [`MetaStore::add_saved_view`] refuses; the
     /// text names the problem.
     InvalidView(&'static str),
+    /// A storage path or custom field name already in use.
+    NameInUse(String),
+    /// A storage path or custom field name that is empty or too long.
+    InvalidField(&'static str),
+    /// A storage path template [`check_template`] refuses.
+    InvalidTemplate(&'static str),
+    /// A custom field value its type refuses.
+    InvalidValue(&'static str),
+    /// No such storage path, or it is retired and takes no new documents.
+    UnknownStoragePath(u32),
+    /// No such custom field, or it is retired and takes no new values.
+    UnknownField(u32),
 }
 
 impl core::fmt::Display for MetaError {
@@ -503,6 +531,12 @@ impl core::fmt::Display for MetaError {
             Self::InvalidDetails(what) => write!(f, "invalid {what}"),
             Self::InvalidNote(what) => write!(f, "invalid note: {what}"),
             Self::InvalidView(what) => write!(f, "invalid saved view: {what}"),
+            Self::NameInUse(name) => write!(f, "the name {name:?} is already in use"),
+            Self::InvalidField(what) | Self::InvalidTemplate(what) | Self::InvalidValue(what) => {
+                write!(f, "{what}")
+            }
+            Self::UnknownStoragePath(id) => write!(f, "no usable storage path with id {id}"),
+            Self::UnknownField(id) => write!(f, "no usable custom field with id {id}"),
         }
     }
 }
@@ -974,6 +1008,10 @@ pub struct MetaStore {
     notes: Table,
     saved_views: Table,
     trash: Table,
+    storage_paths: Table,
+    document_paths: Table,
+    custom_fields: Table,
+    field_values: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -993,6 +1031,14 @@ impl MetaStore {
         let notes = open_or_create(db, NOTES_TABLE, notes_schema()).await?;
         let saved_views = open_or_create(db, SAVED_VIEWS_TABLE, saved_views_schema()).await?;
         let trash = open_or_create(db, TRASH_TABLE, trash_schema()).await?;
+        let storage_paths =
+            open_or_create(db, STORAGE_PATHS_TABLE, fields::storage_paths_schema()).await?;
+        let document_paths =
+            open_or_create(db, DOCUMENT_PATHS_TABLE, fields::document_paths_schema()).await?;
+        let custom_fields =
+            open_or_create(db, CUSTOM_FIELDS_TABLE, fields::custom_fields_schema()).await?;
+        let field_values =
+            open_or_create(db, FIELD_VALUES_TABLE, fields::field_values_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -1002,6 +1048,10 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            storage_paths,
+            document_paths,
+            custom_fields,
+            field_values,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -1964,6 +2014,8 @@ impl MetaStore {
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
         self.trash.delete(&predicate).await?;
+        self.document_paths.delete(&predicate).await?;
+        self.field_values.delete(&predicate).await?;
         Ok(())
     }
 
@@ -2045,6 +2097,9 @@ impl MetaStore {
             .map(|t| t.content_sha256_hex.as_str())
             .collect();
         delete_hashes(&self.trash, &dead_trash).await?;
+        // Storage path and custom field rows of documents that are gone, also
+        // uncounted.
+        self.reconcile_fields_locked(live_hashes).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
@@ -2073,6 +2128,10 @@ impl MetaStore {
         let saved_views = self.all_saved_views().await?;
         let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
         trash.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
+        let storage_paths = self.storage_paths().await?;
+        let document_paths = self.all_document_paths().await?;
+        let custom_fields = self.custom_fields().await?;
+        let field_values = self.all_field_values().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
@@ -2082,6 +2141,10 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            storage_paths,
+            document_paths,
+            custom_fields,
+            field_values,
         })
     }
 
@@ -2192,7 +2255,9 @@ impl MetaStore {
             self.import_saved_views_locked(&snapshot.saved_views)
                 .await?;
         }
-        self.import_trash_locked(&snapshot.trash, live_hashes).await
+        self.import_trash_locked(&snapshot.trash, live_hashes)
+            .await?;
+        self.import_fields_locked(snapshot, live_hashes).await
     }
 }
 
