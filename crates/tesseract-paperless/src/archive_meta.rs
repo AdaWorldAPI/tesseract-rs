@@ -129,9 +129,17 @@ use lancedb::{Connection, Table};
 use crate::store::StoreError;
 
 mod share_links;
+mod workflows;
 pub use share_links::{
     valid_share_slug, ShareFileVersion, ShareLinkRow, MAX_SHARE_SLUG_CHARS, MIN_SHARE_SLUG_CHARS,
     SHARE_LINKS_TABLE,
+};
+#[cfg(feature = "matching")]
+pub use workflows::workflow_actions;
+pub use workflows::{
+    glob_matches, NewWorkflow, WorkflowAction, WorkflowRow, MAX_WORKFLOW_ACTIONS,
+    MAX_WORKFLOW_MATCH_ALGORITHM, MAX_WORKFLOW_NAME_CHARS, MAX_WORKFLOW_PATTERN_CHARS,
+    WORKFLOWS_TABLE,
 };
 
 /// Definitions table name.
@@ -434,6 +442,9 @@ pub struct MetaSnapshot {
     /// Every share link, oldest first. A snapshot taken before share links
     /// existed has none.
     pub share_links: Vec<ShareLinkRow>,
+    /// Every workflow, in run order. A snapshot taken before workflows
+    /// existed has none.
+    pub workflows: Vec<WorkflowRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -488,6 +499,9 @@ pub enum MetaError {
     /// A share link [`MetaStore::add_share_link`] refuses; the text names the
     /// problem.
     InvalidShareLink(&'static str),
+    /// A workflow [`MetaStore::add_workflow`] refuses; the text names the
+    /// problem.
+    InvalidWorkflow(&'static str),
 }
 
 impl core::fmt::Display for MetaError {
@@ -516,6 +530,7 @@ impl core::fmt::Display for MetaError {
             Self::InvalidNote(what) => write!(f, "invalid note: {what}"),
             Self::InvalidView(what) => write!(f, "invalid saved view: {what}"),
             Self::InvalidShareLink(what) => write!(f, "invalid share link: {what}"),
+            Self::InvalidWorkflow(what) => write!(f, "invalid workflow: {what}"),
         }
     }
 }
@@ -997,6 +1012,7 @@ pub struct MetaStore {
     saved_views: Table,
     trash: Table,
     share_links: Table,
+    workflows: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -1018,6 +1034,7 @@ impl MetaStore {
         let trash = open_or_create(db, TRASH_TABLE, trash_schema()).await?;
         let share_links =
             open_or_create(db, SHARE_LINKS_TABLE, share_links::share_links_schema()).await?;
+        let workflows = open_or_create(db, WORKFLOWS_TABLE, workflows::workflows_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -1028,6 +1045,7 @@ impl MetaStore {
             saved_views,
             trash,
             share_links,
+            workflows,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -2234,6 +2252,7 @@ impl MetaStore {
         let notes = self.all_notes().await?;
         let saved_views = self.all_saved_views().await?;
         let share_links = self.all_share_links().await?;
+        let workflows = self.workflows().await?;
         let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
         trash.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
         Ok(MetaSnapshot {
@@ -2246,6 +2265,7 @@ impl MetaStore {
             saved_views,
             trash,
             share_links,
+            workflows,
         })
     }
 
@@ -2265,10 +2285,10 @@ impl MetaStore {
     }
 
     /// [`Self::import`] for a retry of held documents (a restore over a live
-    /// archive): the same, except that saved views are not imported. Saved
-    /// views belong to no document, so the live-hash filter cannot keep a
-    /// retry from writing them; the retry imports the old snapshot again, and
-    /// a view deleted locally since the first restore would come back.
+    /// archive): the same, except that saved views and workflows are not
+    /// imported. They belong to no document, so the live-hash filter cannot
+    /// keep a retry from writing them; the retry imports the old snapshot
+    /// again, and one deleted locally since the first restore would come back.
     ///
     /// # Errors
     /// As [`Self::import`].
@@ -2355,6 +2375,7 @@ impl MetaStore {
         if saved_views {
             self.import_saved_views_locked(&snapshot.saved_views)
                 .await?;
+            self.import_workflows_locked(&snapshot.workflows).await?;
         }
         self.import_share_links_locked(&snapshot.share_links, live_hashes)
             .await?;
