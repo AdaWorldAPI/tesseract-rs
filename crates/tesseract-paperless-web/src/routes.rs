@@ -3534,7 +3534,11 @@ struct ShareQuery {
 }
 
 /// `/share/:slug`: the shared file, without sign-in. The slug is the
-/// permission: the caller's own scope does not apply. An unknown, malformed or
+/// permission: the caller's own scope does not apply, and the customer policy
+/// does not limit who may download through a link, even for a document filed
+/// under a customer (as in paperless-ngx; decided 2026-12-04). The policy
+/// governs who may CREATE a link: only a caller who sees the document. An
+/// unknown, malformed or
 /// expired slug, and a link whose document is in the trash or gone, all answer
 /// the same 404, so a guess learns nothing. The archived PDF is shown inline
 /// unless `?download=1`; the original is always a download.

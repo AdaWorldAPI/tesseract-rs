@@ -361,7 +361,7 @@ mod tests {
             .expect("add");
         assert_eq!(s.share_link(SLUG_A).await.expect("get"), Some(a.clone()));
         assert_eq!(s.share_links_for("h1").await.expect("for"), vec![a]);
-        assert!(s.share_links_for("h2").await.expect("for").is_empty());
+        assert_eq!(s.share_links_for("h2").await.expect("for"), Vec::new());
         for r in [
             s.add_share_link(SLUG_A, "h2", None, ShareFileVersion::Original, 20, None)
                 .await,
