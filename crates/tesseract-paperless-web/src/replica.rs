@@ -2499,9 +2499,11 @@ mod tests {
     }
 
     /// A first restore saves its rejection decision before its import
-    /// writes anything. The list cannot be written here (a directory holds
-    /// its name), so the restore stops, and no snapshot definition reached
-    /// the archive. Disable: import first and save the list afterwards.
+    /// writes anything. Locally path id 1 holds the name "Review", so the
+    /// snapshot's path 0 "Review" is rejected and there is a list to save.
+    /// The list cannot be written (a directory holds its temporary name), so
+    /// the restore stops, and the snapshot field "Notiz" never reached the
+    /// archive. Disable: import first and save the list afterwards.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_first_restore_saves_its_decision_before_importing() {
         let bucket = Arc::new(MemoryStore::default());
@@ -2520,11 +2522,21 @@ mod tests {
             .expect("replicate");
 
         let dst = local().await;
-        std::fs::create_dir(dst.blobs.root().join(HOLD_REJECTED)).expect("dir");
-        assert!(restore(&r, &dst.store, &dst.blobs).await.is_err());
         let dmeta = dst.store.meta();
-        assert_eq!(dmeta.storage_paths().await.expect("paths"), Vec::new());
+        dmeta
+            .create_storage_path("Other", "{title}", 1)
+            .await
+            .expect("path");
+        dmeta
+            .create_storage_path("Review", "{title}", 1)
+            .await
+            .expect("path");
+        let mut tmp = dst.blobs.root().join(HOLD_REJECTED).into_os_string();
+        tmp.push(".tmp");
+        std::fs::create_dir(&tmp).expect("dir");
+        assert!(restore(&r, &dst.store, &dst.blobs).await.is_err());
         assert_eq!(dmeta.custom_fields().await.expect("fields"), Vec::new());
+        assert!(!dst.blobs.root().join(HOLD_REJECTED).exists());
     }
 
     /// A first restore that skipped every record leaves a hold and an empty
