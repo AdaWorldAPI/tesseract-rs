@@ -20,8 +20,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, SavedViewRow, Source,
-    MAX_TITLE_CHARS,
+    AssignmentRow, DefinitionRow, DetailsRow, MetaError, MetaKind, SavedViewRow, ShareFileVersion,
+    ShareLinkRow, Source, MAX_TITLE_CHARS,
 };
 use tesseract_paperless::auto_match::{certification, expectation_percent, Cue};
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
@@ -76,7 +76,8 @@ branded!(
     DefinitionsTemplate,
     DashboardTemplate,
     TrashTemplate,
-    TasksTemplate
+    TasksTemplate,
+    ShareLinksTemplate
 );
 
 // Which main-menu entry a page belongs to (`base.html` marks it current).
@@ -119,6 +120,11 @@ impl TasksTemplate {
         "tasks"
     }
 }
+impl ShareLinksTemplate {
+    fn nav(&self) -> &'static str {
+        "share-links"
+    }
+}
 
 /// Uploads capped at 20 MB — scans run larger than the line-image demos this
 /// stack's other web crate targets; both the per-extractor and the raw-body
@@ -144,6 +150,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tasks/:id", get(task_page))
         .route("/tasks/:id/dismiss", post(task_dismiss))
         .route("/documents", get(documents))
+        .route("/documents/bulk", post(documents_bulk))
         .route("/documents/:hash", get(document_detail))
         .route("/documents/:hash/original", get(document_original))
         .route("/documents/:hash/preview", get(document_preview))
@@ -161,6 +168,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/details", post(document_details))
         .route("/documents/:hash/notes", post(note_add))
         .route("/documents/:hash/notes/:id/delete", post(note_delete))
+        .route("/documents/:hash/share", post(share_link_create))
+        .route(
+            "/documents/:hash/share/:slug/delete",
+            post(share_link_delete),
+        )
+        .route("/share-links", get(share_links_page))
+        .route("/share/:slug", get(share_download))
         .route("/asn/:n", get(asn_redirect))
         .route("/views", post(view_save))
         .route("/views/:id", get(view_open))
@@ -888,6 +902,13 @@ struct FilterView {
     /// The same search and order with every filter cleared.
     reset_href: String,
     preview: Option<PreviewView>,
+    /// The bulk edit targets: every definition that is not retired, by kind.
+    bulk_correspondents: Vec<Choice>,
+    bulk_document_types: Vec<Choice>,
+    bulk_tags: Vec<Choice>,
+    /// The list's query string with its page, carried by the bulk form so the
+    /// list it returns to is the one it was sent from.
+    bulk_back: String,
 }
 
 /// The order of the document list.
@@ -1232,6 +1253,16 @@ impl FilterView {
                 .find(|d| d.kind == MetaKind::Tag && d.definition_id == id)
                 .map_or_else(|| format!("#{id}"), |d| d.name.clone())
         };
+        let active = |kind: MetaKind| -> Vec<Choice> {
+            defs.iter()
+                .filter(|d| d.kind == kind && !d.retired)
+                .map(|d| Choice {
+                    id: d.definition_id,
+                    name: d.name.clone(),
+                    selected: false,
+                })
+                .collect()
+        };
         let active_tags = f
             .tags
             .iter()
@@ -1273,6 +1304,10 @@ impl FilterView {
                 },
             ),
             preview: None,
+            bulk_correspondents: active(MetaKind::Correspondent),
+            bulk_document_types: active(MetaKind::DocumentType),
+            bulk_tags: active(MetaKind::Tag),
+            bulk_back: String::new(),
         }
     }
 }
@@ -1486,6 +1521,13 @@ async fn documents(
         &base,
     );
     let page = pager.page;
+    view.bulk_back = if page > 1 {
+        format!("{base}page={page}")
+            .trim_start_matches("/documents?")
+            .to_string()
+    } else {
+        view.filter_query.clone()
+    };
     let documents = selected
         .into_iter()
         .skip((page - 1) * PAGE_SIZE)
@@ -1659,11 +1701,48 @@ struct DocumentDetailTemplate {
     customer_choices: Option<Vec<String>>,
     /// The document's notes, newest first (paperless-ngx's order).
     notes: Vec<NoteView>,
+    /// The document's share links, oldest first.
+    share_links: Vec<ShareLinkView>,
     /// The next newer and next older document the caller may see, in archive
     /// order (paperless-ngx's previous / next).
     newer: Option<String>,
     older: Option<String>,
     error: Option<String>,
+}
+
+/// One share link, for display.
+struct ShareLinkView {
+    slug: String,
+    hash_hex: String,
+    /// The document's name (on the share-links page only).
+    filename: String,
+    /// The served file, as English interface text.
+    version: &'static str,
+    /// The creation time as `YYYY-MM-DD HH:MM:SS UTC`.
+    created: String,
+    /// The expiry time, or an em dash when the link never expires.
+    expires: String,
+    /// Whether the expiry has passed.
+    expired: bool,
+}
+
+impl ShareLinkView {
+    fn of(l: ShareLinkRow, filename: String, now_ms: i64) -> Self {
+        Self {
+            expired: !l.is_live(now_ms),
+            version: match l.file_version {
+                ShareFileVersion::Original => "Original file",
+                ShareFileVersion::Archive => "Archived PDF",
+            },
+            created: format_unix_ms(l.created_ms),
+            expires: l
+                .expires_ms
+                .map_or_else(|| "\u{2014}".to_string(), format_unix_ms),
+            slug: l.slug,
+            hash_hex: l.content_sha256_hex,
+            filename,
+        }
+    }
 }
 
 /// One note, for display.
@@ -1870,6 +1949,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         customer: None,
         customer_choices: None,
         notes: Vec::new(),
+        share_links: Vec::new(),
         newer: None,
         older: None,
         error: Some(error.into()),
@@ -1989,6 +2069,19 @@ async fn document_detail_page(
             ))
         }
     };
+    let now = now_unix_ms();
+    let share_links: Vec<ShareLinkView> = match meta.share_links_for(&hash).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|l| ShareLinkView::of(l, String::new(), now))
+            .collect(),
+        Err(e) => {
+            return render(&not_found_detail(
+                &hash,
+                format!("archive metadata read failed: {e}"),
+            ))
+        }
+    };
     // Every per-document metadata read is done: release the lock before the
     // archive-wide neighbour scan and the render, which need not hold it.
     drop(held);
@@ -2049,6 +2142,7 @@ async fn document_detail_page(
         customer,
         customer_choices: scope.choices(),
         notes,
+        share_links,
         newer,
         older,
         error: None,
@@ -2070,7 +2164,13 @@ async fn document_original(
         Ok(v) => v,
         Err(refused) => return refused,
     };
-    let name = download_name(row.filename.as_deref(), &hash);
+    original_response(&row, bytes, &hash)
+}
+
+/// The original as a download, under its own name and a MIME type a browser
+/// will not execute.
+fn original_response(row: &DocumentRow, bytes: Vec<u8>, hash: &str) -> Response {
+    let name = download_name(row.filename.as_deref(), hash);
     (
         [
             (header::CONTENT_TYPE, download_mime(&row.mime).to_string()),
@@ -2096,6 +2196,17 @@ async fn load_original(
     caller: Option<&Extension<Caller>>,
     hash: &str,
 ) -> Result<(DocumentRow, Vec<u8>), Response> {
+    load_original_in(state, &scope_of(state, caller), hash).await
+}
+
+/// [`load_original`] for a given scope. A share link serves with
+/// [`Scope::All`]: the link itself is the permission, and the document must
+/// still be live (a trashed document is not served).
+async fn load_original_in(
+    state: &Arc<AppState>,
+    scope: &Scope,
+    hash: &str,
+) -> Result<(DocumentRow, Vec<u8>), Response> {
     let Some(key) = ContentSha256::from_hex(hash) else {
         return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
     };
@@ -2103,7 +2214,7 @@ async fn load_original(
     // the document whose visibility was checked: a delete and re-upload of the
     // same bytes for another customer cannot slip in between. The lock is
     // released with this function, before any conversion or rendering.
-    let held = lock_visible(state, &scope_of(state, caller), hash, Lifecycle::Live).await?;
+    let held = lock_visible(state, scope, hash, Lifecycle::Live).await?;
     let row = match state.store.get(hash).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "no document with this hash")),
@@ -2463,6 +2574,18 @@ async fn document_archive_pdf(
         Ok(v) => v,
         Err(refused) => return refused,
     };
+    let download = matches!(q.download.as_deref(), Some("1" | "true"));
+    archive_pdf_response(row, bytes, &hash, download).await
+}
+
+/// The searchable archive PDF built from the original and its recognized
+/// words, inline or as a download.
+async fn archive_pdf_response(
+    row: DocumentRow,
+    bytes: Vec<u8>,
+    hash: &str,
+    download: bool,
+) -> Response {
     let ir = match row.doc_ir() {
         Ok(ir) => ir,
         Err(e) => {
@@ -2473,7 +2596,7 @@ async fn document_archive_pdf(
         }
     };
     let pages = ir.pages;
-    let name = download_name(row.filename.as_deref(), &hash);
+    let name = download_name(row.filename.as_deref(), hash);
     let stem = name
         .rsplit_once('.')
         .map(|(s, _)| s)
@@ -2523,11 +2646,7 @@ async fn document_archive_pdf(
         }
     };
 
-    let kind = if matches!(q.download.as_deref(), Some("1" | "true")) {
-        "attachment"
-    } else {
-        "inline"
-    };
+    let kind = if download { "attachment" } else { "inline" };
     (
         [
             (header::CONTENT_TYPE, "application/pdf".to_string()),
@@ -2863,7 +2982,8 @@ fn meta_fail(e: &MetaError) -> Response {
         MetaError::InvalidCustomer
         | MetaError::InvalidDetails(_)
         | MetaError::InvalidNote(_)
-        | MetaError::InvalidView(_) => StatusCode::BAD_REQUEST,
+        | MetaError::InvalidView(_)
+        | MetaError::InvalidShareLink(_) => StatusCode::BAD_REQUEST,
         MetaError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     fail(status, e.to_string())
@@ -2977,6 +3097,143 @@ async fn document_unassign(
         .map_err(|e| store_fail(&e))?;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+// ---- bulk edit ---------------------------------------------------------------
+
+/// Most documents one bulk edit may name: two list pages.
+const BULK_MAX: usize = 2 * PAGE_SIZE;
+
+/// What a bulk edit does to every selected document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkAction {
+    /// Assign a definition manually; a single-valued kind replaces.
+    Assign(MetaKind, u32),
+    /// Remove one definition.
+    Remove(MetaKind, u32),
+    /// Move to the trash.
+    Trash,
+}
+
+/// A parsed bulk edit form.
+#[derive(Debug, PartialEq, Eq)]
+struct BulkRequest {
+    /// The selected documents, sorted and without duplicates: the order the
+    /// hash locks are taken in, so two overlapping bulk edits cannot deadlock.
+    hashes: Vec<String>,
+    action: BulkAction,
+    /// Where to go afterwards: the list with the caller's search and filters.
+    back: String,
+}
+
+/// Parse the bulk form: `hash` once per selected document, `action`
+/// (`assign`, `remove` or `trash`), `target` (`<kind>:<id>`, for assign and
+/// remove) and `back` (the list's query string). Everything is checked before
+/// anything is locked or written.
+fn parse_bulk(body: &[u8]) -> Result<BulkRequest, String> {
+    let mut hashes = Vec::new();
+    let (mut action, mut target, mut back) = (None, None, String::new());
+    for (k, v) in url::form_urlencoded::parse(body) {
+        match k.as_ref() {
+            "hash" => {
+                if ContentSha256::from_hex(&v).is_none() {
+                    return Err(format!("not a document hash: {v:?}"));
+                }
+                hashes.push(v.into_owned());
+            }
+            "action" => action = Some(v.into_owned()),
+            "target" => target = Some(v.into_owned()),
+            "back" => back = v.into_owned(),
+            _ => {}
+        }
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    if hashes.is_empty() {
+        return Err("select at least one document".into());
+    }
+    if hashes.len() > BULK_MAX {
+        return Err(format!("select at most {BULK_MAX} documents at once"));
+    }
+    let target = || -> Result<(MetaKind, u32), String> {
+        let t = target
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or("choose what to assign or remove")?;
+        let (kind, id) = t
+            .split_once(':')
+            .ok_or_else(|| format!("bad target {t:?}"))?;
+        let kind = MetaKind::parse(kind).ok_or_else(|| format!("unknown kind {kind:?}"))?;
+        let id = id
+            .parse()
+            .map_err(|_| format!("bad definition id {id:?}"))?;
+        Ok((kind, id))
+    };
+    let action = match action.as_deref() {
+        Some("assign") => {
+            let (k, id) = target()?;
+            BulkAction::Assign(k, id)
+        }
+        Some("remove") => {
+            let (k, id) = target()?;
+            BulkAction::Remove(k, id)
+        }
+        Some("trash") => BulkAction::Trash,
+        other => return Err(format!("unknown action {other:?}")),
+    };
+    // `back` is appended to a fixed path, so only query-string characters are
+    // allowed: no scheme, host, path or header break can be smuggled in.
+    let query_char = |c: char| c.is_ascii_alphanumeric() || "%&=+._~-,".contains(c);
+    if back.len() > 2048 || !back.chars().all(query_char) {
+        return Err("bad return address".into());
+    }
+    let back = if back.is_empty() {
+        "/documents".to_string()
+    } else {
+        format!("/documents?{back}")
+    };
+    Ok(BulkRequest {
+        hashes,
+        action,
+        back,
+    })
+}
+
+/// Bulk edit from the document list: assign or remove one definition on every
+/// selected document, or move them all to the trash. Every document is checked
+/// under its hash lock before anything is written, so one document the caller
+/// may not see (another customer's, trashed, unknown) refuses the whole batch
+/// with the same 404 a single-document action gives, and changes nothing.
+/// The write is one batch per table, not one per document.
+async fn documents_bulk(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    body: axum::body::Bytes,
+) -> Result<Redirect, Response> {
+    let req = parse_bulk(&body).map_err(|m| fail(StatusCode::BAD_REQUEST, m))?;
+    let scope = scope_of(&state, caller.as_ref());
+    let mut held = Vec::with_capacity(req.hashes.len());
+    for hash in &req.hashes {
+        held.push(lock_visible(&state, &scope, hash, Lifecycle::Live).await?);
+    }
+    let meta = state.store.meta();
+    match req.action {
+        BulkAction::Assign(kind, id) => meta
+            .assign_many(&req.hashes, kind, id, Source::Manual, now_unix_ms())
+            .await
+            .map_err(|e| meta_fail(&e))?,
+        BulkAction::Remove(kind, id) => meta
+            .unassign_many(&req.hashes, kind, id)
+            .await
+            .map_err(|e| store_fail(&e))?,
+        BulkAction::Trash => meta
+            .trash_many(&req.hashes, now_unix_ms(), view_owner(caller.as_ref()))
+            .await
+            .map_err(|e| meta_fail(&e))?,
+    }
+    drop(held);
+    state.replicate_metadata();
+    Ok(Redirect::to(&req.back))
 }
 
 /// Accept an AUTO suggestion: exactly one `AutoAccepted` assignment and
@@ -3243,6 +3500,227 @@ async fn note_delete(
     }
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+// ---- share links -----------------------------------------------------------
+
+/// Characters a share slug is drawn from: letters and digits, so the slug is
+/// safe in a URL path and passes [`valid_share_slug`].
+const SLUG_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Length of a new slug: 32 characters of a 62-letter alphabet, about 190
+/// bits, so a slug cannot be guessed.
+const SLUG_LEN: usize = 32;
+
+/// A fresh random slug. Rejection sampling keeps every letter equally likely.
+fn new_share_slug() -> String {
+    let mut out = String::with_capacity(SLUG_LEN);
+    while out.len() < SLUG_LEN {
+        let mut buf = [0u8; 64];
+        // An OS without entropy cannot hand out an unguessable link.
+        getrandom::getrandom(&mut buf).expect("OS entropy available");
+        for b in buf {
+            // 248 = 4 * 62: bytes from 248 up would favour the first letters.
+            if b < 248 && out.len() < SLUG_LEN {
+                out.push(char::from(SLUG_ALPHABET[usize::from(b % 62)]));
+            }
+        }
+    }
+    out
+}
+
+/// The lifetimes the form offers, in days; 0 is "never".
+const SHARE_DAYS: [i64; 5] = [0, 1, 7, 30, 365];
+
+#[derive(serde::Deserialize)]
+struct ShareForm {
+    /// `original` or `archive`; anything else is a 400.
+    #[serde(default)]
+    file_version: String,
+    /// One of [`SHARE_DAYS`]; anything else is a 400.
+    #[serde(default)]
+    expires_days: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ShareDeleteForm {
+    /// `share-links` to return to the share-links page, `inbox` as elsewhere.
+    #[serde(default)]
+    from: Option<String>,
+}
+
+/// Make a share link to one of a document's files. The caller must see the
+/// document, checked under the hash lock before the form is looked at, so an
+/// out-of-scope document is the same 404 whatever the form says. The link
+/// belongs to the caller's subject; without sign-in it has no owner.
+async fn share_link_create(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+    Form(f): Form<ShareForm>,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
+    let Some(version) = ShareFileVersion::parse(&f.file_version) else {
+        return Err(fail(StatusCode::BAD_REQUEST, "unknown file version"));
+    };
+    let days = f
+        .expires_days
+        .parse::<i64>()
+        .ok()
+        .filter(|d| SHARE_DAYS.contains(d))
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "unknown expiry"))?;
+    let now = now_unix_ms();
+    let expires = (days > 0).then(|| now + days * 86_400_000);
+    let owner = caller.as_ref().map(|c| c.0.subject.as_str());
+    state
+        .store
+        .meta()
+        .add_share_link(&new_share_slug(), &hash, owner, version, now, expires)
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+/// Delete one share link of a document. A slug that is not this document's is
+/// a 404 and nothing is removed.
+async fn share_link_delete(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((hash, slug)): Path<(String, String)>,
+    Form(f): Form<ShareDeleteForm>,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
+    let removed = state
+        .store
+        .meta()
+        .delete_share_link(&hash, &slug)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    if !removed {
+        return Err(fail(StatusCode::NOT_FOUND, "no share link with this slug"));
+    }
+    state.replicate_metadata();
+    if f.from.as_deref() == Some("share-links") {
+        return Ok(Redirect::to("/share-links"));
+    }
+    Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+#[derive(Template)]
+#[template(path = "share_links.html")]
+struct ShareLinksTemplate {
+    items: Vec<ShareLinkView>,
+    error: Option<String>,
+}
+
+/// The caller's share links (those it made, or every ownerless link without
+/// sign-in), on documents it may still see, newest first.
+async fn share_links_page(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Html<String> {
+    let scope = scope_of(&state, caller.as_ref());
+    let owner = caller.as_ref().map(|c| c.0.subject.clone());
+    let read = async {
+        let meta = state.store.meta();
+        let links: Vec<ShareLinkRow> = meta
+            .all_share_links()
+            .await?
+            .into_iter()
+            .filter(|l| l.owner == owner)
+            .collect();
+        let trashed = meta.trashed().await?;
+        let customers = meta.customers().await?;
+        let details = meta.all_details().await?;
+        let now = now_unix_ms();
+        let mut items = Vec::new();
+        for l in links.into_iter().rev() {
+            let h = &l.content_sha256_hex;
+            if trashed.contains_key(h) || !scope.covers(customers.get(h).map(String::as_str)) {
+                continue;
+            }
+            let Some(row) = state.store.get(h).await? else {
+                continue;
+            };
+            let title = details
+                .iter()
+                .find(|d| &d.content_sha256_hex == h)
+                .and_then(|d| d.title.clone());
+            let filename = title
+                .or(row.filename)
+                .unwrap_or_else(|| "(untitled)".to_string());
+            items.push(ShareLinkView::of(l, filename, now));
+        }
+        Ok::<_, tesseract_paperless::store::StoreError>(items)
+    };
+    match read.await {
+        Ok(items) => render(&ShareLinksTemplate { items, error: None }),
+        Err(e) => render(&ShareLinksTemplate {
+            items: Vec::new(),
+            error: Some(format!("archive read failed: {e}")),
+        }),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ShareQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+/// `/share/:slug`: the shared file, without sign-in. The slug is the
+/// permission: the caller's own scope does not apply, and the customer policy
+/// does not limit who may download through a link, even for a document filed
+/// under a customer (as in paperless-ngx; decided 2026-12-04). The policy
+/// governs who may CREATE a link: only a caller who sees the document. An
+/// unknown, malformed or
+/// expired slug, and a link whose document is in the trash or gone, all answer
+/// the same 404, so a guess learns nothing. The archived PDF is shown inline
+/// unless `?download=1`; the original is always a download.
+async fn share_download(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Query(q): Query<ShareQuery>,
+) -> Response {
+    let gone = || fail(StatusCode::NOT_FOUND, "no such share link");
+    let link = match state.store.meta().share_link(&slug).await {
+        Ok(Some(l)) if l.is_live(now_unix_ms()) => l,
+        Ok(_) => return gone(),
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("archive read failed: {e}"),
+            )
+        }
+    };
+    let hash = link.content_sha256_hex;
+    let (row, bytes) = match load_original_in(&state, &Scope::All, &hash).await {
+        Ok(v) => v,
+        Err(refused) if refused.status() == StatusCode::NOT_FOUND => return gone(),
+        Err(refused) => return refused,
+    };
+    match link.file_version {
+        ShareFileVersion::Original => original_response(&row, bytes, &hash),
+        ShareFileVersion::Archive => {
+            let download = matches!(q.download.as_deref(), Some("1" | "true"));
+            archive_pdf_response(row, bytes, &hash, download).await
+        }
+    }
 }
 
 /// `/asn/:n`: the document holding that archive serial number. A number nobody
@@ -4118,7 +4596,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{header, Request};
     use lopdf::dictionary;
-    use tesseract_paperless::archive_meta::MATCH_AUTO;
+    use tesseract_paperless::archive_meta::{valid_share_slug, MATCH_AUTO};
     use tesseract_paperless::kv::ContentSha256;
     use tower::ServiceExt as _;
 
@@ -7995,6 +8473,269 @@ mod tests {
         assert!(at("Mike.png") < at("alpha letter"));
     }
 
+    // ---- share links ---------------------------------------------------------
+
+    /// A document with a kept original; returns its hex hash.
+    async fn seed_original(h: &Harness, original: &[u8]) -> String {
+        let hash = seed(h, original).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, original).expect("put");
+        hash
+    }
+
+    /// The slug of the document's only link.
+    async fn only_slug(h: &Harness, hash: &str) -> String {
+        let links = h
+            .state
+            .store
+            .meta()
+            .share_links_for(hash)
+            .await
+            .expect("links");
+        assert_eq!(links.len(), 1, "{links:?}");
+        links[0].slug.clone()
+    }
+
+    /// A link made on the document page serves the original byte for byte to a
+    /// request without a caller, lists on the page and on `/share-links`, and
+    /// is owned by the caller's subject.
+    /// Disable: make `share_download` answer 404 always, or skip
+    /// `add_share_link` in `share_link_create`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_share_link_serves_the_original_without_sign_in() {
+        let h = harness().await;
+        let original = b"shared original bytes";
+        let hash = seed_original(&h, original).await;
+        let (status, loc, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    &format!("/documents/{hash}/share"),
+                    "file_version=original&expires_days=7",
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some(format!("/documents/{hash}").as_str()));
+        let slug = only_slug(&h, &hash).await;
+        assert_eq!(slug.len(), SLUG_LEN);
+        assert!(valid_share_slug(&slug));
+        let link = h
+            .state
+            .store
+            .meta()
+            .share_link(&slug)
+            .await
+            .expect("get")
+            .expect("link");
+        assert_eq!(link.owner.as_deref(), Some("oidc:t"));
+        let days = link.expires_ms.expect("expiry") - link.created_ms;
+        assert_eq!(days, 7 * 86_400_000);
+
+        let (status, headers, body) = send_raw(&h, get_req(&format!("/share/{slug}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, original);
+        assert!(headers[header::CONTENT_DISPOSITION]
+            .to_str()
+            .expect("ascii")
+            .starts_with("attachment"));
+
+        let (_, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert!(page.contains(&format!("/share/{slug}")), "{page}");
+        let (status, _, list) = send(&h, as_role(get_req("/share-links"), "paperless.k01")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains(&format!("/share/{slug}")), "{list}");
+        let (_, _, others) = send(&h, get_req("/share-links")).await;
+        assert!(
+            !others.contains(&format!("/share/{slug}")),
+            "a link is listed for its owner only"
+        );
+    }
+
+    /// An unknown slug, a malformed one, an expired link and a link whose
+    /// document is in the trash all answer the same 404.
+    /// Disable: drop the `is_live` check in `share_download`, or let it serve
+    /// with `Lifecycle` ignored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_share_link_answers_the_same_404() {
+        let h = harness().await;
+        let expired = seed_original(&h, b"expired share").await;
+        let trashed = seed_original(&h, b"trashed share").await;
+        let meta = h.state.store.meta();
+        let past = "E".repeat(SLUG_LEN);
+        let in_trash = "T".repeat(SLUG_LEN);
+        meta.add_share_link(
+            &past,
+            &expired,
+            None,
+            ShareFileVersion::Original,
+            1,
+            Some(2),
+        )
+        .await
+        .expect("expired link");
+        meta.add_share_link(
+            &in_trash,
+            &trashed,
+            None,
+            ShareFileVersion::Original,
+            1,
+            None,
+        )
+        .await
+        .expect("trash link");
+        meta.trash(&trashed, 3, None).await.expect("trash");
+        let unknown = "U".repeat(SLUG_LEN);
+        let mut bodies = Vec::new();
+        for slug in [unknown.as_str(), "short", past.as_str(), in_trash.as_str()] {
+            let (status, _, body) = send(&h, get_req(&format!("/share/{slug}"))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{slug}");
+            bodies.push(body);
+        }
+        assert!(bodies.windows(2).all(|w| w[0] == w[1]), "{bodies:?}");
+        meta.restore(&trashed).await.expect("restore");
+        let (status, _, _) = send(&h, get_req(&format!("/share/{in_trash}"))).await;
+        assert_eq!(status, StatusCode::OK, "a restored document serves again");
+    }
+
+    /// A caller who may not see a document cannot make or delete its links:
+    /// both are the out-of-scope 404, and nothing changes.
+    /// Disable: drop the `lock_visible` call in `share_link_create`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_links_need_the_document_in_scope() {
+        let h = harness_with(Some(POLICY)).await;
+        let (_k01, k02, _none) = three_customers(&h).await;
+        let key = ContentSha256::from_hex(&k02).expect("hex");
+        h.state.blobs.put(&key, b"k02 document").expect("put");
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    &format!("/documents/{k02}/share"),
+                    "file_version=original&expires_days=0",
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(h
+            .state
+            .store
+            .meta()
+            .share_links_for(&k02)
+            .await
+            .expect("links")
+            .is_empty());
+        let slug = "S".repeat(SLUG_LEN);
+        h.state
+            .store
+            .meta()
+            .add_share_link(&slug, &k02, None, ShareFileVersion::Original, 1, None)
+            .await
+            .expect("link");
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(&format!("/documents/{k02}/share/{slug}/delete"), ""),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(h
+            .state
+            .store
+            .meta()
+            .share_link(&slug)
+            .await
+            .expect("get")
+            .is_some());
+    }
+
+    /// The form takes only the listed versions and lifetimes; a link is deleted
+    /// only through its own document; `never` stores no expiry.
+    /// Disable: drop the `SHARE_DAYS` filter, or compare no hash in
+    /// `delete_share_link`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_link_forms_are_checked() {
+        let h = harness().await;
+        let a = seed_original(&h, b"share form a").await;
+        let b = seed_original(&h, b"share form b").await;
+        for body in [
+            "file_version=thumbnail&expires_days=7",
+            "file_version=original&expires_days=3",
+            "file_version=original&expires_days=-1",
+        ] {
+            let (status, _, _) = send(&h, post_form(&format!("/documents/{a}/share"), body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert!(h
+            .state
+            .store
+            .meta()
+            .share_links_for(&a)
+            .await
+            .expect("links")
+            .is_empty());
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/documents/{a}/share"),
+                "file_version=archive&expires_days=0",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let slug = only_slug(&h, &a).await;
+        let link = h
+            .state
+            .store
+            .meta()
+            .share_link(&slug)
+            .await
+            .expect("get")
+            .expect("link");
+        assert_eq!(link.expires_ms, None);
+        assert_eq!(link.file_version, ShareFileVersion::Archive);
+        let (status, _, _) = send(
+            &h,
+            post_form(&format!("/documents/{b}/share/{slug}/delete"), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, loc, _) = send(
+            &h,
+            post_form(
+                &format!("/documents/{a}/share/{slug}/delete"),
+                "from=share-links",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/share-links"));
+        assert!(h
+            .state
+            .store
+            .meta()
+            .share_link(&slug)
+            .await
+            .expect("get")
+            .is_none());
+    }
+
+    /// Slugs are drawn from the full alphabet and differ between calls.
+    #[test]
+    fn new_slugs_are_valid_and_distinct() {
+        let slugs: std::collections::HashSet<String> = (0..64).map(|_| new_share_slug()).collect();
+        assert_eq!(slugs.len(), 64);
+        assert!(slugs
+            .iter()
+            .all(|s| valid_share_slug(s) && s.len() == SLUG_LEN));
+    }
+
     // ---- notes ---------------------------------------------------------------
 
     /// A note shows on the document page with its author (an em dash when the
@@ -9239,5 +9980,220 @@ mod tests {
             .is_some());
         let (_, _, admin) = send(&h, as_role(get_req("/tasks"), "paperless.admin")).await;
         assert!(admin.contains("k02 scan.png"));
+    }
+
+    // ---- bulk edit ----------------------------------------------------------
+
+    fn bulk_body(hashes: &[&str], rest: &str) -> String {
+        let mut parts: Vec<String> = hashes.iter().map(|h| format!("hash={h}")).collect();
+        parts.push(rest.to_string());
+        parts.join("&")
+    }
+
+    /// The parser refuses before anything is locked: no selection, a bad
+    /// hash, a missing target, an unknown action, a return address that
+    /// leaves `/documents`. Duplicates collapse and the hashes come out
+    /// sorted, the lock order.
+    #[test]
+    fn parse_bulk_checks_every_field_first() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let ok = parse_bulk(
+            bulk_body(
+                &[&b, &a, &b],
+                "action=assign&target=tag:3&back=tags%3D1%2C2%26page%3D2",
+            )
+            .as_bytes(),
+        )
+        .expect("valid");
+        assert_eq!(ok.hashes, vec![a.clone(), b.clone()]);
+        assert_eq!(ok.action, BulkAction::Assign(MetaKind::Tag, 3));
+        assert_eq!(ok.back, "/documents?tags=1,2&page=2");
+        let trash = parse_bulk(bulk_body(&[&a], "action=trash").as_bytes()).expect("trash");
+        assert_eq!(
+            (trash.action, trash.back.as_str()),
+            (BulkAction::Trash, "/documents")
+        );
+        for bad in [
+            "action=trash".to_string(),
+            bulk_body(&["nothex"], "action=trash"),
+            bulk_body(&[&a.to_uppercase()], "action=trash"),
+            bulk_body(&[&a], "action=assign"),
+            bulk_body(&[&a], "action=remove&target=folder:1"),
+            bulk_body(&[&a], "action=remove&target=tag:x"),
+            bulk_body(&[&a], "action=rename&target=tag:1"),
+            bulk_body(&[&a], "action=trash&back=%2F%2Fevil.example"),
+            bulk_body(&[&a], "action=trash&back=x%0D%0ALocation:%20/"),
+        ] {
+            assert!(parse_bulk(bad.as_bytes()).is_err(), "accepted {bad}");
+        }
+        let many: Vec<String> = (0..=BULK_MAX).map(|i| format!("{i:064x}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(parse_bulk(bulk_body(&many, "action=trash").as_bytes()).is_err());
+    }
+
+    /// Bulk assign through HTTP: every selected document gets the
+    /// correspondent, an unselected one keeps its own, and the redirect keeps
+    /// the list's query. Disable: assign only `req.hashes[0]`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_assign_files_every_selected_document() {
+        let h = harness().await;
+        let (d1, d2, d3) = (
+            seed(&h, b"b1").await,
+            seed(&h, b"b2").await,
+            seed(&h, b"b3").await,
+        );
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Correspondent, "Old", 1)
+            .await
+            .expect("old");
+        meta.create_definition(MetaKind::Correspondent, "New", 1)
+            .await
+            .expect("new");
+        meta.assign(&d3, MetaKind::Correspondent, 0, Source::Manual, 1)
+            .await
+            .expect("d3");
+        let (status, loc, _) = send(
+            &h,
+            post_form(
+                "/documents/bulk",
+                &bulk_body(
+                    &[&d1, &d2],
+                    "action=assign&target=correspondent:1&back=q%3Dstrom%26page%3D2",
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/documents?q=strom&page=2"));
+        let corr = |rows: Vec<AssignmentRow>| -> Vec<u32> {
+            rows.into_iter()
+                .filter(|r| r.kind == MetaKind::Correspondent)
+                .map(|r| r.definition_id)
+                .collect()
+        };
+        assert_eq!(corr(meta.assignments_for(&d1).await.expect("d1")), vec![1]);
+        assert_eq!(corr(meta.assignments_for(&d2).await.expect("d2")), vec![1]);
+        assert_eq!(
+            corr(meta.assignments_for(&d3).await.expect("d3")),
+            vec![0],
+            "not selected"
+        );
+    }
+
+    /// Bulk remove and bulk trash. Disable: map `remove` to `Assign`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_remove_and_trash() {
+        let h = harness().await;
+        let (d1, d2) = (seed(&h, b"r1").await, seed(&h, b"r2").await);
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag");
+        for d in [&d1, &d2] {
+            meta.assign(d, MetaKind::Tag, 0, Source::Manual, 1)
+                .await
+                .expect("tag");
+        }
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                "/documents/bulk",
+                &bulk_body(&[&d1, &d2], "action=remove&target=tag:0"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(meta.all_assignments().await.expect("all").is_empty());
+        let (status, _, _) = send(
+            &h,
+            post_form("/documents/bulk", &bulk_body(&[&d1, &d2], "action=trash")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(meta.is_trashed(&d1).await.expect("d1") && meta.is_trashed(&d2).await.expect("d2"));
+        // A trashed document is not live: a second bulk edit naming it is a 404.
+        let (status, _, _) = send(
+            &h,
+            post_form("/documents/bulk", &bulk_body(&[&d1], "action=trash")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Under a customer policy, one document of another customer in the
+    /// selection refuses the whole batch with the 404 a single action gives,
+    /// and the caller's own document is not changed either.
+    /// Disable: skip `lock_visible` in `documents_bulk` (the foreign
+    /// document is filed), or check after writing (the own one is filed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_edit_with_a_foreign_document_changes_nothing() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, _) = three_customers(&h).await;
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag");
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    "/documents/bulk",
+                    &bulk_body(&[&k01, &k02], "action=assign&target=tag:0"),
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(meta.all_assignments().await.expect("all").is_empty());
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(
+                    "/documents/bulk",
+                    &bulk_body(&[&k01], "action=assign&target=tag:0"),
+                ),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "its own document alone is allowed"
+        );
+        assert_eq!(meta.assignments_for(&k01).await.expect("k01").len(), 1);
+    }
+
+    /// The list offers the bulk form and a checkbox per document; the inbox
+    /// offers neither. Retired definitions are not offered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_offers_bulk_edit() {
+        let h = harness().await;
+        let d = seed(&h, b"l1").await;
+        let meta = h.state.store.meta();
+        meta.create_definition(MetaKind::Tag, "Aktiv", 1)
+            .await
+            .expect("a");
+        meta.create_definition(MetaKind::Tag, "Alt", 1)
+            .await
+            .expect("b");
+        meta.retire_definition(MetaKind::Tag, 1)
+            .await
+            .expect("retire");
+        let (_, _, list) = send(&h, get_req("/documents")).await;
+        assert!(list.contains(r#"action="/documents/bulk""#), "no bulk form");
+        assert!(list.contains(&format!(r#"form="bulk" name="hash" value="{d}""#)));
+        assert!(list.contains(r#"value="tag:0""#));
+        assert!(
+            !list.contains(r#"value="tag:1""#),
+            "a retired tag is offered"
+        );
+        let (_, _, inbox) = send(&h, get_req("/inbox")).await;
+        assert!(
+            !inbox.contains("/documents/bulk"),
+            "the inbox has no bulk edit"
+        );
     }
 }

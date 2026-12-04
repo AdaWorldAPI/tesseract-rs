@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}{{ self.t("Share links") }} — {{ self.brand().name }}{% endblock %}
+{% block style %}
+  ul.links { list-style: none; margin: 0 0 1rem; padding: 0; }
+  li.item {
+    background: var(--brand-card-bg); border: 1px solid var(--brand-border);
+    border-radius: var(--brand-radius-sm); padding: .9rem 1.1rem; margin-bottom: .7rem;
+  }
+  li.item .name { font-weight: 600; word-break: break-word; }
+  li.item .meta { font-size: .8rem; color: var(--brand-muted); margin: .3rem 0 .6rem; }
+  li.item .url { font-family: monospace; word-break: break-all; }
+  li.item form { display: inline; margin: 0; }
+  .empty-note { color: var(--brand-muted); padding: 2rem 0; text-align: center; }
+  button.danger {
+    padding: .4rem .9rem; font-weight: 600; border: 0; border-radius: var(--brand-radius-sm); cursor: pointer;
+    background: #ef4444; color: #fff;
+  }
+{% endblock %}
+{% block content %}
+  <h1>{{ self.t("Share links") }}</h1>
+
+  {% if let Some(msg) = error %}
+  <div class="error" role="alert">{{ msg }}</div>
+  {% endif %}
+
+  {% if items.is_empty() %}
+  <p class="empty-note">{{ self.t("You have no share links.") }}</p>
+  {% else %}
+  <ul class="links">
+    {% for l in items %}
+    <li class="item">
+      <div class="name"><a href="/documents/{{ l.hash_hex }}">{{ l.filename }}</a></div>
+      <div class="url"><a href="/share/{{ l.slug }}">/share/{{ l.slug }}</a></div>
+      <div class="meta">{{ self.t(l.version) }} &middot; {{ self.t("Created") }} {{ l.created }} &middot; {{ self.t("Expires") }} {{ l.expires }}{% if l.expired %} &middot; <strong>{{ self.t("expired") }}</strong>{% endif %}</div>
+      <form action="/documents/{{ l.hash_hex }}/share/{{ l.slug }}/delete" method="post" onsubmit="return confirm('{{ self.t("Delete this share link?") }}');">
+        <input type="hidden" name="from" value="share-links">
+        <button type="submit" class="danger">{{ self.t("Delete link") }}</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+{% endblock %}

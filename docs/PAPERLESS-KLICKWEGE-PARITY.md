@@ -49,7 +49,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | `/savedviews` | the "Saved views" block on `/documents`, `POST /views/:id/delete` | ◐ the caller's own views by name, each with a delete button (a 404 for another owner's view, which survives); no separate management page, no rename, no sharing between users, no show-on-dashboard or show-in-sidebar switches. Saved views are part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
 | `/mail` (mail accounts and rules) | — | ✗ | — |
 | `/workflows` | — | ✗ | — |
-| `/share-links` | — | ✗ | — |
+| `/share-links` | `GET /share-links`, `POST /documents/:hash/share`, `POST /documents/:hash/share/:slug/delete`, public `GET /share/:slug` | ◐ a link serves one file of one document (the original, or the archived PDF inline or with `?download=1`) to anyone with the URL, without sign-in; it expires after 1, 7, 30 or 365 days, or never. Only a caller who sees the document can make or delete its links; the customer policy does not limit who downloads through a link (as in paperless-ngx). An unknown, expired or malformed slug and a link to a document in the trash are the same 404. The slug is 32 random letters and digits. `/share-links` lists the caller's own links on documents it can still see. Links are part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
 | `/usersgroups` | — | ◐ sign-in through OIDC (ZITADEL); users and groups are managed at the identity provider. Customer scope comes from `PAPERLESS_CUSTOMER_POLICY`. | — |
 | `/settings` | — | ◐ branding through Railway variables only; no per-user UI settings | — |
 | `/config` | — | ✗ | — |
@@ -78,7 +78,8 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | Delete | `POST …/delete` | ◐ moves the document to the trash (see `/trash`), after a confirmation; restore from the trash. Nothing is removed until it is deleted from the trash. |
 | Mark reviewed (inbox) | `POST …/review` | ✅ ("next" goes to the next unreviewed document) |
 | Previous / next document | "Newer document" / "Older document" links above the heading | ◐ archive order (newest first; same-millisecond ties by hash) over the documents the caller may see; paperless-ngx follows the current list view and its filters, ours does not |
-| Print, email, share link, more like this | — | ✗ |
+| Share link | the "Share links" card: create (file, expiry), list, delete | ◐ see `/share-links` |
+| Print, email, more like this | — | ✗ |
 | Edit PDF, rotate, split, merge, remove password, reprocess | — | ✗ |
 
 ## Document list actions
