@@ -97,17 +97,6 @@ pub enum IngestOutcome {
     },
 }
 
-impl IngestOutcome {
-    /// The hex hash either branch carries — the routing key for a redirect
-    /// to `/documents/{hash_hex}`.
-    #[must_use]
-    pub fn hash_hex(&self) -> &str {
-        match self {
-            Self::Stored { hash_hex, .. } | Self::Duplicate { hash_hex, .. } => hash_hex,
-        }
-    }
-}
-
 /// Why ingestion failed.
 #[derive(Debug)]
 pub enum IngestError {

@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}{{ self.t("Tasks") }} — {{ self.brand().name }}{% endblock %}
+{% block head %}{% if single %}<meta http-equiv="refresh" content="2">{% endif %}{% endblock %}
+{% block style %}
+  ul.tasks { list-style: none; margin: 0 0 1rem; padding: 0; }
+  li.task {
+    background: var(--brand-card-bg); border: 1px solid var(--brand-border);
+    border-radius: var(--brand-radius-sm); padding: .9rem 1.1rem; margin-bottom: .7rem;
+  }
+  li.task .name { font-weight: 600; word-break: break-word; }
+  li.task .meta { font-size: .8rem; color: var(--brand-muted); margin: .3rem 0 .4rem; }
+  li.task .state { font-weight: 600; }
+  li.task .state.failed { color: #ef4444; }
+  li.task form, form.clear { display: inline; margin: 0; }
+  .empty-note { color: var(--brand-muted); padding: 2rem 0; text-align: center; }
+  button.secondary { padding: .3rem .8rem; font-weight: 600; border-radius: var(--brand-radius-sm); cursor: pointer; background: transparent; color: inherit; border: 1px solid var(--brand-border); }
+{% endblock %}
+{% block content %}
+  <h1>{{ self.t("Tasks") }}</h1>
+  {% if single %}
+  <p class="note">{{ self.t("This page refreshes while the upload is processed and opens the document when it is done.") }}</p>
+  {% endif %}
+  {% if tasks.is_empty() %}
+  <p class="empty-note">{{ self.t("No uploads yet.") }} <a href="/">{{ self.t("Upload a document") }}</a></p>
+  {% else %}
+  {% if any_finished %}
+  <form class="clear" action="/tasks/dismiss" method="post">
+    <button type="submit" class="secondary">{{ self.t("Dismiss finished tasks") }}</button>
+  </form>
+  {% endif %}
+  <ul class="tasks">
+    {% for t in tasks %}
+    <li class="task">
+      <div class="name">{{ t.filename }}</div>
+      <div class="meta">{{ self.t("Started") }} {{ t.started }}{% if !t.customer.is_empty() %} &middot; {{ t.customer }}{% endif %}</div>
+      <div class="state {{ t.state }}">
+        {% if t.state == "running" %}{{ self.t("Processing…") }}
+        {% else if t.state == "stored" %}{{ self.t("Archived") }} &middot; <a href="/documents/{{ t.document }}">{{ self.t("Open document") }}</a>
+        {% else if t.state == "duplicate" %}{{ self.t("Already in the archive") }} &middot; <a href="/documents/{{ t.document }}">{{ self.t("Open document") }}</a>
+        {% else %}{{ self.t("Failed") }}: {{ t.message }}{% endif %}
+      </div>
+      {% if t.state != "running" %}
+      <form action="/tasks/{{ t.id }}/dismiss" method="post"><button type="submit" class="secondary">{{ self.t("Dismiss") }}</button></form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+{% endblock %}
