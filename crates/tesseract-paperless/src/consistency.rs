@@ -73,6 +73,9 @@ use deepnsm_v2::{Nsm, PaletteVocab};
 
 use lance_graph_thought_git::resolve::{decide, Decision};
 use lance_graph_thought_git::slots::{Eviction, SlotPool};
+use ogar_doc_ir::area::addresses;
+use ogar_doc_ir::branch::{AreaBranches, BranchOffer, BranchOutcome};
+use ogar_from_docv1::quantize_px;
 use tesseract_ogar::correction::{suggest, CorrectionPolicy, Lexicon};
 pub use tesseract_ogar::reasoning::{CausalEdge64, CausalMask};
 use tesseract_ogar::reasoning::{ReasoningError, SentenceReasoner};
@@ -177,6 +180,9 @@ pub struct GraphSentence {
 pub struct ConsistencyCorrection {
     /// The source sentence's line indices.
     pub line_indices: Vec<usize>,
+    /// The source sentence's top-down image bbox `(left, top, right,
+    /// bottom)` in pixels: where on the page the fact in doubt was read.
+    pub bbox: (i32, i32, i32, i32),
     /// Which SPO role this correction concerns.
     pub role: Role,
     /// The word as originally recognized.
@@ -201,6 +207,14 @@ pub struct ConsistencyCorrection {
     /// evidence count of that similarity. `None` where the word has no
     /// trained code (no evidence) or there is no candidate.
     pub beliefs: (Option<CausalEdge64>, Option<CausalEdge64>),
+    /// The two lanes' thought-git lane numbers (`1..=63`): `.0` keeps the
+    /// OCR text, `.1` takes the candidate (`None` when there is no
+    /// candidate). One pool serves the whole page, so the lanes of the
+    /// corrections of a page differ until the pool's 63 lanes are used up.
+    pub lanes: (u8, Option<u8>),
+    /// The lane the divergence resolver landed, or `None` when the conflict
+    /// stays open (or there was no candidate to decide against).
+    pub landed: Option<u8>,
     /// `true` only when the divergence resolver lands the candidate's lane:
     /// it is strictly ahead of keeping the OCR text and its own belief
     /// leans for it (context similarity above ½). The graph layer's OWN
@@ -433,12 +447,23 @@ impl GraphEngine {
     /// separately: a garbled original (no code, no belief) loses to any
     /// candidate whose similarity is above ½, and between two real words the
     /// stronger similarity wins, provided it is above ½ itself.
-    #[must_use]
+    #[cfg(test)]
     fn decide_endorse(original: Option<CausalEdge64>, candidate: Option<CausalEdge64>) -> bool {
-        matches!(
-            decide([(false, 0u8, original), (true, 1u8, candidate)]),
-            Decision::Lands { value: true, .. }
-        )
+        Self::decide_lane((1, original), (2, candidate)) == Some(2)
+    }
+
+    /// The divergence resolver over the two lanes of one correction, each
+    /// `(lane, belief)`: the lane that lands, or `None` when the conflict
+    /// stays open.
+    #[must_use]
+    fn decide_lane(
+        keep: (u8, Option<CausalEdge64>),
+        fix: (u8, Option<CausalEdge64>),
+    ) -> Option<u8> {
+        match decide([(false, keep.0, keep.1), (true, fix.0, fix.1)]) {
+            Decision::Lands { by, .. } => by.first().copied(),
+            Decision::Open => None,
+        }
     }
 
     /// The plain Levenshtein/frequency correction [`Self::recover`] uses as
@@ -699,6 +724,12 @@ impl GraphEngine {
     ) -> (Vec<GraphSentence>, Vec<ConsistencyCorrection>) {
         let sentences = self.analyze(page);
         let mut corrections = Vec::new();
+        // One pool for the page: every correction branches its own two lanes,
+        // so the conflicts of one page hold distinct lanes side by side. Each
+        // conflict is decided as soon as its lanes are written; past 63 lanes
+        // the oldest (already decided) thought gives way.
+        let mut pool = SlotPool::new(Eviction::Fifo);
+        let mut next_thought = 0u32;
 
         for gs in &sentences {
             for triple in &gs.triples {
@@ -736,23 +767,30 @@ impl GraphEngine {
 
                     // Two thought-git lanes: keep the OCR text, or take the
                     // candidate. Each lane's belief carries its own W.
-                    let mut pool = SlotPool::new(Eviction::Fifo);
-                    let lane_belief =
-                        |pool: &mut SlotPool, thought: u32, sim: Option<(f32, u32)>| {
-                            let (slot, _) = pool.branch(thought, None).ok()?;
-                            let (s, n) = sim?;
+                    // A root branch has no parent to go stale, so `branch`
+                    // cannot fail here; were it to, the correction is skipped
+                    // rather than reported without lanes.
+                    let mut lane = |sim: Option<(f32, u32)>| -> Option<(u8, Option<CausalEdge64>)> {
+                        let (slot, _) = pool.branch(next_thought, None).ok()?;
+                        next_thought += 1;
+                        let belief = sim.and_then(|(s, n)| {
                             pool.set_edge(slot, Self::similarity_belief(s, n)).ok()?;
                             pool.edge(slot).ok()
-                        };
-                    let keep = lane_belief(&mut pool, 0, original_sim);
-                    let fix = lexical_candidate
-                        .as_ref()
-                        .and_then(|_| lane_belief(&mut pool, 1, candidate_sim));
+                        });
+                        Some((slot.index, belief))
+                    };
+                    let Some((keep_lane, keep)) = lane(original_sim) else {
+                        continue;
+                    };
+                    let fix_lane = lexical_candidate.as_ref().and_then(|_| lane(candidate_sim));
+                    let fix = fix_lane.and_then(|(_, b)| b);
 
-                    let endorsed = lexical_candidate.is_some() && Self::decide_endorse(keep, fix);
+                    let landed = fix_lane.and_then(|f| Self::decide_lane((keep_lane, keep), f));
+                    let endorsed = fix_lane.is_some_and(|(l, _)| landed == Some(l));
 
                     corrections.push(ConsistencyCorrection {
                         line_indices: triple.line_indices.clone(),
+                        bbox: triple.bbox,
                         role,
                         original: text.to_string(),
                         original_conf: conf,
@@ -760,6 +798,8 @@ impl GraphEngine {
                         context_similarity_original: original_sim.map(|(s, _)| s),
                         context_similarity_candidate: candidate_sim.map(|(s, _)| s),
                         beliefs: (keep, fix),
+                        lanes: (keep_lane, fix_lane.map(|(l, _)| l)),
+                        landed,
                         endorsed,
                     });
                 }
@@ -768,6 +808,85 @@ impl GraphEngine {
 
         (sentences, corrections)
     }
+}
+
+/// The branch overlay's records for one page, and how many corrections no
+/// area contained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchOverlay {
+    /// One record per correction that had a candidate, in the order
+    /// [`GraphEngine::recover`] reported them (the page's reading order).
+    pub records: Vec<AreaBranches>,
+    /// Corrections with a candidate whose sentence centre falls in no
+    /// top-level region of the page. They are counted, not dropped silently:
+    /// a reading the overlay cannot place is still a reading in doubt.
+    pub unplaced: usize,
+}
+
+/// Produce the a2ui branch overlay's records from one page's corrections.
+///
+/// `page` is the same page as `ogar_doc_ir`'s `DocIr` carries it, quantized
+/// from the same pixel geometry the corrections' boxes are in. Each
+/// correction that had a lexical candidate is one conflict with two offers,
+/// "keep the OCR text" and "take the candidate", in the lanes
+/// [`GraphEngine::recover`] branched them in. The outcome is the lane the
+/// divergence resolver landed, or open; the overlay shows it and never
+/// re-ranks. A correction without a candidate was never a conflict and is
+/// skipped.
+///
+/// The area is the top-level region containing the sentence box's centre,
+/// placed on the rails with `ogar_from_docv1::quantize_px` exactly as the
+/// regions were; where regions nest, the smallest wins, as in the page skin's
+/// hit test.
+#[must_use]
+pub fn branch_overlay(
+    corrections: &[ConsistencyCorrection],
+    page: &ogar_doc_ir::DocPage,
+) -> BranchOverlay {
+    let areas = addresses(page);
+    let mut overlay = BranchOverlay {
+        records: Vec::new(),
+        unplaced: 0,
+    };
+    for c in corrections {
+        let (Some(candidate), Some(fix_lane)) = (c.lexical_candidate.as_ref(), c.lanes.1) else {
+            continue;
+        };
+        let (left, top, right, bottom) = c.bbox;
+        let x = quantize_px(left + (right - left) / 2, page.width);
+        let y = quantize_px(top + (bottom - top) / 2, page.height);
+        let area = areas
+            .iter()
+            .filter(|(_, reg)| {
+                let bb = &reg.bbox;
+                (bb.tl.x..=bb.br.x).contains(&x) && (bb.tl.y..=bb.br.y).contains(&y)
+            })
+            .min_by_key(|(_, reg)| {
+                let bb = &reg.bbox;
+                (u32::from(bb.br.x - bb.tl.x) + 1) * (u32::from(bb.br.y - bb.tl.y) + 1)
+            });
+        let Some((addr, _)) = area else {
+            overlay.unplaced += 1;
+            continue;
+        };
+        let offer = |lane: u8, label: &str, belief: Option<CausalEdge64>| BranchOffer {
+            lane,
+            label: label.to_string(),
+            frequency: belief.map_or(0, CausalEdge64::frequency_u8),
+            confidence: belief.map_or(0, CausalEdge64::confidence_u8),
+        };
+        overlay.records.push(AreaBranches {
+            addr: *addr,
+            offers: vec![
+                offer(c.lanes.0, &c.original, c.beliefs.0),
+                offer(fix_lane, candidate, c.beliefs.1),
+            ],
+            outcome: c
+                .landed
+                .map_or(BranchOutcome::Open, |lane| BranchOutcome::Landed { lane }),
+        });
+    }
+    overlay
 }
 
 /// Maps role-filler OCR confidences to the `(frequency, confidence)` bytes
@@ -1288,6 +1407,187 @@ mod tests {
             u32::try_from(w).expect("page width fits u32"),
             u32::try_from(h).expect("page height fits u32"),
         ))
+    }
+
+    // ── branch_overlay: corrections -> the a2ui overlay's records ──
+
+    fn overlay_region(order: u16, x0: u8, y0: u8, x1: u8, y1: u8) -> ogar_doc_ir::Region {
+        ogar_doc_ir::Region {
+            kind: ogar_doc_ir::RegionKind::Text,
+            bbox: ogar_doc_ir::BBoxRail {
+                tl: ogar_doc_ir::Rail { x: x0, y: y0 },
+                br: ogar_doc_ir::Rail { x: x1, y: y1 },
+            },
+            reading_order: order,
+            text: Some(String::new()),
+            cells: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    /// A 2550 x 2550 px page (one rail cell is 10 px): a header strip, an
+    /// address field, a body, and a note nested inside the body.
+    fn overlay_page() -> ogar_doc_ir::DocPage {
+        ogar_doc_ir::DocPage {
+            number: 0,
+            width: 2550,
+            height: 2550,
+            regions: vec![
+                overlay_region(0, 0, 0, 255, 20),
+                overlay_region(1, 10, 30, 100, 60),
+                overlay_region(2, 10, 70, 245, 240),
+                overlay_region(3, 150, 150, 200, 170),
+            ],
+        }
+    }
+
+    fn correction(
+        bbox: (i32, i32, i32, i32),
+        candidate: Option<&str>,
+        lanes: (u8, Option<u8>),
+        landed: Option<u8>,
+    ) -> ConsistencyCorrection {
+        let belief = |sim: f32, lane: u8| {
+            let mut e = GraphEngine::similarity_belief(sim, 3);
+            e.set_w_slot(lane);
+            e
+        };
+        ConsistencyCorrection {
+            line_indices: vec![0],
+            bbox,
+            role: Role::Object,
+            original: "grasz".into(),
+            original_conf: 60.0,
+            lexical_candidate: candidate.map(str::to_string),
+            context_similarity_original: None,
+            context_similarity_candidate: Some(0.688),
+            beliefs: (None, lanes.1.map(|l| belief(0.688, l))),
+            lanes,
+            landed,
+            endorsed: landed.is_some() && landed == lanes.1,
+        }
+    }
+
+    #[test]
+    fn a_correction_is_recorded_in_the_area_that_holds_its_sentence() {
+        // Sentence box 300..900 x 800..900 px: centre (600, 850) -> rail
+        // (60, 85), inside the body only.
+        let c = correction((300, 800, 900, 900), Some("grass"), (5, Some(6)), Some(6));
+        let o = branch_overlay(&[c], &overlay_page());
+        assert_eq!(o.unplaced, 0);
+        assert_eq!(o.records.len(), 1);
+        let r = &o.records[0];
+        assert_eq!(r.addr, addresses(&overlay_page())[2].0, "the body");
+        assert_eq!(r.outcome, BranchOutcome::Landed { lane: 6 });
+        assert_eq!(
+            r.offers,
+            vec![
+                BranchOffer {
+                    lane: 5,
+                    label: "grasz".into(),
+                    frequency: 0,
+                    confidence: 0
+                },
+                BranchOffer {
+                    lane: 6,
+                    label: "grass".into(),
+                    frequency: 175,
+                    confidence: 191
+                },
+            ],
+            "keep carries no evidence (no code); the candidate's F/C are its belief's bytes"
+        );
+    }
+
+    #[test]
+    fn nested_areas_place_the_record_in_the_smallest() {
+        // Centre (1750, 1600) -> rail (175, 160): inside the body AND the note.
+        let c = correction((1700, 1580, 1800, 1620), Some("grass"), (1, Some(2)), None);
+        let o = branch_overlay(&[c], &overlay_page());
+        assert_eq!(
+            o.records[0].addr,
+            addresses(&overlay_page())[3].0,
+            "the note"
+        );
+        assert_eq!(
+            o.records[0].outcome,
+            BranchOutcome::Open,
+            "an open conflict stays open"
+        );
+    }
+
+    #[test]
+    fn only_corrections_with_a_candidate_become_conflicts_and_strays_are_counted() {
+        let page = overlay_page();
+        let corrections = [
+            // No candidate: the lexical layer proposed nothing, so no conflict.
+            correction((300, 800, 900, 900), None, (1, None), None),
+            // Centre (1300, 2500) -> rail (130, 250): below the body, no area.
+            correction(
+                (1200, 2480, 1400, 2520),
+                Some("grass"),
+                (2, Some(3)),
+                Some(3),
+            ),
+            correction((300, 400, 600, 500), Some("grass"), (4, Some(5)), Some(5)),
+        ];
+        let o = branch_overlay(&corrections, &page);
+        assert_eq!(o.unplaced, 1);
+        assert_eq!(o.records.len(), 1);
+        assert_eq!(
+            o.records[0].addr,
+            addresses(&page)[1].0,
+            "the address field"
+        );
+        assert_eq!(o.records[0].offers[0].lane, 4);
+    }
+
+    #[test]
+    fn decide_lane_names_the_landed_lane() {
+        let b = |sim: f32| Some(GraphEngine::similarity_belief(sim, 3));
+        assert_eq!(GraphEngine::decide_lane((7, None), (9, b(0.7))), Some(9));
+        assert_eq!(GraphEngine::decide_lane((7, b(0.7)), (9, b(0.55))), Some(7));
+        assert_eq!(GraphEngine::decide_lane((7, b(0.3)), (9, b(0.33))), None);
+    }
+
+    #[test]
+    fn recover_gives_each_correction_of_a_page_its_own_lanes() {
+        let Some((vocab_dir, bible_vocab, codebook, codes)) = data_paths() else {
+            eprintln!("recover_gives_each_correction_of_a_page_its_own_lanes: skipping — real cam96 data assets not present (set DEEPNSM_V2_CAM96_DIR)");
+            return;
+        };
+        let Some(page) = real_page() else {
+            return;
+        };
+        let engine = GraphEngine::from_paths(&vocab_dir, &bible_vocab, &codebook, &codes)
+            .expect("load real assets");
+        // Threshold 100: every role is considered, so the page has several
+        // corrections.
+        let (_, corrections) = engine.recover(&page, 100.0);
+        assert!(
+            corrections.len() > 1,
+            "need two corrections to compare lanes"
+        );
+        let mut lanes: Vec<u8> = corrections
+            .iter()
+            .flat_map(|c| std::iter::once(c.lanes.0).chain(c.lanes.1))
+            .collect();
+        let n = lanes.len();
+        assert!(n <= 63, "the page fits one pool without eviction");
+        lanes.sort_unstable();
+        lanes.dedup();
+        assert_eq!(lanes.len(), n, "no two lanes of one page coincide");
+        for c in &corrections {
+            assert_eq!(
+                c.beliefs.0.map(CausalEdge64::w_slot),
+                c.beliefs.0.map(|_| c.lanes.0)
+            );
+            assert_eq!(
+                c.beliefs.1.map(CausalEdge64::w_slot),
+                c.beliefs.1.and(c.lanes.1)
+            );
+            assert_eq!(c.endorsed, c.landed.is_some() && c.landed == c.lanes.1);
+        }
     }
 
     #[test]
