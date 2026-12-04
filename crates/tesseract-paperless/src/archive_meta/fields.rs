@@ -349,30 +349,39 @@ pub fn check_template(t: &str) -> Result<(), &'static str> {
 }
 
 /// `true` when a link that already starts with `http://` or `https://` names
-/// a host: something other than user info and a port before the first `/`,
-/// `?` or `#`.
+/// a valid host and port: the authority before the first `/`, `\\`, `?` or
+/// `#`, without its user info, is a domain or a bracketed IPv6 address,
+/// optionally followed by `:` and a port of at most 65535 (an empty port is
+/// the default one, as in WHATWG URL).
 fn url_has_host(s: &str) -> bool {
     let rest = s.split_once("://").map_or("", |(_, r)| r);
     // http and https treat `\\` as a path separator, as WHATWG URL does.
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    if host_port.starts_with('[') {
-        // An IPv6 literal: hex digits, `:` and `.` only.
-        let host = host_port
-            .split_once(']')
-            .map_or("", |(h, _)| h.trim_start_matches('['));
-        return !host.is_empty()
-            && host
+    let (host_ok, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((addr, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let port = match after.strip_prefix(':') {
+            Some(p) => p,
+            None if after.is_empty() => "",
+            None => return false,
+        };
+        (addr.parse::<std::net::Ipv6Addr>().is_ok(), port)
+    } else {
+        let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+        // WHATWG's forbidden domain code points, plus `%` (no
+        // percent-decoding here, so an encoded host is refused rather than
+        // guessed at).
+        let ok = !host.is_empty()
+            && !host
                 .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
-    }
-    let host = host_port.split(':').next().unwrap_or("");
-    // WHATWG's forbidden domain code points, plus `%` (no percent-decoding
-    // here, so an encoded host is refused rather than guessed at).
-    !host.is_empty()
-        && !host
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || "#%/:<>?@[\\]^|".contains(c))
+                .any(|c| c.is_control() || c.is_whitespace() || "#%/:<>?@[\\]^|".contains(c));
+        (ok, port)
+    };
+    host_ok
+        && (port.is_empty()
+            || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()))
 }
 
 /// What [`render_storage_path`] fills placeholders from. Empty values render
@@ -1077,8 +1086,14 @@ impl MetaStore {
             if check_template(&p.template).is_err() || path_ok.contains(&p.path_id) {
                 continue;
             }
-            if keep_existing && local_paths.iter().any(|l| l.path_id == p.path_id) {
-                path_ok.insert(p.path_id);
+            let local = local_paths.iter().find(|l| l.path_id == p.path_id);
+            if let (true, Some(l)) = (keep_existing, local) {
+                // The local path is kept. Its rows are restored only when it
+                // is the same definition (same creation time, possibly edited
+                // since); another path created later under this id is not.
+                if l.created_ms == p.created_ms {
+                    path_ok.insert(p.path_id);
+                }
                 continue;
             }
             let name_taken = path_names.contains(&p.name)
@@ -1159,7 +1174,11 @@ impl MetaStore {
                     continue;
                 }
                 if keep_existing {
-                    types.insert(f.field_id, l.data_type);
+                    // As for paths: values follow the local field only when it
+                    // is the same definition, not a later one with this id.
+                    if l.created_ms == f.created_ms {
+                        types.insert(f.field_id, l.data_type);
+                    }
                     continue;
                 }
             }
@@ -1572,6 +1591,12 @@ mod tests {
             "https://\\a",
             "https://exa mple.org/",
             "https://exa%6Dple.org/",
+            "https://[::::]/",
+            "https://[1:2]/",
+            "https://[::1]x/",
+            "https://example.org:invalid/a",
+            "https://example.org:65536/",
+            "https://example.org:+80/",
         ] {
             assert!(FieldType::Url.normalize(bad).is_err(), "{bad}");
         }
@@ -1580,6 +1605,9 @@ mod tests {
             "http://u:p@example.org:8080/x?y#z",
             "https://[::1]:443/",
             "https://example.org\\a",
+            "https://example.org:/a",
+            "https://example.org:65535/",
+            "https://[2001:db8::1]/",
         ] {
             assert_eq!(FieldType::Url.normalize(good).as_deref(), Ok(good));
         }
@@ -1744,5 +1772,58 @@ mod tests {
         let values = empty.values_for(&doc).await.expect("values");
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].value, "a");
+    }
+
+    /// On a held retry, a local path and field under the snapshot's ids that
+    /// are other definitions (created at another time, after the originals
+    /// were dropped) keep their own definitions and get neither the
+    /// assignment nor the value. Disable: drop either `created_ms` check in
+    /// `import_fields_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_retry_does_not_restore_rows_onto_another_definition() {
+        let doc = h('a');
+        let live: HashSet<String> = [doc.clone()].into_iter().collect();
+        let (_o, other) = fresh().await;
+        let local_path = other
+            .create_storage_path("Other", "{title}", 5)
+            .await
+            .expect("path");
+        let local_field = other
+            .create_custom_field("Andere", FieldType::Text, 5)
+            .await
+            .expect("field");
+        let mut moved = MetaSnapshot::default();
+        moved.storage_paths.push(StoragePathRow {
+            name: "Review".into(),
+            created_ms: 1,
+            ..local_path.clone()
+        });
+        moved.document_paths.push(DocumentPathRow {
+            content_sha256_hex: doc.clone(),
+            path_id: local_path.path_id,
+            assigned_at_unix_ms: 3,
+        });
+        moved.custom_fields.push(CustomFieldRow {
+            name: "Notiz".into(),
+            created_ms: 1,
+            ..local_field.clone()
+        });
+        moved.field_values.push(FieldValueRow {
+            content_sha256_hex: doc.clone(),
+            field_id: local_field.field_id,
+            value: "x".into(),
+            updated_ms: 3,
+        });
+        other.import_held(&moved, &live).await.expect("held");
+        assert_eq!(other.path_of(&doc).await.expect("path"), None);
+        assert_eq!(other.values_for(&doc).await.expect("values"), Vec::new());
+        assert_eq!(
+            other.storage_paths().await.expect("paths"),
+            vec![local_path]
+        );
+        assert_eq!(
+            other.custom_fields().await.expect("fields"),
+            vec![local_field]
+        );
     }
 }
