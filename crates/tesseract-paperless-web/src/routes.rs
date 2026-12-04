@@ -5001,7 +5001,7 @@ mod tests {
         };
         let bytes = page_bytes();
         let first = load().await;
-        let hash = ingest(
+        let hash = match ingest(
             &first,
             bytes.clone(),
             Some("p.pgm".to_string()),
@@ -5009,8 +5009,11 @@ mod tests {
         )
         .await
         .expect("ingest")
-        .hash_hex()
-        .to_string();
+        {
+            IngestOutcome::Stored { hash_hex, .. } | IngestOutcome::Duplicate { hash_hex, .. } => {
+                hash_hex
+            }
+        };
         drop(first);
 
         let state = load().await;
