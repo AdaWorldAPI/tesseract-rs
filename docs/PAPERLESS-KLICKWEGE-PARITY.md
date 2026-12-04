@@ -37,7 +37,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 |---|---|---|---|
 | `/dashboard` | `/dashboard` | ◐ counts and recent documents; no configurable widgets or saved-view widgets | H, body? |
 | `/documents` (list, filter, sort) | `/documents?q=&correspondent=&document_type=&tags=&added_from=&added_to=&sort=&page=&preview=` | ◐ full-text search (Tantivy, ranked, snippets), filter bar (correspondent, type, tags combined with AND, added-date range), six sort orders, pages of 50 and a preview pane, and a block of the caller's saved views with a save form (see `/view/:id`); no column choice | H, body? |
-| `/view/:id` (saved view) | `GET /views/:id` | ◐ opens a saved view: redirects to `/documents` with the stored search text and filters (known keys only, normalised on the way in and again on the way out). Only the owner (the signed-in subject, or the callers without sign-in) can open it; another owner's view, an absent one and a bad id are the same 404. No sharing between users, no dashboard widget, no column choice. | not in the Codegraph run (added after it) |
+| `/view/:id` (saved view) | `GET /views/:id` | ◐ opens a saved view: redirects to `/documents` with the stored search text and filters (known keys only, normalised on the way in and again on the way out). Only the owner (the signed-in subject, or the callers without sign-in) can open it; another owner's view, an absent one and a bad id are the same 404. No sharing between users, no column choice. | not in the Codegraph run (added after it) |
 | `/documents/:id` | `/documents/:hash` | ◐ see "Document detail" | H, body? |
 | `/documents/:id/:section` | — | ✗ one page, no tabs | — |
 | `/asn/:id` | `/asn/:n` | ✅ redirects to the document holding that archive serial number; a number nobody holds, a non-number and a number held by a document the caller may not see are the same 404 | not in the Codegraph run (added after it) |
@@ -46,7 +46,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | `/attributes/documenttypes` | `/definitions?kind=document_type` | ◐ as tags | H, body? |
 | `/attributes/storagepaths` | — | ✗ | — |
 | `/attributes/customfields` | — | ✗ | — |
-| `/savedviews` | the "Saved views" block on `/documents`, `POST /views/:id/delete` | ◐ the caller's own views by name, each with a delete button (a 404 for another owner's view, which survives); no separate management page, no rename, no sharing between users, no show-on-dashboard or show-in-sidebar switches. Saved views are part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
+| `/savedviews` | `GET /views`, `POST /views/:id` (rename, flags), `POST /views/:id/delete`; the "Saved views" block on `/documents` | ◐ a management page for the caller's own views: rename, show on the dashboard (a widget listing up to 10 of the view's documents, with the same filter as the list), show in the main menu, delete. Another owner's view is a 404 and is left unchanged. No sharing between users, no column choice. Saved views are part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
 | `/mail` (mail accounts and rules) | — | ✗ | — |
 | `/workflows` | — | ✗ | — |
 | `/share-links` | — | ✗ | — |
