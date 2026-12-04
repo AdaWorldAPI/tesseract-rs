@@ -196,7 +196,7 @@ pub struct AutoSuggestion {
     pub definition_id: u32,
     /// Its name at mining time.
     pub name: String,
-    /// The miner's suggestion: truth, evidence, and the cues that fired.
+    /// The miner's suggestion: its `CausalEdge64` (F/C, certification, W slot), evidence, and the cues that fired.
     pub suggestion: Suggestion,
 }
 
@@ -581,10 +581,10 @@ mod tests {
             .energie(&f.mine().await, "stadtwerke")
             .expect("still suggested");
         assert!(
-            after.suggestion.truth.frequency < before.suggestion.truth.frequency,
+            after.suggestion.edge.frequency_u8() < before.suggestion.edge.frequency_u8(),
             "{:?} -> {:?}",
-            before.suggestion.truth,
-            after.suggestion.truth
+            before.suggestion.edge,
+            after.suggestion.edge
         );
     }
 
