@@ -34,6 +34,7 @@ use crate::customers::Scope;
 use crate::fetch::fetch_image_url;
 use crate::ingest::{ingest_for_customer, now_unix_ms, IngestError, IngestOutcome};
 use crate::state::{AppState, AutoSlot};
+use crate::tasks::{Task, TaskStatus};
 
 /// Gives every page template access to the deployment's branding
 /// ([`crate::branding`]) as `self.brand()`, so no handler has to pass it in.
@@ -76,6 +77,7 @@ branded!(
     DashboardTemplate,
     TrashTemplate,
     AttributesTemplate,
+    TasksTemplate,
     ShareLinksTemplate
 );
 
@@ -119,6 +121,11 @@ impl AttributesTemplate {
         "attributes"
     }
 }
+impl TasksTemplate {
+    fn nav(&self) -> &'static str {
+        "tasks"
+    }
+}
 impl ShareLinksTemplate {
     fn nav(&self) -> &'static str {
         "share-links"
@@ -144,6 +151,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/lang", get(crate::i18n::switch))
         .route("/upload", post(upload))
+        .route("/tasks", get(tasks_page))
+        .route("/tasks/dismiss", post(tasks_dismiss_finished))
+        .route("/tasks/:id", get(task_page))
+        .route("/tasks/:id/dismiss", post(task_dismiss))
         .route("/documents", get(documents))
         .route("/documents/bulk", post(documents_bulk))
         .route("/documents/:hash", get(document_detail))
@@ -532,33 +543,172 @@ async fn upload(
         Err(e) => return page_error(e),
     };
     println!("ingest: document language {}", uploaded.lang.as_str());
-    // Whether the caller may see a document these bytes already belong to is
-    // decided inside ingest, under that document's hash lock and before
-    // anything is changed, so a concurrent move to another customer cannot
-    // slip in between. A re-upload never changes a document's customer.
-    match ingest_for_customer(
-        &state,
-        bytes,
-        filename,
-        &mime,
-        uploaded.customer.as_deref(),
-        &scope,
-        uploaded.lang,
-    )
-    .await
-    {
+    // From here the upload is a task: recognition runs in the background and
+    // the browser goes to the task's page, which forwards to the document when
+    // it is done. Whether the caller may see a document these bytes already
+    // belong to is still decided inside ingest, under that document's hash
+    // lock and before anything is changed, so a concurrent move to another
+    // customer cannot slip in between. A re-upload never changes a
+    // document's customer.
+    let id = state.tasks.start(
+        filename.clone().unwrap_or_else(|| "(untitled)".to_string()),
+        uploaded.customer.clone(),
+        now_unix_ms(),
+    );
+    let st = state.clone();
+    let customer = uploaded.customer;
+    let lang = uploaded.lang;
+    tokio::spawn(async move {
+        let result = ingest_for_customer(
+            &st,
+            bytes,
+            filename,
+            &mime,
+            customer.as_deref(),
+            &scope,
+            lang,
+        )
+        .await;
+        let status = task_status(result);
+        st.tasks.finish(id, status, now_unix_ms());
+    });
+    Redirect::to(&format!("/tasks/{id}")).into_response()
+}
+
+/// How an ingest ends, as a task status; the log line is written here too.
+fn task_status(result: Result<IngestOutcome, IngestError>) -> TaskStatus {
+    match result {
         Ok(outcome) => {
             log_ingest_outcome(&outcome);
-            Redirect::to(&format!("/documents/{}", outcome.hash_hex())).into_response()
+            match outcome {
+                IngestOutcome::Stored { hash_hex, .. } => TaskStatus::Stored { hash: hash_hex },
+                IngestOutcome::Duplicate { hash_hex, .. } => {
+                    TaskStatus::Duplicate { hash: hash_hex }
+                }
+            }
         }
-        Err(IngestError::Hidden) => page_error(
-            "this file is already in the archive, filed under a customer you cannot see".into(),
-        ),
-        Err(IngestError::Trashed) => page_error(
-            "this file is already in the archive, in the trash; restore it from the trash".into(),
-        ),
-        Err(e) => page_error(format!("ingestion failed: {e}")),
+        Err(IngestError::Hidden) => TaskStatus::Failed {
+            message: "this file is already in the archive, filed under a customer you cannot see"
+                .into(),
+        },
+        Err(IngestError::Trashed) => TaskStatus::Failed {
+            message: "this file is already in the archive, in the trash; restore it from the trash"
+                .into(),
+        },
+        Err(e) => TaskStatus::Failed {
+            message: format!("ingestion failed: {e}"),
+        },
     }
+}
+
+// ---- tasks -------------------------------------------------------------------
+
+/// One task, as the task pages show it.
+struct TaskView {
+    id: u64,
+    filename: String,
+    customer: String,
+    started: String,
+    /// `running`, `stored`, `duplicate` or `failed`.
+    state: &'static str,
+    /// The document the task ended on; empty otherwise.
+    document: String,
+    /// Why it failed; empty otherwise.
+    message: String,
+}
+
+impl From<Task> for TaskView {
+    fn from(t: Task) -> Self {
+        let (state, document, message) = match t.status {
+            TaskStatus::Running => ("running", String::new(), String::new()),
+            TaskStatus::Stored { hash } => ("stored", hash, String::new()),
+            TaskStatus::Duplicate { hash } => ("duplicate", hash, String::new()),
+            TaskStatus::Failed { message } => ("failed", String::new(), message),
+        };
+        Self {
+            id: t.id,
+            filename: t.filename,
+            customer: t.customer.unwrap_or_default(),
+            started: format_unix_ms(t.started_ms),
+            state,
+            document,
+            message,
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "tasks.html")]
+struct TasksTemplate {
+    tasks: Vec<TaskView>,
+    /// The single-task page of one task, which refreshes while it runs.
+    single: bool,
+    any_finished: bool,
+}
+
+/// `/tasks`: the caller's tasks, newest first.
+async fn tasks_page(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Html<String> {
+    let scope = scope_of(&state, caller.as_ref());
+    let tasks: Vec<TaskView> = state
+        .tasks
+        .visible(&scope)
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let any_finished = tasks.iter().any(|t| t.state != "running");
+    render(&TasksTemplate {
+        tasks,
+        single: false,
+        any_finished,
+    })
+}
+
+/// `/tasks/{id}`: a finished task that ended on a document forwards to it;
+/// otherwise its page, which refreshes while the task runs. A task the caller
+/// may not see is the same 404 as one that does not exist.
+async fn task_page(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<u64>,
+) -> Response {
+    let scope = scope_of(&state, caller.as_ref());
+    let Some(task) = state.tasks.get(id, &scope) else {
+        return fail(StatusCode::NOT_FOUND, "no such task");
+    };
+    if let Some(hash) = task.status.document() {
+        return Redirect::to(&format!("/documents/{hash}")).into_response();
+    }
+    render(&TasksTemplate {
+        tasks: vec![task.into()],
+        single: true,
+        any_finished: false,
+    })
+    .into_response()
+}
+
+async fn task_dismiss(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<u64>,
+) -> Result<Redirect, Response> {
+    let scope = scope_of(&state, caller.as_ref());
+    if state.tasks.dismiss(id, &scope) {
+        Ok(Redirect::to("/tasks"))
+    } else {
+        Err(fail(StatusCode::NOT_FOUND, "no finished task to dismiss"))
+    }
+}
+
+async fn tasks_dismiss_finished(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Redirect {
+    let scope = scope_of(&state, caller.as_ref());
+    state.tasks.dismiss_finished(&scope);
+    Redirect::to("/tasks")
 }
 
 /// One informational line per ingest, to stdout (Railway logs) — the same
@@ -5306,7 +5456,7 @@ mod tests {
         };
         let bytes = page_bytes();
         let first = load().await;
-        let hash = ingest(
+        let hash = match ingest(
             &first,
             bytes.clone(),
             Some("p.pgm".to_string()),
@@ -5314,8 +5464,11 @@ mod tests {
         )
         .await
         .expect("ingest")
-        .hash_hex()
-        .to_string();
+        {
+            IngestOutcome::Stored { hash_hex, .. } | IngestOutcome::Duplicate { hash_hex, .. } => {
+                hash_hex
+            }
+        };
         drop(first);
 
         let state = load().await;
@@ -7439,6 +7592,54 @@ mod tests {
         assert_eq!(meta.customer_of(&k01).await.expect("c"), None);
     }
 
+    /// Sends an upload and, when it became a task, waits for the task to end
+    /// and returns what its page answers: a redirect to the document, or the
+    /// failure page. A refusal before the task (no redirect) is returned as is.
+    async fn send_upload(
+        h: &Harness,
+        role: Option<&str>,
+        req: Request<Body>,
+    ) -> (StatusCode, Option<String>, String) {
+        let req = match role {
+            Some(r) => as_role(req, r),
+            None => req,
+        };
+        let (status, location, body) = send(h, req).await;
+        let Some(id) = location
+            .as_deref()
+            .and_then(|l| l.strip_prefix("/tasks/"))
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            return (status, location, body);
+        };
+        wait_for_task(h, id).await;
+        let page = get_req(&format!("/tasks/{id}"));
+        let page = match role {
+            Some(r) => as_role(page, r),
+            None => page,
+        };
+        send(h, page).await
+    }
+
+    async fn wait_for_task(h: &Harness, id: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            let task = h
+                .state
+                .tasks
+                .get(id, &crate::customers::Scope::All)
+                .expect("task");
+            if task.status.finished() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task {id} never ended"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     fn upload_req(bytes: &[u8], customer: Option<&str>) -> Request<Body> {
         let b = "XBOUNDARYX";
         let mut body = Vec::new();
@@ -7480,9 +7681,10 @@ mod tests {
     async fn uploads_respect_the_callers_customers() {
         let h = harness_with(Some(POLICY)).await;
         let (_, k02, _) = three_customers(&h).await;
-        let (status, location, body) = send(
+        let (status, location, body) = send_upload(
             &h,
-            as_role(upload_req(b"k02 document", Some("K01")), "paperless.k01"),
+            Some("paperless.k01"),
+            upload_req(b"k02 document", Some("K01")),
         )
         .await;
         assert_eq!(
@@ -7556,6 +7758,50 @@ mod tests {
             .await
             .expect("body");
         (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    /// The upload form of [`send_while_moved`]: the upload answers at once with
+    /// its task, and the task's ingest is what waits for the lock. The document
+    /// moves from K01 to K02 once the ingest is about to take the lock; returns
+    /// the task page the K01 caller then sees.
+    async fn upload_while_moved(h: &Harness, hash: &str, req: Request<Body>) -> String {
+        let key = ContentSha256::from_hex(hash).expect("hash");
+        let held = h.state.hash_lock(&key).lock_owned().await;
+        let reached = crate::state::lock_probe::expect(hash);
+        let (status, location, _) = send(h, as_role(req, "paperless.k01")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "the upload became a task");
+        let id: u64 = location
+            .as_deref()
+            .and_then(|l| l.strip_prefix("/tasks/"))
+            .and_then(|n| n.parse().ok())
+            .expect("task redirect");
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached)
+            .await
+            .expect("the ingest never reached the document's lock")
+            .expect("probe dropped");
+        assert!(
+            !h.state
+                .tasks
+                .get(id, &crate::customers::Scope::All)
+                .expect("task")
+                .status
+                .finished(),
+            "the ingest did not wait for the document's lock"
+        );
+        h.state
+            .store
+            .meta()
+            .set_customer(hash, Some("K02"), 2)
+            .await
+            .expect("move");
+        drop(held);
+        wait_for_task(h, id).await;
+        send(
+            h,
+            as_role(get_req(&format!("/tasks/{id}")), "paperless.k01"),
+        )
+        .await
+        .2
     }
 
     /// A K01 caller's write that waits for the document's lock while the
@@ -7664,11 +7910,8 @@ mod tests {
         let allowed = b"legacy k01 scan";
         let hash = seed(&h, allowed).await;
         meta.set_customer(&hash, Some("K01"), 1).await.expect("k01");
-        let (status, location, _) = send(
-            &h,
-            as_role(upload_req(allowed, Some("K01")), "paperless.k01"),
-        )
-        .await;
+        let (status, location, _) =
+            send_upload(&h, Some("paperless.k01"), upload_req(allowed, Some("K01"))).await;
         assert_eq!(
             status,
             StatusCode::SEE_OTHER,
@@ -7683,12 +7926,7 @@ mod tests {
         let refused = b"legacy scan that moves";
         let hash = seed(&h, refused).await;
         meta.set_customer(&hash, Some("K01"), 1).await.expect("k01");
-        let (_, body) = send_while_moved(
-            &h,
-            &hash,
-            as_role(upload_req(refused, Some("K01")), "paperless.k01"),
-        )
-        .await;
+        let body = upload_while_moved(&h, &hash, upload_req(refused, Some("K01"))).await;
         assert!(
             body.contains("filed under a customer you cannot see"),
             "refused: {body}"
@@ -9951,7 +10189,7 @@ mod tests {
     async fn a_scanned_pdf_upload_is_stored_previewed_and_rebuilt_per_page() {
         let h = harness().await;
         let pdf = image_pdf(2);
-        let (status, location, body) = send(&h, upload_req(&pdf, None)).await;
+        let (status, location, body) = send_upload(&h, None, upload_req(&pdf, None)).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "upload refused: {body}");
         let hash = location
             .and_then(|l| l.strip_prefix("/documents/").map(str::to_string))
@@ -10065,7 +10303,7 @@ mod tests {
             }
             other => panic!("expected TooManyPages, got {other:?}"),
         }
-        let (_, _, body) = send(&h, upload_req(&pdf, None)).await;
+        let (_, _, body) = send_upload(&h, None, upload_req(&pdf, None)).await;
         assert!(
             body.contains(&format!("at most {} pages", crate::ingest::MAX_PDF_PAGES)),
             "the upload page does not explain the refusal"
@@ -10272,6 +10510,121 @@ mod tests {
         assert!(body.contains("1 Dokument<"), "{body}");
         let (_, _, body) = send(&h, as_role(get_req("/attributes"), "paperless.admin")).await;
         assert!(body.contains("2 Dokumente<"), "{body}");
+    }
+
+    // ---- tasks --------------------------------------------------------------
+
+    /// An upload answers at once with its task; the task page forwards to the
+    /// document once the ingest is done, and the task list shows it. Bytes the
+    /// archive already holds take the duplicate path, so no recognition runs.
+    /// Disable: redirect `upload` straight to the document (no task), or let
+    /// `task_page` render a finished task instead of forwarding.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_becomes_a_task_that_forwards_to_its_document() {
+        let h = harness().await;
+        let hash = seed(&h, b"held scan").await;
+        let (status, location, _) = send(&h, upload_req(b"held scan", None)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let id: u64 = location
+            .as_deref()
+            .and_then(|l| l.strip_prefix("/tasks/"))
+            .and_then(|n| n.parse().ok())
+            .expect("redirect to the task");
+        wait_for_task(&h, id).await;
+        let (status, location, _) = send(&h, get_req(&format!("/tasks/{id}"))).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            location.as_deref(),
+            Some(format!("/documents/{hash}").as_str())
+        );
+        let (status, _, list) = send(&h, get_req("/tasks")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains("f.png"), "the task is listed");
+        assert!(
+            list.contains(&format!("/documents/{hash}")),
+            "with its document"
+        );
+    }
+
+    /// A failed task stays on its page with the reason, and can be dismissed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_task_shows_why_and_can_be_dismissed() {
+        let h = harness_with(Some(POLICY)).await;
+        let (_, _, _) = three_customers(&h).await;
+        let (status, location, body) = send_upload(
+            &h,
+            Some("paperless.k01"),
+            upload_req(b"k02 document", Some("K01")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{location:?}");
+        assert!(body.contains("filed under a customer you cannot see"));
+        let id = h.state.tasks.visible(&crate::customers::Scope::All)[0].id;
+        let (status, location, _) = send(
+            &h,
+            as_role(
+                post_form(&format!("/tasks/{id}/dismiss"), ""),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(
+            (status, location.as_deref()),
+            (StatusCode::SEE_OTHER, Some("/tasks"))
+        );
+        assert!(h
+            .state
+            .tasks
+            .visible(&crate::customers::Scope::All)
+            .is_empty());
+    }
+
+    /// Another customer's task is the same 404 as an unknown one, is not
+    /// listed, and cannot be dismissed. Disable: look tasks up with
+    /// `Scope::All` in `task_page`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_customers_task_is_not_found() {
+        let h = harness_with(Some(POLICY)).await;
+        let foreign = h
+            .state
+            .tasks
+            .start("k02 scan.png".into(), Some("K02".into()), 1);
+        h.state.tasks.finish(
+            foreign,
+            TaskStatus::Failed {
+                message: "x".into(),
+            },
+            2,
+        );
+        let (status, _, _) = send(
+            &h,
+            as_role(get_req(&format!("/tasks/{foreign}")), "paperless.k01"),
+        )
+        .await;
+        let (unknown, _, _) = send(&h, as_role(get_req("/tasks/999"), "paperless.k01")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(status, unknown);
+        let (_, _, list) = send(&h, as_role(get_req("/tasks"), "paperless.k01")).await;
+        assert!(
+            !list.contains("k02 scan.png"),
+            "another customer's task leaked"
+        );
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                post_form(&format!("/tasks/{foreign}/dismiss"), ""),
+                "paperless.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(h
+            .state
+            .tasks
+            .get(foreign, &crate::customers::Scope::All)
+            .is_some());
+        let (_, _, admin) = send(&h, as_role(get_req("/tasks"), "paperless.admin")).await;
+        assert!(admin.contains("k02 scan.png"));
     }
 
     // ---- bulk edit ----------------------------------------------------------

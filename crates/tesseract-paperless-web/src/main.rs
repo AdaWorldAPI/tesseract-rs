@@ -20,6 +20,7 @@ mod replica;
 mod routes;
 mod s3;
 mod state;
+mod tasks;
 
 use std::path::PathBuf;
 use std::sync::Arc;

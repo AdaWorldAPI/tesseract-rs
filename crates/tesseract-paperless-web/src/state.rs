@@ -77,6 +77,8 @@ pub struct AppState {
     /// Bounds concurrent CPU-bound recognitions, same reasoning as
     /// `tesseract-ocr-web::AppState::recognize_permits`.
     pub recognize_permits: Arc<Semaphore>,
+    /// The upload queue (`tasks.rs`): one task per upload, in memory.
+    pub tasks: crate::tasks::TaskBoard,
     /// The AUTO model (spec `archive-metadata-auto-match-v3.md` R7). Swapped
     /// whole on every re-mine; a reader clones the slot and never holds the
     /// lock across an `.await`.
@@ -337,6 +339,7 @@ impl AppState {
                 .collect(),
             reasoner,
             recognize_permits: Arc::new(Semaphore::new(permits)),
+            tasks: crate::tasks::TaskBoard::default(),
             auto: std::sync::RwLock::new(AutoSlot::Pending),
             policy: None,
         })
