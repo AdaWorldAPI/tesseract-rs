@@ -11,12 +11,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
-use super::{
-    col, collect, delete_hashes, sql_quote, typed, upsert, MetaError, MetaStore,
-};
+use super::{col, collect, delete_hashes, sql_quote, typed, upsert, MetaError, MetaStore};
 use crate::store::StoreError;
 
 /// Share links table name: one row per link.
@@ -313,8 +311,14 @@ mod tests {
     fn a_slug_is_long_and_alphanumeric() {
         assert!(valid_share_slug(SLUG_A));
         assert!(valid_share_slug(&"a1".repeat(32)));
-        assert!(!valid_share_slug(&SLUG_A[1..]), "21 characters is too short");
-        assert!(!valid_share_slug(&"a".repeat(65)), "65 characters is too long");
+        assert!(
+            !valid_share_slug(&SLUG_A[1..]),
+            "21 characters is too short"
+        );
+        assert!(
+            !valid_share_slug(&"a".repeat(65)),
+            "65 characters is too long"
+        );
         assert!(!valid_share_slug("AAAAAAAAAAAAAAAAAAAAA'"), "a quote");
         assert!(!valid_share_slug("AAAAAAAAAAAAAAAAAAAAA/"), "a slash");
     }
@@ -332,7 +336,11 @@ mod tests {
         };
         assert!(link.is_live(99));
         assert!(!link.is_live(100));
-        assert!(ShareLinkRow { expires_ms: None, ..link }.is_live(i64::MAX));
+        assert!(ShareLinkRow {
+            expires_ms: None,
+            ..link
+        }
+        .is_live(i64::MAX));
     }
 
     /// A stored link reads back by slug and by document; a second link with the
@@ -341,7 +349,14 @@ mod tests {
     async fn a_link_round_trips_and_its_slug_is_unique() {
         let (_d, s) = fresh().await;
         let a = s
-            .add_share_link(SLUG_A, "h1", Some("u"), ShareFileVersion::Archive, 10, Some(500))
+            .add_share_link(
+                SLUG_A,
+                "h1",
+                Some("u"),
+                ShareFileVersion::Archive,
+                10,
+                Some(500),
+            )
             .await
             .expect("add");
         assert_eq!(s.share_link(SLUG_A).await.expect("get"), Some(a.clone()));
