@@ -353,16 +353,26 @@ pub fn check_template(t: &str) -> Result<(), &'static str> {
 /// `?` or `#`.
 fn url_has_host(s: &str) -> bool {
     let rest = s.split_once("://").map_or("", |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // http and https treat `\\` as a path separator, as WHATWG URL does.
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if host_port.starts_with('[') {
-        host_port
+    if host_port.starts_with('[') {
+        // An IPv6 literal: hex digits, `:` and `.` only.
+        let host = host_port
             .split_once(']')
-            .map_or("", |(h, _)| h.trim_start_matches('['))
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
+            .map_or("", |(h, _)| h.trim_start_matches('['));
+        return !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+    }
+    let host = host_port.split(':').next().unwrap_or("");
+    // WHATWG's forbidden domain code points, plus `%` (no percent-decoding
+    // here, so an encoded host is refused rather than guessed at).
     !host.is_empty()
+        && !host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "#%/:<>?@[\\]^|".contains(c))
 }
 
 /// What [`render_storage_path`] fills placeholders from. Empty values render
@@ -1054,9 +1064,12 @@ impl MetaStore {
     /// leaves local values under a type that refuses them. With
     /// `keep_existing`, a storage path or field whose id already exists is
     /// left as it is, so a held retry does not undo a local rename or
-    /// retirement. A path assignment is restored only when its path is stored
-    /// afterwards, and a value only when the field that is stored afterwards
-    /// accepts it unchanged.
+    /// retirement. A snapshot definition is rejected when its template is
+    /// invalid, its name is taken (locally or by an earlier snapshot
+    /// definition), or, for a field, its id has another type locally. Path
+    /// assignments and field values are restored only for definitions that
+    /// were written or kept, and a value only when its field's type accepts
+    /// it unchanged.
     pub(super) async fn import_fields_locked(
         &self,
         snapshot: &MetaSnapshot,
@@ -1065,18 +1078,32 @@ impl MetaStore {
     ) -> Result<(), StoreError> {
         let local_paths = self.storage_paths().await?;
         let local_fields = self.custom_fields().await?;
-        let paths: Vec<StoragePathRow> = snapshot
-            .storage_paths
-            .iter()
-            .filter(|p| check_template(&p.template).is_ok())
-            .filter(|p| !(keep_existing && local_paths.iter().any(|l| l.path_id == p.path_id)))
-            .filter(|p| {
-                !local_paths
+
+        // Decide each snapshot path once. Rows that point at a path are
+        // restored only when its id is in `path_ok`: the snapshot definition
+        // was written, or it is kept locally under the same id.
+        let mut paths: Vec<StoragePathRow> = Vec::new();
+        let mut path_ok: HashSet<u32> = HashSet::new();
+        let mut path_names: HashSet<String> = HashSet::new();
+        for p in &snapshot.storage_paths {
+            if check_template(&p.template).is_err() || path_ok.contains(&p.path_id) {
+                continue;
+            }
+            if keep_existing && local_paths.iter().any(|l| l.path_id == p.path_id) {
+                path_ok.insert(p.path_id);
+                continue;
+            }
+            let name_taken = path_names.contains(&p.name)
+                || local_paths
                     .iter()
-                    .any(|l| l.path_id != p.path_id && l.name == p.name)
-            })
-            .cloned()
-            .collect();
+                    .any(|l| l.path_id != p.path_id && l.name == p.name);
+            if name_taken {
+                continue;
+            }
+            path_names.insert(p.name.clone());
+            path_ok.insert(p.path_id);
+            paths.push(p.clone());
+        }
         if !paths.is_empty() {
             upsert(
                 &self.storage_paths,
@@ -1086,16 +1113,11 @@ impl MetaStore {
             )
             .await?;
         }
-        let stored_paths: HashSet<u32> = local_paths
-            .iter()
-            .chain(&paths)
-            .map(|p| p.path_id)
-            .collect();
         let doc_paths: Vec<DocumentPathRow> = snapshot
             .document_paths
             .iter()
             .filter(|r| live_hashes.contains(&r.content_sha256_hex))
-            .filter(|r| stored_paths.contains(&r.path_id))
+            .filter(|r| path_ok.contains(&r.path_id))
             .cloned()
             .collect();
         if !doc_paths.is_empty() {
@@ -1107,22 +1129,37 @@ impl MetaStore {
             )
             .await?;
         }
-        let fields: Vec<CustomFieldRow> = snapshot
-            .custom_fields
-            .iter()
-            .filter(
-                |f| match local_fields.iter().find(|l| l.field_id == f.field_id) {
-                    Some(l) => !keep_existing && l.data_type == f.data_type,
-                    None => true,
-                },
-            )
-            .filter(|f| {
-                !local_fields
+
+        // The same for fields. A field whose local definition under the same
+        // id has another type is rejected, values included: a value the
+        // local type happens to accept still means something else.
+        let mut fields: Vec<CustomFieldRow> = Vec::new();
+        let mut types: std::collections::HashMap<u32, FieldType> = std::collections::HashMap::new();
+        let mut field_names: HashSet<String> = HashSet::new();
+        for f in &snapshot.custom_fields {
+            if types.contains_key(&f.field_id) {
+                continue;
+            }
+            if let Some(l) = local_fields.iter().find(|l| l.field_id == f.field_id) {
+                if l.data_type != f.data_type {
+                    continue;
+                }
+                if keep_existing {
+                    types.insert(f.field_id, l.data_type);
+                    continue;
+                }
+            }
+            let name_taken = field_names.contains(&f.name)
+                || local_fields
                     .iter()
-                    .any(|l| l.field_id != f.field_id && l.name == f.name)
-            })
-            .cloned()
-            .collect();
+                    .any(|l| l.field_id != f.field_id && l.name == f.name);
+            if name_taken {
+                continue;
+            }
+            field_names.insert(f.name.clone());
+            types.insert(f.field_id, f.data_type);
+            fields.push(f.clone());
+        }
         if !fields.is_empty() {
             upsert(
                 &self.custom_fields,
@@ -1132,12 +1169,6 @@ impl MetaStore {
             )
             .await?;
         }
-        // The type each field id has once the write above is done.
-        let mut types: std::collections::HashMap<u32, FieldType> = local_fields
-            .iter()
-            .map(|f| (f.field_id, f.data_type))
-            .collect();
-        types.extend(fields.iter().map(|f| (f.field_id, f.data_type)));
         let values: Vec<FieldValueRow> = snapshot
             .field_values
             .iter()
@@ -1523,6 +1554,10 @@ mod tests {
             "https://user@/x",
             "https://:8080/x",
             "https://[]/",
+            "https://\\",
+            "https://\\a",
+            "https://exa mple.org/",
+            "https://exa%6Dple.org/",
         ] {
             assert!(FieldType::Url.normalize(bad).is_err(), "{bad}");
         }
@@ -1530,6 +1565,7 @@ mod tests {
             "https://example.org/a",
             "http://u:p@example.org:8080/x?y#z",
             "https://[::1]:443/",
+            "https://example.org\\a",
         ] {
             assert_eq!(FieldType::Url.normalize(good).as_deref(), Ok(good));
         }
@@ -1614,5 +1650,85 @@ mod tests {
         );
         assert_eq!(s.storage_paths().await.expect("paths"), vec![other]);
         assert_eq!(s.path_of(&doc).await.expect("path"), None);
+    }
+
+    /// A rejected snapshot definition takes its rows with it: a held value
+    /// under a field id whose local type differs stays local even when the
+    /// local type would accept it, an assignment to a path whose snapshot
+    /// definition is invalid is not restored onto the local path with that
+    /// id, and of two snapshot definitions with one name only the first is
+    /// written. Disable: accept same-id fields whatever their type, restore
+    /// assignments for every local path id, or drop the snapshot name set.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_definition_takes_its_rows_with_it() {
+        let (_d, s) = fresh().await;
+        let doc = h('a');
+        let note = s
+            .create_custom_field("Notiz", FieldType::Text, 1)
+            .await
+            .expect("field");
+        s.set_field_value(&doc, note.field_id, Some("keep"), 2)
+            .await
+            .expect("value");
+        let path = s
+            .create_storage_path("Ablage", "{title}", 1)
+            .await
+            .expect("path");
+        let mut snap = MetaSnapshot::default();
+        snap.custom_fields.push(CustomFieldRow {
+            data_type: FieldType::Boolean,
+            ..note.clone()
+        });
+        // Text accepts "true" unchanged, so only the type conflict refuses it.
+        assert_eq!(FieldType::Text.normalize("true").as_deref(), Ok("true"));
+        snap.field_values.push(FieldValueRow {
+            content_sha256_hex: doc.clone(),
+            field_id: note.field_id,
+            value: "true".into(),
+            updated_ms: 3,
+        });
+        snap.storage_paths.push(StoragePathRow {
+            template: "C:\\{title}".into(),
+            ..path.clone()
+        });
+        snap.document_paths.push(DocumentPathRow {
+            content_sha256_hex: doc.clone(),
+            path_id: path.path_id,
+            assigned_at_unix_ms: 3,
+        });
+        let live: HashSet<String> = [doc.clone()].into_iter().collect();
+        s.import_held(&snap, &live).await.expect("held");
+        assert_eq!(s.values_for(&doc).await.expect("values")[0].value, "keep");
+        assert_eq!(s.path_of(&doc).await.expect("path"), None);
+        assert_eq!(s.custom_fields().await.expect("fields"), vec![note]);
+
+        // Two snapshot definitions with one name, into an empty store.
+        let (_e, empty) = fresh().await;
+        let first = CustomFieldRow {
+            field_id: 0,
+            name: "X".into(),
+            data_type: FieldType::Text,
+            created_ms: 1,
+            retired: false,
+        };
+        let mut dup = MetaSnapshot::default();
+        dup.custom_fields.push(first.clone());
+        dup.custom_fields.push(CustomFieldRow {
+            field_id: 1,
+            ..first.clone()
+        });
+        for (id, v) in [(0, "a"), (1, "b")] {
+            dup.field_values.push(FieldValueRow {
+                content_sha256_hex: doc.clone(),
+                field_id: id,
+                value: v.into(),
+                updated_ms: 3,
+            });
+        }
+        empty.import(&dup, &live).await.expect("import");
+        assert_eq!(empty.custom_fields().await.expect("fields"), vec![first]);
+        let values = empty.values_for(&doc).await.expect("values");
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].value, "a");
     }
 }
