@@ -811,7 +811,8 @@ mod tests {
 
     /// A workflow deleted and recreated in the same millisecond gets a new id,
     /// so a form loaded before the delete reaches nothing; an import does not
-    /// bring the deleted id back. Disable: allocate ids from live rows only.
+    /// bring the deleted id back. Disable: allocate ids from live rows only,
+    /// or let import write over a deleted id.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleted_ids_are_never_reused() {
         let (_d, s) = fresh().await;
