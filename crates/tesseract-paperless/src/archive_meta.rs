@@ -2769,7 +2769,7 @@ mod tests {
             .assign_many(&hs(&["h1", "h2"]), MetaKind::Tag, 0, Source::Manual, 2)
             .await;
         assert!(matches!(r, Err(MetaError::UnknownDefinition { .. })));
-        assert!(s.all_assignments().await.expect("all").is_empty());
+        assert_eq!(s.all_assignments().await.expect("all"), Vec::new());
     }
 
     /// Disable: drop the definition-id clause (h1 also loses tag 0).

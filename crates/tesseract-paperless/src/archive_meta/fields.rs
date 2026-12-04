@@ -32,10 +32,9 @@
 //! takes no new ones.
 
 use super::{
-    col, collect, day_shape_ok, delete_hashes, sql_quote, typed, upsert, Arc, Array,
-    BooleanArray, DataType, ExecutableQuery, Field, HashSet, Int64Array, MetaError, MetaSnapshot,
-    MetaStore, QueryBase, RecordBatch, Schema, SchemaRef, StoreError, StringArray, TryStreamExt,
-    UInt32Array,
+    col, collect, day_shape_ok, delete_hashes, sql_quote, typed, upsert, Arc, BooleanArray,
+    DataType, Field, HashSet, Int64Array, MetaError, MetaSnapshot, MetaStore, RecordBatch, Schema,
+    SchemaRef, StoreError, StringArray, UInt32Array,
 };
 
 /// `'a', 'b'` for an SQL `IN (...)` list of hashes, each quoted.
@@ -1248,7 +1247,7 @@ mod tests {
         s.set_field_value(&a, amount.field_id, Some("  "), 4)
             .await
             .expect("clear");
-        assert!(s.values_for(&a).await.expect("for").is_empty());
+        assert_eq!(s.values_for(&a).await.expect("for"), Vec::new());
         s.retire_custom_field(amount.field_id)
             .await
             .expect("retire");
@@ -1297,7 +1296,7 @@ mod tests {
         assert_eq!(dst.path_of(&live).await.expect("of"), Some(p.path_id));
         assert_eq!(dst.path_of(&gone).await.expect("of"), None);
         assert_eq!(dst.values_for(&live).await.expect("for").len(), 1);
-        assert!(dst.values_for(&gone).await.expect("for").is_empty());
+        assert_eq!(dst.values_for(&gone).await.expect("for"), Vec::new());
     }
 
     /// Forgetting a document removes its path and values; reconcile sweeps
@@ -1305,31 +1304,34 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn forget_and_reconcile_sweep_per_document_rows() {
         let (_d, s) = fresh().await;
-        let p = s.create_storage_path("P", "{title}", 1).await.expect("p");
-        let f = s
+        let path = s
+            .create_storage_path("P", "{title}", 1)
+            .await
+            .expect("path");
+        let field = s
             .create_custom_field("F", FieldType::Text, 1)
             .await
-            .expect("f");
-        let (a, b, c) = (h('a'), h('b'), h('c'));
-        s.set_document_path(&[a.clone(), b.clone(), c.clone()], Some(p.path_id), 2)
+            .expect("field");
+        let (ha, hb, hc) = (h('a'), h('b'), h('c'));
+        s.set_document_path(&[ha.clone(), hb.clone(), hc.clone()], Some(path.path_id), 2)
             .await
             .expect("paths");
-        for d in [&a, &b, &c] {
-            s.set_field_value(d, f.field_id, Some("x"), 2)
+        for doc in [&ha, &hb, &hc] {
+            s.set_field_value(doc, field.field_id, Some("x"), 2)
                 .await
                 .expect("v");
         }
-        s.forget_document(&a).await.expect("forget");
-        assert_eq!(s.path_of(&a).await.expect("of"), None);
-        assert!(s.values_for(&a).await.expect("for").is_empty());
-        s.reconcile(&std::iter::once(b.clone()).collect())
+        s.forget_document(&ha).await.expect("forget");
+        assert_eq!(s.path_of(&ha).await.expect("of"), None);
+        assert_eq!(s.values_for(&ha).await.expect("for"), Vec::new());
+        s.reconcile(&std::iter::once(hb.clone()).collect())
             .await
             .expect("reconcile");
-        assert_eq!(s.path_of(&c).await.expect("of"), None);
-        assert!(s.values_for(&c).await.expect("for").is_empty());
+        assert_eq!(s.path_of(&hc).await.expect("of"), None);
+        assert_eq!(s.values_for(&hc).await.expect("for"), Vec::new());
         assert_eq!(
-            s.path_of(&b).await.expect("of"),
-            Some(p.path_id),
+            s.path_of(&hb).await.expect("of"),
+            Some(path.path_id),
             "live doc kept"
         );
     }

@@ -44,8 +44,8 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | `/attributes/tags` | `/definitions?kind=tag` | ◐ create, rename, matching rule, retire; no colour, no inbox tag | H, body? |
 | `/attributes/correspondents` | `/definitions?kind=correspondent` | ◐ as tags | H, body? |
 | `/attributes/documenttypes` | `/definitions?kind=document_type` | ◐ as tags | H, body? |
-| `/attributes/storagepaths` | — | ✗ | — |
-| `/attributes/customfields` | — | ✗ | — |
+| `/attributes/storagepaths` | `/attributes` (storage paths block), `POST /attributes/storage-paths[/:id[/retire]]`, `POST /documents/:hash/storage-path` | ◐ create, edit and retire a named template; placeholders `correspondent`, `document_type`, `title`, `created_year`, `created_month`, `created_day`, `asn`, `original_name`, `tag_list` (an unknown placeholder, `..` or an absolute path is refused); one path per document, and the document page shows it filled in. Originals stay stored by content hash, so a path moves no bytes. No matching rule. Part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
+| `/attributes/customfields` | `/attributes` (custom fields block), `POST /attributes/custom-fields[/:id[/retire]]`, `POST /documents/:hash/fields` | ◐ create, rename and retire a typed field (text, integer, monetary as integer cents with a currency, date, yes/no, URL; no floats); values are checked against the type, all before any is written; a retired field keeps its values and takes no new ones. No select, document link or user types, no field query in the list. Part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
 | `/savedviews` | the "Saved views" block on `/documents`, `POST /views/:id/delete` | ◐ the caller's own views by name, each with a delete button (a 404 for another owner's view, which survives); no separate management page, no rename, no sharing between users, no show-on-dashboard or show-in-sidebar switches. Saved views are part of the metadata snapshot and its S3 copy. | not in the Codegraph run (added after it) |
 | `/mail` (mail accounts and rules) | — | ✗ | — |
 | `/workflows` | — | ✗ | — |
@@ -65,7 +65,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 
 | paperless-ngx tab / action | Ours | Parity |
 |---|---|---|
-| Details (title, ASN, created date, correspondent, type, storage path, tags) | `POST …/details` (title, created day, ASN); assign / unassign per kind | ◐ title, created day (`YYYY-MM-DD`, a real calendar day), archive serial number (a positive integer, unique across the archive; a taken number is refused with a 409), correspondent, type and tags; the title replaces the filename in the list and its title sorts; no storage path. Details are part of the metadata snapshot and its S3 copy. |
+| Details (title, ASN, created date, correspondent, type, storage path, tags) | `POST …/details` (title, created day, ASN); assign / unassign per kind | ◐ title, created day (`YYYY-MM-DD`, a real calendar day), archive serial number (a positive integer, unique across the archive; a taken number is refused with a 409), correspondent, type and tags, storage path and custom fields (see `/attributes/storagepaths` and `/attributes/customfields`); the title replaces the filename in the list and its title sorts. Details are part of the metadata snapshot and its S3 copy. |
 | AUTO suggestions | `POST …/accept` | ✅ matching algorithms transcribed (S-8), accept one suggestion |
 | Content | text and regions on the page | ✅ read only |
 | Metadata | MIME, source, pages, confidence, hash | ◐ no original/archive checksums or PDF metadata |
