@@ -2338,7 +2338,27 @@ impl MetaStore {
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
     ) -> Result<ImportRejections, StoreError> {
-        self.import_inner(snapshot, live_hashes, None).await
+        self.import_inner(snapshot, live_hashes, false, &ImportRejections::default())
+            .await
+    }
+
+    /// [`Self::import`] for a first restore that resumes after an
+    /// interruption: `earlier` is what the interrupted import rejected, and
+    /// those storage paths and fields stay rejected. The interrupted import
+    /// may have renamed definitions since, so deciding afresh could accept a
+    /// definition the first decision refused and overwrite a local one.
+    /// Returns `earlier` together with what this import rejected.
+    ///
+    /// # Errors
+    /// As [`Self::import`].
+    pub async fn import_resumed(
+        &self,
+        snapshot: &MetaSnapshot,
+        live_hashes: &HashSet<String>,
+        earlier: &ImportRejections,
+    ) -> Result<ImportRejections, StoreError> {
+        self.import_inner(snapshot, live_hashes, false, earlier)
+            .await
     }
 
     /// [`Self::import`] for a retry of held documents (a restore over a live
@@ -2358,16 +2378,17 @@ impl MetaStore {
         live_hashes: &HashSet<String>,
         first: &ImportRejections,
     ) -> Result<ImportRejections, StoreError> {
-        self.import_inner(snapshot, live_hashes, Some(first)).await
+        self.import_inner(snapshot, live_hashes, true, first).await
     }
 
     async fn import_inner(
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-        held: Option<&ImportRejections>,
+        held: bool,
+        earlier: &ImportRejections,
     ) -> Result<ImportRejections, StoreError> {
-        let saved_views = held.is_none();
+        let saved_views = !held;
         let _write = self.writes.lock().await;
         for d in &snapshot.definitions {
             self.upsert_definition(d).await?;
@@ -2445,7 +2466,8 @@ impl MetaStore {
         // A held retry (no saved views) keeps the live storage path and field
         // definitions: they belong to no document, and the old snapshot would
         // undo local renames and retirements.
-        self.import_fields_locked(snapshot, live_hashes, held).await
+        self.import_fields_locked(snapshot, live_hashes, held, earlier)
+            .await
     }
 }
 

@@ -69,8 +69,9 @@ pub const RETRY_RESTORED: &str = ".retry-restored";
 /// `path <id>` or `field <id>` per line. A retry cannot tell from the local
 /// store whether a definition under such an id is the snapshot's own, so
 /// without this list it could restore a held document's assignment onto
-/// another path. Written by the first restore, read by every retry, removed
-/// with the hold.
+/// another path. Written by the first restore as soon as its metadata import
+/// returns, so a first restore that resumes after an interruption applies the
+/// same decision; read by every retry; removed with the hold.
 pub const HOLD_REJECTED: &str = ".snapshot-hold-rejected";
 
 fn rejections_text(r: &ImportRejections) -> String {
@@ -1080,21 +1081,24 @@ pub async fn restore(
     let held: HashSet<String> = std::fs::read_to_string(blobs.root().join(SNAPSHOT_HOLD))
         .map(|t| t.lines().map(str::to_string).collect())
         .unwrap_or_default();
+    // A pin belongs to the restore its marker announces. A pin without a
+    // marker is left over from a restore that finished (marker removed, pin
+    // not yet), so a new restore drops it and reads the current snapshot.
+    let retry_restored_path = blobs.root().join(RETRY_RESTORED);
     let rejected_path = blobs.root().join(HOLD_REJECTED);
+    if !marker.exists() {
+        remove_if_present(&pinned)?;
+        remove_if_present(&retry_restored_path)?;
+        // A new first restore decides afresh; a retry keeps the list.
+        if fresh {
+            remove_if_present(&rejected_path)?;
+        }
+    }
     let first_rejections = match std::fs::read_to_string(&rejected_path) {
         Ok(t) => parse_rejections(&t)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ImportRejections::default(),
         Err(e) => return Err(local(e)),
     };
-    let mut rejections = ImportRejections::default();
-    // A pin belongs to the restore its marker announces. A pin without a
-    // marker is left over from a restore that finished (marker removed, pin
-    // not yet), so a new restore drops it and reads the current snapshot.
-    let retry_restored_path = blobs.root().join(RETRY_RESTORED);
-    if !marker.exists() {
-        remove_if_present(&pinned)?;
-        remove_if_present(&retry_restored_path)?;
-    }
     std::fs::write(&marker, if fresh { MARKER_FIRST } else { MARKER_RETRY }).map_err(local)?;
 
     let mut report = RestoreReport::default();
@@ -1230,7 +1234,14 @@ pub async fn restore(
             // views: those belong to no document, and a view deleted locally
             // since the first restore must not come back.
             if fresh {
-                rejections = store.meta().import(&snapshot, &live).await.map_err(local)?;
+                // An interrupted first restore resumes with the decision it
+                // made, which is saved before anything else can stop it.
+                let rejections = store
+                    .meta()
+                    .import_resumed(&snapshot, &live, &first_rejections)
+                    .await
+                    .map_err(local)?;
+                std::fs::write(&rejected_path, rejections_text(&rejections)).map_err(local)?;
             } else {
                 store
                     .meta()
@@ -1252,11 +1263,8 @@ pub async fn restore(
         let mut list: Vec<&String> = skipped_hashes.iter().collect();
         list.sort();
         let body: String = list.iter().map(|h| format!("{h}\n")).collect();
-        // The rejections go first: a hold must never exist without the list
-        // its retries rely on. A retry keeps the first restore's list.
-        if fresh {
-            std::fs::write(&rejected_path, rejections_text(&rejections)).map_err(local)?;
-        }
+        // The first restore's rejection list was written after its import,
+        // so a hold never exists without it.
         std::fs::write(&hold, body).map_err(local)?;
     }
     // The retry's list of written documents goes before the marker: once the
@@ -2268,5 +2276,78 @@ mod tests {
         for bad in ["path", "path x", "view 1", "path -1"] {
             assert!(parse_rejections(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A first restore interrupted after its metadata import resumes with the
+    /// decision that import saved. The snapshot has path and field id 0
+    /// "Review"/"Notiz" and id 1 "Archive"/"Datum"; locally id 0 is
+    /// "Other"/"Andere" and id 1 was "Review"/"Notiz" until the interrupted
+    /// import renamed it. That import rejected id 0 and saved the list; the
+    /// resumed restore keeps the local id 0. Disable: resume with an empty
+    /// list instead of the saved one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumed_restore_keeps_the_saved_rejections() {
+        let bucket = Arc::new(MemoryStore::default());
+        let r = replica(&bucket);
+        let src = local().await;
+        add(&src, b"rejections", "a.png", 1, true).await;
+        let meta = src.store.meta();
+        meta.create_storage_path("Review", "{title}", 1)
+            .await
+            .expect("path");
+        meta.create_storage_path("Archive", "{title}", 1)
+            .await
+            .expect("path");
+        meta.create_custom_field("Notiz", FieldType::Text, 1)
+            .await
+            .expect("field");
+        meta.create_custom_field("Datum", FieldType::Text, 1)
+            .await
+            .expect("field");
+        r.replicate(&src.store, &src.blobs, &no_lock)
+            .await
+            .expect("replicate");
+
+        // The state the interrupted import left behind.
+        let dst = local().await;
+        let dmeta = dst.store.meta();
+        dmeta
+            .create_storage_path("Other", "{title}", 1)
+            .await
+            .expect("path");
+        dmeta
+            .create_storage_path("Archive", "{title}", 1)
+            .await
+            .expect("path");
+        dmeta
+            .create_custom_field("Andere", FieldType::Text, 1)
+            .await
+            .expect("field");
+        dmeta
+            .create_custom_field("Datum", FieldType::Text, 1)
+            .await
+            .expect("field");
+        std::fs::write(dst.blobs.root().join(RESTORE_MARKER), MARKER_FIRST).expect("marker");
+        std::fs::write(dst.blobs.root().join(HOLD_REJECTED), "path 0\nfield 0\n").expect("list");
+        restore(&r, &dst.store, &dst.blobs).await.expect("restore");
+
+        let paths: Vec<String> = dmeta
+            .storage_paths()
+            .await
+            .expect("paths")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let fields: Vec<String> = dmeta
+            .custom_fields()
+            .await
+            .expect("fields")
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(paths, vec!["Other".to_string(), "Archive".to_string()]);
+        assert_eq!(fields, vec!["Andere".to_string(), "Datum".to_string()]);
+        // Nothing was held, so the list goes with the finished restore.
+        assert!(!dst.blobs.root().join(HOLD_REJECTED).exists());
     }
 }

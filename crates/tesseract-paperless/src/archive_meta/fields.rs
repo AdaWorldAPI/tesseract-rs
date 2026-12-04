@@ -1082,7 +1082,8 @@ impl MetaStore {
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-        held: Option<&ImportRejections>,
+        held: bool,
+        earlier: &ImportRejections,
     ) -> Result<Vec<u32>, StoreError> {
         let local_paths = self.storage_paths().await?;
 
@@ -1097,14 +1098,12 @@ impl MetaStore {
             if path_ok.contains(&p.path_id) {
                 continue;
             }
-            if check_template(&p.template).is_err()
-                || held.is_some_and(|h| h.storage_paths.contains(&p.path_id))
-            {
+            if check_template(&p.template).is_err() || earlier.storage_paths.contains(&p.path_id) {
                 rejected.push(p.path_id);
                 continue;
             }
             let local = local_paths.iter().find(|l| l.path_id == p.path_id);
-            if let (Some(_), Some(l)) = (held, local) {
+            if let (true, Some(l)) = (held, local) {
                 // The local path is kept. Its rows are restored only when it
                 // is the same definition (same creation time, possibly edited
                 // since); another path created later under this id is not.
@@ -1152,6 +1151,7 @@ impl MetaStore {
             )
             .await?;
         }
+        rejected.extend(&earlier.storage_paths);
         rejected.sort_unstable();
         rejected.dedup();
         rejected.retain(|id| !path_ok.contains(id));
@@ -1163,8 +1163,9 @@ impl MetaStore {
     /// not in `live_hashes` are skipped, and ids are kept. A definition is
     /// skipped when another id already holds its name, and a field is skipped
     /// when the local field with its id has another type, so a restore never
-    /// leaves local values under a type that refuses them. On a held retry
-    /// (`held` is the first import's rejections), a storage path or field
+    /// leaves local values under a type that refuses them. Ids in `earlier`
+    /// (an earlier import of this snapshot rejected them) stay rejected. On a
+    /// held retry (`held`), a storage path or field
     /// whose id already exists is left as it is, so the retry does not undo a
     /// local rename or retirement; it keeps its rows only when the first
     /// import did not reject that id and its creation time is the snapshot's.
@@ -1178,10 +1179,11 @@ impl MetaStore {
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-        held: Option<&ImportRejections>,
+        held: bool,
+        earlier: &ImportRejections,
     ) -> Result<ImportRejections, StoreError> {
         let storage_paths = self
-            .import_paths_locked(snapshot, live_hashes, held)
+            .import_paths_locked(snapshot, live_hashes, held, earlier)
             .await?;
         let mut rejected: Vec<u32> = Vec::new();
         let local_fields = self.custom_fields().await?;
@@ -1196,7 +1198,7 @@ impl MetaStore {
             if types.contains_key(&f.field_id) {
                 continue;
             }
-            if held.is_some_and(|h| h.custom_fields.contains(&f.field_id)) {
+            if earlier.custom_fields.contains(&f.field_id) {
                 rejected.push(f.field_id);
                 continue;
             }
@@ -1205,7 +1207,7 @@ impl MetaStore {
                     rejected.push(f.field_id);
                     continue;
                 }
-                if held.is_some() {
+                if held {
                     // As for paths: values follow the local field only when it
                     // is the same definition, not a later one with this id.
                     if l.created_ms == f.created_ms {
@@ -1257,6 +1259,7 @@ impl MetaStore {
             )
             .await?;
         }
+        rejected.extend(&earlier.custom_fields);
         rejected.sort_unstable();
         rejected.dedup();
         rejected.retain(|id| !types.contains_key(id));
@@ -1536,7 +1539,7 @@ mod tests {
     /// A held retry keeps the live definitions: a field renamed and a path
     /// retired after the first restore stay that way, while the retried
     /// document's rows come back, and definitions missing locally are still
-    /// written. Disable: pass `None` for `held` in `import_inner`.
+    /// written. Disable: pass `false` for `held` in `import_inner`.
     #[tokio::test(flavor = "multi_thread")]
     async fn held_retry_keeps_local_definition_edits() {
         let (_a, s) = fresh().await;
@@ -1889,7 +1892,7 @@ mod tests {
     /// The first import rejects snapshot id 0 (its name is taken) and reports
     /// it; the held retry, given that report, restores neither the
     /// assignment nor the value onto "Other". The same for a field of the
-    /// same type. Disable: ignore `held`'s ids in `import_fields_locked`.
+    /// same type. Disable: ignore `earlier`'s ids in `import_fields_locked`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_held_retry_keeps_the_first_imports_rejections() {
         let doc = h('a');
@@ -1953,5 +1956,90 @@ mod tests {
             .await
             .expect("held");
         assert_eq!(t.path_of(&doc).await.expect("path"), Some(other.path_id));
+    }
+
+    /// A first restore interrupted after its import resumes with what that
+    /// import rejected. Local id 0 "Other" and id 1 "Review"; the snapshot has
+    /// id 0 "Review" and id 1 "Archive". The first import rejects id 0 (its
+    /// name is taken) and renames id 1 to "Archive", which frees "Review". A
+    /// resumed import deciding afresh would then accept id 0 and overwrite
+    /// "Other"; given the first decision it keeps "Other". The same for
+    /// fields. Disable: ignore `earlier`'s ids in `import_fields_locked`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumed_first_restore_keeps_the_first_rejections() {
+        async fn local() -> (tempfile::TempDir, MetaStore) {
+            let (d, s) = fresh().await;
+            s.create_storage_path("Other", "{title}", 1)
+                .await
+                .expect("path");
+            s.create_storage_path("Review", "{title}", 2)
+                .await
+                .expect("path");
+            s.create_custom_field("Andere", FieldType::Text, 1)
+                .await
+                .expect("field");
+            s.create_custom_field("Notiz", FieldType::Text, 2)
+                .await
+                .expect("field");
+            (d, s)
+        }
+        let path = |id, name: &str| StoragePathRow {
+            path_id: id,
+            name: name.into(),
+            template: "{title}".into(),
+            retired: false,
+            created_ms: 9,
+        };
+        let field = |id, name: &str| CustomFieldRow {
+            field_id: id,
+            name: name.into(),
+            data_type: FieldType::Text,
+            retired: false,
+            created_ms: 9,
+        };
+        let mut snap = MetaSnapshot::default();
+        snap.storage_paths = vec![path(0, "Review"), path(1, "Archive")];
+        snap.custom_fields = vec![field(0, "Notiz"), field(1, "Datum")];
+        let none = HashSet::new();
+        async fn names(s: &MetaStore) -> (Vec<String>, Vec<String>) {
+            let p = s.storage_paths().await.expect("paths");
+            let f = s.custom_fields().await.expect("fields");
+            (
+                p.into_iter().map(|p| p.name).collect(),
+                f.into_iter().map(|f| f.name).collect(),
+            )
+        }
+        let (_d, s) = local().await;
+        let first = s.import(&snap, &none).await.expect("first");
+        assert_eq!(
+            first,
+            ImportRejections {
+                storage_paths: vec![0],
+                custom_fields: vec![0],
+            }
+        );
+        let resumed = s
+            .import_resumed(&snap, &none, &first)
+            .await
+            .expect("resumed");
+        assert_eq!(resumed, first);
+        assert_eq!(
+            names(&s).await,
+            (
+                vec!["Other".to_string(), "Archive".to_string()],
+                vec!["Andere".to_string(), "Datum".to_string()]
+            )
+        );
+        // Deciding afresh on resume would overwrite the local definitions.
+        let (_e, t) = local().await;
+        t.import(&snap, &none).await.expect("first");
+        t.import(&snap, &none).await.expect("again");
+        assert_eq!(
+            names(&t).await,
+            (
+                vec!["Review".to_string(), "Archive".to_string()],
+                vec!["Notiz".to_string(), "Datum".to_string()]
+            )
+        );
     }
 }
