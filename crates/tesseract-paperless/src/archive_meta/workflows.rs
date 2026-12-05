@@ -845,7 +845,9 @@ mod tests {
         let snap = src.export().await.expect("export");
         assert_eq!(snap.workflows.len(), 1);
         let (_b, dst) = fresh().await;
-        dst.import_held(&snap, &HashSet::new()).await.expect("held");
+        dst.import_held(&snap, &HashSet::new(), &Default::default())
+            .await
+            .expect("held");
         assert_eq!(dst.workflows().await.expect("list"), Vec::new());
         dst.import(&snap, &HashSet::new()).await.expect("import");
         assert_eq!(dst.workflows().await.expect("list"), snap.workflows);
