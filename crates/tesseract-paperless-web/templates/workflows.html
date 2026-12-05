@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}{{ self.t("Workflows") }} — {{ self.brand().name }}{% endblock %}
+{% block style %}
+  ul.flows { list-style: none; margin: 0 0 1.5rem; padding: 0; }
+  li.item {
+    background: var(--brand-card-bg); border: 1px solid var(--brand-border);
+    border-radius: var(--brand-radius-sm); padding: .9rem 1.1rem; margin-bottom: .7rem;
+  }
+  li.item .name { font-weight: 600; word-break: break-word; }
+  li.item .meta { font-size: .8rem; color: var(--brand-muted); margin: .3rem 0 .4rem; }
+  li.item ul.actions { margin: .2rem 0 .6rem 1.1rem; padding: 0; font-size: .9rem; }
+  li.item form { display: inline; margin: 0 .4rem 0 0; }
+  .off { color: var(--brand-muted); }
+  .empty-note { color: var(--brand-muted); padding: 1.5rem 0; text-align: center; }
+  form.create { display: grid; gap: .6rem; max-width: 40rem; }
+  form.create .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+  form.create input[type=text], form.create input[type=number], form.create select { padding: .35rem .5rem; }
+  button.danger {
+    padding: .4rem .9rem; font-weight: 600; border: 0; border-radius: var(--brand-radius-sm); cursor: pointer;
+    background: #ef4444; color: #fff;
+  }
+{% endblock %}
+{% block content %}
+  <h1>{{ self.t("Workflows") }}</h1>
+  <p class="meta">{{ self.t("A workflow runs when a document is added. It acts when all of its filters match; a workflow without filters acts on every document.") }}</p>
+
+  {% if let Some(msg) = error %}
+  <div class="error" role="alert">{{ msg }}</div>
+  {% endif %}
+
+  {% if items.is_empty() %}
+  <p class="empty-note">{{ self.t("No workflows yet.") }}</p>
+  {% else %}
+  <ul class="flows">
+    {% for w in items %}
+    <li class="item">
+      <div class="name">{{ w.name }}{% if !w.enabled %} <span class="off">({{ self.t("disabled") }})</span>{% endif %}</div>
+      <div class="meta">{{ self.t("Order") }} {{ w.sort_order }} &middot; {{ self.t("Filename") }}: {% if let Some(f) = w.filename %}<code>{{ f }}</code>{% else %}{{ self.t("any") }}{% endif %} &middot; {{ self.t("Content") }}: {% if w.match_algorithm == 0 %}{{ self.t("any") }}{% else %}{{ self.t(w.algorithm_name) }} <code>{{ w.match_pattern }}</code>{% endif %}</div>
+      <ul class="actions">
+        {% for a in w.actions %}
+        <li>{{ self.t(a.verb) }} {{ self.t(a.kind) }} <strong>{{ a.name }}</strong></li>
+        {% endfor %}
+      </ul>
+      <form action="/workflows/{{ w.workflow_id }}/enabled" method="post">
+        <input type="hidden" name="enabled" value="{% if w.enabled %}false{% else %}true{% endif %}">
+        <input type="hidden" name="created" value="{{ w.created_ms }}">
+        <button type="submit" class="secondary">{% if w.enabled %}{{ self.t("Disable") }}{% else %}{{ self.t("Enable") }}{% endif %}</button>
+      </form>
+      <form action="/workflows/{{ w.workflow_id }}/delete" method="post" onsubmit="return confirm('{{ self.t("Delete this workflow?") }}');">
+        <input type="hidden" name="created" value="{{ w.created_ms }}">
+        <button type="submit" class="danger">{{ self.t("Delete workflow") }}</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  <h2>{{ self.t("New workflow") }}</h2>
+  {% if targets.is_empty() %}
+  <p class="empty-note">{{ self.t("Create a tag, correspondent or document type first; a workflow assigns or removes them.") }}</p>
+  {% else %}
+  <form class="create" action="/workflows" method="post">
+    <label>{{ self.t("Name") }} <input type="text" name="name" required maxlength="128"></label>
+    <div class="row">
+      <label>{{ self.t("Order") }} <input type="number" name="sort_order" value="0"></label>
+      <label><input type="checkbox" name="enabled" value="on" checked> {{ self.t("enabled") }}</label>
+    </div>
+    <label>{{ self.t("Filename filter") }} <input type="text" name="filename_filter" placeholder="*.pdf" maxlength="512"></label>
+    <div class="row">
+      <span>{{ self.t("Content filter") }}</span>
+      <select name="match_algorithm" aria-label="{{ self.t("Matching algorithm") }}">
+        {% for o in alg_options %}
+        <option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ self.t(o.name) }}</option>
+        {% endfor %}
+      </select>
+      <input type="text" name="match_pattern" placeholder="{{ self.t("pattern") }}" aria-label="{{ self.t("Pattern") }}" maxlength="512">
+      <label><input type="checkbox" name="case_insensitive" value="on" checked> {{ self.t("ignore case") }}</label>
+    </div>
+    {% for slot in action_slots %}
+    <div class="row">
+      <span>{{ self.t("Action") }} {{ slot }}</span>
+      <select name="action{{ slot }}_verb" aria-label="{{ self.t("Action") }}">
+        <option value="assign">{{ self.t("Assign") }}</option>
+        <option value="remove">{{ self.t("Remove") }}</option>
+      </select>
+      <select name="action{{ slot }}_target" aria-label="{{ self.t("Definition") }}">
+        <option value="">—</option>
+        {% for t in targets %}
+        <option value="{{ t.value }}">{{ self.t(t.kind) }}: {{ t.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endfor %}
+    <div><button type="submit">{{ self.t("Create workflow") }}</button></div>
+  </form>
+  {% endif %}
+{% endblock %}

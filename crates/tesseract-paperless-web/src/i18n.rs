@@ -439,6 +439,29 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Fuzzy" => "Unscharf",
         "Auto" => "Auto",
         "Unknown" => "Unbekannt",
+        "Workflows" => "Abläufe",
+        "A workflow runs when a document is added. It acts when all of its filters match; a workflow without filters acts on every document." => {
+            "Ein Ablauf läuft, wenn ein Dokument hinzugefügt wird. Er handelt, wenn alle seine Filter zutreffen; ein Ablauf ohne Filter handelt bei jedem Dokument."
+        }
+        "No workflows yet." => "Noch keine Abläufe.",
+        "disabled" => "deaktiviert",
+        "enabled" => "aktiviert",
+        "Order" => "Reihenfolge",
+        "Filename" => "Dateiname",
+        "Content" => "Inhalt",
+        "Disable" => "Deaktivieren",
+        "Enable" => "Aktivieren",
+        "Delete this workflow?" => "Diesen Ablauf löschen?",
+        "Delete workflow" => "Ablauf löschen",
+        "New workflow" => "Neuer Ablauf",
+        "Create a tag, correspondent or document type first; a workflow assigns or removes them." => {
+            "Legen Sie zuerst ein Schlagwort, einen Korrespondenten oder einen Dokumenttyp an; ein Ablauf ordnet sie zu oder entfernt sie."
+        }
+        "Filename filter" => "Dateinamenfilter",
+        "Content filter" => "Inhaltsfilter",
+        "Action" => "Aktion",
+        "Definition" => "Definition",
+        "Create workflow" => "Ablauf anlegen",
         _ => return None,
     })
 }
@@ -448,6 +471,9 @@ pub fn de(en: &str) -> Option<&'static str> {
 #[cfg(test)]
 const DYNAMIC: &[&str] = &[
     "Correspondent",
+    "Tag",
+    "Assign",
+    "Remove",
     "Document type",
     "Tags",
     "Correspondents",

@@ -21,8 +21,9 @@ use tower_http::limit::RequestBodyLimitLayer;
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
     render_storage_path, AssignmentRow, DefinitionRow, DetailsRow, FieldType, HistoryAction,
-    HistoryEvent, HistoryRow, MetaError, MetaKind, PathContext, SavedViewRow, ShareFileVersion,
-    ShareLinkRow, Source, MAX_TITLE_CHARS,
+    HistoryEvent, HistoryRow, MetaError, MetaKind, NewWorkflow, PathContext, SavedViewRow,
+    ShareFileVersion, ShareLinkRow, Source, WorkflowAction, MAX_TITLE_CHARS,
+    MAX_WORKFLOW_MATCH_ALGORITHM,
 };
 use tesseract_paperless::auto_match::{certification, expectation_percent, Cue};
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
@@ -85,7 +86,8 @@ branded!(
     AttributesTemplate,
     ViewsTemplate,
     TasksTemplate,
-    ShareLinksTemplate
+    ShareLinksTemplate,
+    WorkflowsTemplate
 );
 
 // Which main-menu entry a page belongs to (`base.html` marks it current).
@@ -141,6 +143,11 @@ impl TasksTemplate {
 impl ShareLinksTemplate {
     fn nav(&self) -> &'static str {
         "share-links"
+    }
+}
+impl WorkflowsTemplate {
+    fn nav(&self) -> &'static str {
+        "workflows"
     }
 }
 
@@ -216,6 +223,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/customers/:code/documents",
             get(crate::api::customer_documents),
         )
+        .route("/workflows", get(workflows_page).post(workflow_create))
+        .route("/workflows/:id/enabled", post(workflow_enabled))
+        .route("/workflows/:id/delete", post(workflow_delete))
         .route("/definitions", get(definitions_page))
         .route("/definitions/create", post(definition_create))
         .route("/definitions/rename", post(definition_rename))
@@ -3211,10 +3221,11 @@ fn meta_fail(e: &MetaError) -> Response {
         | MetaError::InvalidDetails(_)
         | MetaError::InvalidNote(_)
         | MetaError::InvalidView(_)
+        | MetaError::InvalidShareLink(_)
+        | MetaError::InvalidWorkflow(_)
         | MetaError::InvalidField(_)
         | MetaError::InvalidTemplate(_)
         | MetaError::InvalidValue(_) => StatusCode::BAD_REQUEST,
-        MetaError::InvalidShareLink(_) => StatusCode::BAD_REQUEST,
         MetaError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     fail(status, e.to_string())
@@ -4271,6 +4282,276 @@ async fn share_link_delete(
 struct ShareLinksTemplate {
     items: Vec<ShareLinkView>,
     error: Option<String>,
+}
+
+// ---- workflows ---------------------------------------------------------------
+
+/// How many action rows the create form offers.
+const WORKFLOW_FORM_ACTIONS: u8 = 3;
+
+/// The English label of a definition kind, singular (translated in the
+/// template).
+fn meta_kind_name(k: MetaKind) -> &'static str {
+    match k {
+        MetaKind::Correspondent => "Correspondent",
+        MetaKind::DocumentType => "Document type",
+        MetaKind::Tag => "Tag",
+    }
+}
+
+/// One action line of a workflow on the workflows page.
+struct WorkflowActionView {
+    verb: &'static str,
+    kind: &'static str,
+    name: String,
+}
+
+/// One workflow on the workflows page.
+struct WorkflowView {
+    workflow_id: u32,
+    /// Sent back by the forms, so a reused id is not changed.
+    created_ms: i64,
+    name: String,
+    enabled: bool,
+    sort_order: i32,
+    filename: Option<String>,
+    match_algorithm: u8,
+    algorithm_name: &'static str,
+    match_pattern: String,
+    actions: Vec<WorkflowActionView>,
+}
+
+/// One live definition the create form can name, `value` = `<kind>:<id>`.
+struct WorkflowTarget {
+    value: String,
+    kind: &'static str,
+    name: String,
+}
+
+#[derive(Template)]
+#[template(path = "workflows.html")]
+struct WorkflowsTemplate {
+    items: Vec<WorkflowView>,
+    targets: Vec<WorkflowTarget>,
+    alg_options: Vec<AlgOption>,
+    action_slots: Vec<u8>,
+    error: Option<String>,
+}
+
+/// The workflows page: every workflow in run order, and the create form.
+async fn workflows_page(State(state): State<Arc<AppState>>) -> Html<String> {
+    let meta = state.store.meta();
+    let read = async {
+        Ok::<_, tesseract_paperless::store::StoreError>((
+            meta.workflows().await?,
+            meta.definitions().await?,
+        ))
+    };
+    let (workflows, defs, error) = match read.await {
+        Ok((w, d)) => (w, d, None),
+        Err(e) => (
+            Vec::new(),
+            Vec::new(),
+            Some(format!("archive read failed: {e}")),
+        ),
+    };
+    let name_of = |kind: MetaKind, id: u32| {
+        defs.iter()
+            .find(|d| d.kind == kind && d.definition_id == id)
+            .map_or_else(|| format!("#{id}"), |d| d.name.clone())
+    };
+    let items = workflows
+        .iter()
+        .map(|w| WorkflowView {
+            workflow_id: w.workflow_id,
+            created_ms: w.created_ms,
+            name: w.name.clone(),
+            enabled: w.enabled,
+            sort_order: w.sort_order,
+            filename: w.filename_filter.clone(),
+            match_algorithm: w.match_algorithm,
+            algorithm_name: algorithm_name(w.match_algorithm),
+            match_pattern: w.match_pattern.clone(),
+            actions: w
+                .actions
+                .iter()
+                .map(|a| {
+                    let (verb, kind, id) = match *a {
+                        WorkflowAction::Assign(k, id) => ("Assign", k, id),
+                        WorkflowAction::Remove(k, id) => ("Remove", k, id),
+                    };
+                    WorkflowActionView {
+                        verb,
+                        kind: meta_kind_name(kind),
+                        name: name_of(kind, id),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    let mut targets: Vec<WorkflowTarget> = defs
+        .iter()
+        .filter(|d| !d.retired)
+        .map(|d| WorkflowTarget {
+            value: format!("{}:{}", d.kind.as_str(), d.definition_id),
+            kind: meta_kind_name(d.kind),
+            name: d.name.clone(),
+        })
+        .collect();
+    targets.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.name.cmp(&b.name)));
+    render(&WorkflowsTemplate {
+        items,
+        targets,
+        alg_options: (0..=MAX_WORKFLOW_MATCH_ALGORITHM)
+            .map(|v| AlgOption {
+                value: v,
+                name: algorithm_name(v),
+                selected: v == 0,
+            })
+            .collect(),
+        action_slots: (1..=WORKFLOW_FORM_ACTIONS).collect(),
+        error,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct WorkflowForm {
+    name: String,
+    #[serde(default)]
+    sort_order: String,
+    /// An unchecked checkbox is simply absent from the body.
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default)]
+    filename_filter: String,
+    /// Wider than `u8` so any number reaches the 400 check below instead of a
+    /// form-parse rejection.
+    #[serde(default)]
+    match_algorithm: u32,
+    #[serde(default)]
+    match_pattern: String,
+    #[serde(default)]
+    case_insensitive: Option<String>,
+    #[serde(default)]
+    action1_verb: String,
+    #[serde(default)]
+    action1_target: String,
+    #[serde(default)]
+    action2_verb: String,
+    #[serde(default)]
+    action2_target: String,
+    #[serde(default)]
+    action3_verb: String,
+    #[serde(default)]
+    action3_target: String,
+}
+
+impl WorkflowForm {
+    /// The form as a [`NewWorkflow`]; a 400 for an order that is not a
+    /// number, an unknown algorithm or a malformed action. An action row with
+    /// no target is skipped.
+    fn to_new(&self) -> Result<NewWorkflow, Response> {
+        let bad = |m: &str| fail(StatusCode::BAD_REQUEST, m.to_string());
+        let sort_order = match self.sort_order.trim() {
+            "" => 0,
+            n => n.parse().map_err(|_| bad("order is not a number"))?,
+        };
+        let match_algorithm = u8::try_from(self.match_algorithm)
+            .ok()
+            .filter(|v| *v <= MAX_WORKFLOW_MATCH_ALGORITHM)
+            .ok_or_else(|| bad("unknown matching algorithm"))?;
+        let mut actions = Vec::new();
+        for (verb, target) in [
+            (&self.action1_verb, &self.action1_target),
+            (&self.action2_verb, &self.action2_target),
+            (&self.action3_verb, &self.action3_target),
+        ] {
+            if target.is_empty() {
+                continue;
+            }
+            let action = WorkflowAction::parse(&format!("{verb}:{target}"))
+                .ok_or_else(|| bad("malformed action"))?;
+            actions.push(action);
+        }
+        let filter = self.filename_filter.trim();
+        Ok(NewWorkflow {
+            name: self.name.clone(),
+            enabled: self.enabled.is_some(),
+            sort_order,
+            filename_filter: (!filter.is_empty()).then(|| filter.to_string()),
+            match_algorithm,
+            match_pattern: self.match_pattern.clone(),
+            match_insensitive: self.case_insensitive.is_some(),
+            actions,
+        })
+    }
+}
+
+/// Create a workflow from the form.
+async fn workflow_create(
+    State(state): State<Arc<AppState>>,
+    Form(f): Form<WorkflowForm>,
+) -> Result<Redirect, Response> {
+    let new = f.to_new()?;
+    state
+        .store
+        .meta()
+        .add_workflow(&new, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to("/workflows"))
+}
+
+#[derive(serde::Deserialize)]
+struct WorkflowEnabledForm {
+    enabled: bool,
+    /// The creation time the page showed, so a reused id is not changed.
+    created: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkflowDeleteForm {
+    /// As [`WorkflowEnabledForm::created`].
+    created: i64,
+}
+
+/// Turn a workflow on or off; 404 for an unknown id.
+async fn workflow_enabled(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+    Form(f): Form<WorkflowEnabledForm>,
+) -> Result<Redirect, Response> {
+    let found = state
+        .store
+        .meta()
+        .set_workflow_enabled(id, f.created, f.enabled)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    if !found {
+        return Err(fail(StatusCode::NOT_FOUND, "no such workflow".to_string()));
+    }
+    state.replicate_metadata();
+    Ok(Redirect::to("/workflows"))
+}
+
+/// Delete a workflow; 404 for an unknown id.
+async fn workflow_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+    Form(f): Form<WorkflowDeleteForm>,
+) -> Result<Redirect, Response> {
+    let found = state
+        .store
+        .meta()
+        .delete_workflow(id, f.created)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    if !found {
+        return Err(fail(StatusCode::NOT_FOUND, "no such workflow".to_string()));
+    }
+    state.replicate_metadata();
+    Ok(Redirect::to("/workflows"))
 }
 
 /// The caller's share links (those it made, or every ownerless link without
@@ -6634,6 +6915,7 @@ mod tests {
                 "/definitions?kind=correspondent".to_string(),
                 "/definitions?kind=correspondent\"",
             ),
+            ("/workflows".to_string(), "/workflows\""),
         ] {
             let (status, _, body) = send(&h, get_req(&uri)).await;
             assert_eq!(status, StatusCode::OK, "{uri}");
@@ -6656,6 +6938,200 @@ mod tests {
         // The page listing all kinds marks no menu entry current.
         let (_, _, body) = send(&h, get_req("/definitions")).await;
         assert_eq!(body.matches(" aria-current=\"page\">").count(), 0);
+    }
+
+    /// The workflows page creates, lists, toggles and deletes a workflow;
+    /// unknown ids answer 404 and a bad form 400.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workflows_page_creates_toggles_and_deletes() {
+        let h = harness().await;
+        let meta = h.state.store.meta();
+        let tag = meta
+            .create_definition(MetaKind::Tag, "Rechnung", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let (status, _, empty) = send(&h, get_req("/workflows")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(empty.contains("Rechnung"), "the form offers the tag");
+        assert!(!empty.contains("Invoices"));
+
+        let body = format!(
+            "name=Invoices&sort_order=2&enabled=on&filename_filter=*.pdf&match_algorithm=1\
+             &match_pattern=rechnung&case_insensitive=on&action1_verb=assign&action1_target=tag%3A{tag}\
+             &action2_verb=assign&action2_target="
+        );
+        let (status, location, _) = send(&h, post_form("/workflows", &body)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location.as_deref(), Some("/workflows"));
+        let stored = meta.workflows().await.expect("list");
+        assert_eq!(stored.len(), 1);
+        let w = &stored[0];
+        assert_eq!(w.actions, vec![WorkflowAction::Assign(MetaKind::Tag, tag)]);
+        assert_eq!(w.filename_filter.as_deref(), Some("*.pdf"));
+        assert!(w.enabled && w.match_insensitive);
+        let (_, _, page) = send(&h, get_req("/workflows")).await;
+        assert!(page.contains("Invoices") && page.contains("<code>*.pdf</code>"));
+
+        for bad in [
+            "name=X&match_algorithm=6&action1_verb=assign&action1_target=tag%3A1".to_string(),
+            "name=X&sort_order=two&action1_verb=assign&action1_target=tag%3A1".to_string(),
+            format!("name=X&action1_verb=move&action1_target=tag%3A{tag}"),
+            "name=X".to_string(),
+        ] {
+            let (status, _, _) = send(&h, post_form("/workflows", &bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let id = w.workflow_id;
+        let created = w.created_ms;
+        assert!(page.contains(&format!("name=\"created\" value=\"{created}\"")));
+        // A form from before the id was given to another workflow changes
+        // nothing.
+        let stale = created + 1;
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/enabled"),
+                &format!("enabled=false&created={stale}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(meta.workflow(id).await.expect("get").expect("row").enabled);
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/enabled"),
+                &format!("enabled=false&created={created}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(!meta.workflow(id).await.expect("get").expect("row").enabled);
+        let (status, _, _) = send(
+            &h,
+            post_form("/workflows/99/enabled", "enabled=true&created=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/delete"),
+                &format!("created={stale}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/delete"),
+                &format!("created={created}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(meta.workflows().await.expect("list"), Vec::new());
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/workflows/{id}/delete"),
+                &format!("created={created}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// An upload runs the workflows whose filters match, in run order, with
+    /// `source = rule`: a later workflow removes what an earlier one assigned,
+    /// and a workflow whose filename filter fails does nothing.
+    /// Disable: drop the `run_workflows` call in `ingest_for_customer`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_runs_the_matching_workflows_in_order() {
+        use tesseract_paperless::archive_meta::NewWorkflow;
+        let h = harness().await;
+        let meta = h.state.store.meta();
+        let mut ids = Vec::new();
+        for name in ["Scan", "Temp", "Image"] {
+            ids.push(
+                meta.create_definition(MetaKind::Tag, name, 1)
+                    .await
+                    .expect("tag")
+                    .definition_id,
+            );
+        }
+        let (scan, temp, image) = (ids[0], ids[1], ids[2]);
+        let workflow =
+            |name: &str, order: i32, glob: &str, actions: Vec<WorkflowAction>| NewWorkflow {
+                name: name.into(),
+                enabled: true,
+                sort_order: order,
+                filename_filter: Some(glob.into()),
+                match_algorithm: 0,
+                match_pattern: String::new(),
+                match_insensitive: true,
+                actions,
+            };
+        // Added first but ordered last: removes what "tag scans" assigns.
+        meta.add_workflow(
+            &workflow(
+                "untag",
+                9,
+                "*.pgm",
+                vec![WorkflowAction::Remove(MetaKind::Tag, temp)],
+            ),
+            1,
+        )
+        .await
+        .expect("untag");
+        meta.add_workflow(
+            &workflow(
+                "tag scans",
+                0,
+                "scan*.PGM",
+                vec![
+                    WorkflowAction::Assign(MetaKind::Tag, scan),
+                    WorkflowAction::Assign(MetaKind::Tag, temp),
+                ],
+            ),
+            1,
+        )
+        .await
+        .expect("tag scans");
+        meta.add_workflow(
+            &workflow(
+                "images",
+                0,
+                "*.png",
+                vec![WorkflowAction::Assign(MetaKind::Tag, image)],
+            ),
+            1,
+        )
+        .await
+        .expect("images");
+
+        let outcome = ingest(
+            &h.state,
+            page_bytes(),
+            Some("scan 01.pgm".to_string()),
+            "image/x-portable-graymap",
+        )
+        .await
+        .expect("ingest");
+        let IngestOutcome::Stored { hash_hex: hash, .. } = outcome else {
+            panic!("a new page is stored");
+        };
+        let tags: Vec<(u32, Source)> = meta
+            .assignments_for(&hash)
+            .await
+            .expect("assignments")
+            .into_iter()
+            .filter(|a| a.kind == MetaKind::Tag)
+            .map(|a| (a.definition_id, a.source))
+            .collect();
+        assert_eq!(tags, vec![(scan, Source::Rule)]);
     }
 
     /// The pages every shell test below renders: one per template.

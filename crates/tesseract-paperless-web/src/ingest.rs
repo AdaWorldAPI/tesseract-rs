@@ -411,22 +411,31 @@ pub async fn ingest_for_customer(
     let display_name = filename.clone().unwrap_or_default();
     let st = state.clone();
     let hex_for_index = hex.clone();
-    tokio::task::spawn_blocking(move || {
+    // The index result is reported only after the rules and workflows below
+    // have run: the document is already committed, and a retry of the same
+    // file takes the duplicate path, so returning here would leave it without
+    // its rule assignments and workflow actions for good.
+    let indexed = tokio::task::spawn_blocking(move || {
         st.search
             .index_document(&hex_for_index, &display_name, &text_for_search)
     })
     .await
-    .map_err(|e| IngestError::Task(e.to_string()))?
-    .map_err(IngestError::Search)?;
+    .map_err(|e| IngestError::Task(e.to_string()))
+    .and_then(|r| r.map_err(IngestError::Search));
 
     // S-8 at ingest (spec R8): assign what the non-AUTO definitions' rules
     // match. The document is already archived, so a failure here is logged,
     // never turned into a failed upload.
     s8_assign(state, &hex, &text_for_s8).await;
 
+    // Workflows with the "document added" trigger run after S-8, so a
+    // workflow can override or remove what a matching rule assigned.
+    run_workflows(state, &hex, filename.as_deref(), &text_for_s8).await;
+
     // The metadata the rules may have assigned. A failure there never fails
     // the upload (`docs/RECOVERY.md` §4).
     state.replicate_metadata();
+    indexed?;
 
     Ok(IngestOutcome::Stored {
         hash_hex: hex,
@@ -776,6 +785,41 @@ async fn s8_assign(state: &AppState, hash_hex: &str, text: &str) {
             eprintln!(
                 "tesseract-paperless-web: S-8 could not assign {} {id} to {hash_hex}: {e}",
                 kind.as_str()
+            );
+        }
+    }
+}
+
+/// Run the "document added" workflows on a freshly archived document: every
+/// enabled workflow whose filters hold applies its actions, in run order.
+/// Assignments are written with `source = rule`. A failure is logged and never
+/// fails the upload.
+async fn run_workflows(state: &AppState, hash_hex: &str, filename: Option<&str>, text: &str) {
+    use tesseract_paperless::archive_meta::{workflow_actions, Source, WorkflowAction};
+    let meta = state.store.meta();
+    let workflows = match meta.workflows().await {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("tesseract-paperless-web: workflows skipped for {hash_hex}: {e}");
+            return;
+        }
+    };
+    let now = now_unix_ms();
+    for action in workflow_actions(&workflows, filename, text) {
+        let result = match action {
+            WorkflowAction::Assign(kind, id) => meta
+                .assign(hash_hex, kind, id, Source::Rule, now)
+                .await
+                .map_err(|e| e.to_string()),
+            WorkflowAction::Remove(kind, id) => meta
+                .unassign(hash_hex, kind, id)
+                .await
+                .map_err(|e| e.to_string()),
+        };
+        if let Err(e) = result {
+            eprintln!(
+                "tesseract-paperless-web: workflow action {} failed on {hash_hex}: {e}",
+                action.encode()
             );
         }
     }

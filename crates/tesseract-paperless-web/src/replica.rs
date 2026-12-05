@@ -21,6 +21,7 @@ use tesseract_paperless::archive_meta::{
     AssignmentRow, CustomFieldRow, DefinitionRow, DetailsRow, DocumentPathRow, FieldType,
     FieldValueRow, HistoryAction, HistoryRow, ImportRejections, MetaKind, MetaSnapshot, NoteRow,
     ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, StoragePathRow, TrashRow,
+    WorkflowAction, WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -245,6 +246,29 @@ pub struct SnapshotFile {
     /// existed, which then restores with none.
     #[serde(default)]
     share_links: Vec<ShareLinkJson>,
+    /// Every workflow. Absent in a snapshot written before workflows
+    /// existed, which then restores with none.
+    #[serde(default)]
+    workflows: Vec<WorkflowJson>,
+    /// The ids of deleted workflows, kept reserved. Absent in a snapshot
+    /// written before they were kept, which then restores with none.
+    #[serde(default)]
+    deleted_workflow_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkflowJson {
+    workflow_id: u32,
+    name: String,
+    enabled: bool,
+    sort_order: i32,
+    filename_filter: Option<String>,
+    match_algorithm: u8,
+    match_pattern: String,
+    match_insensitive: bool,
+    /// Each action as `assign:<kind>:<id>` or `remove:<kind>:<id>`.
+    actions: Vec<String>,
+    created_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +524,23 @@ impl SnapshotFile {
                     expires_ms: l.expires_ms,
                 })
                 .collect(),
+            workflows: s
+                .workflows
+                .iter()
+                .map(|w| WorkflowJson {
+                    workflow_id: w.workflow_id,
+                    name: w.name.clone(),
+                    enabled: w.enabled,
+                    sort_order: w.sort_order,
+                    filename_filter: w.filename_filter.clone(),
+                    match_algorithm: w.match_algorithm,
+                    match_pattern: w.match_pattern.clone(),
+                    match_insensitive: w.match_insensitive,
+                    actions: w.actions.iter().map(|a| a.encode()).collect(),
+                    created_ms: w.created_ms,
+                })
+                .collect(),
+            deleted_workflow_ids: s.deleted_workflow_ids.clone(),
         }
     }
 
@@ -677,6 +718,34 @@ impl SnapshotFile {
                     })
                 })
                 .collect::<Result<_, ReplicaError>>()?,
+            workflows: self
+                .workflows
+                .iter()
+                .map(|w| {
+                    let actions = w
+                        .actions
+                        .iter()
+                        .map(|a| {
+                            WorkflowAction::parse(a).ok_or_else(|| {
+                                ReplicaError::Invalid(format!("workflow action {a}"))
+                            })
+                        })
+                        .collect::<Result<_, ReplicaError>>()?;
+                    Ok(WorkflowRow {
+                        workflow_id: w.workflow_id,
+                        name: w.name.clone(),
+                        enabled: w.enabled,
+                        sort_order: w.sort_order,
+                        filename_filter: w.filename_filter.clone(),
+                        match_algorithm: w.match_algorithm,
+                        match_pattern: w.match_pattern.clone(),
+                        match_insensitive: w.match_insensitive,
+                        actions,
+                        created_ms: w.created_ms,
+                    })
+                })
+                .collect::<Result<_, ReplicaError>>()?,
+            deleted_workflow_ids: self.deleted_workflow_ids.clone(),
         })
     }
 }
@@ -2420,6 +2489,47 @@ mod tests {
         old.as_object_mut().expect("object").remove("trash");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").trash.is_empty());
+    }
+
+    /// Workflows travel through the S3 snapshot JSON, and a snapshot written
+    /// before workflows existed still loads, with none. Disable: drop
+    /// `workflows` from `from_snapshot` or `to_snapshot`, or the
+    /// `serde(default)`.
+    #[test]
+    fn workflows_survive_the_snapshot_json_and_old_snapshots_still_load() {
+        let snapshot = MetaSnapshot {
+            workflows: vec![WorkflowRow {
+                workflow_id: 3,
+                name: "Invoices".into(),
+                enabled: true,
+                sort_order: 2,
+                filename_filter: Some("*.pdf".into()),
+                match_algorithm: 1,
+                match_pattern: "rechnung".into(),
+                match_insensitive: true,
+                actions: vec![
+                    WorkflowAction::Assign(MetaKind::Tag, 4),
+                    WorkflowAction::Remove(MetaKind::Correspondent, 1),
+                ],
+                created_ms: 9,
+            }],
+            deleted_workflow_ids: vec![1, 2],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        let back = back.to_snapshot().expect("snapshot");
+        assert_eq!(back.workflows, snapshot.workflows);
+        assert_eq!(back.deleted_workflow_ids, snapshot.deleted_workflow_ids);
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        let obj = old.as_object_mut().expect("object");
+        obj.remove("workflows");
+        obj.remove("deleted_workflow_ids");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        let old = old.to_snapshot().expect("snapshot");
+        assert_eq!(old.workflows, Vec::new());
+        assert_eq!(old.deleted_workflow_ids, Vec::<u32>::new());
     }
 
     /// The hold's rejection list reads back what was written, and a line it

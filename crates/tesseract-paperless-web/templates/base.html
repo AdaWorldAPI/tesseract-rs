@@ -96,6 +96,7 @@
       {% endfor %}
       <a href="/tasks"{% if self.nav() == "tasks" %} aria-current="page"{% endif %}>{{ self.t("Tasks") }}</a>
       <a href="/share-links"{% if self.nav() == "share-links" %} aria-current="page"{% endif %}>{{ self.t("Share links") }}</a>
+      <a href="/workflows"{% if self.nav() == "workflows" %} aria-current="page"{% endif %}>{{ self.t("Workflows") }}</a>
       <a href="/definitions?kind=correspondent"{% if self.nav() == "correspondent" %} aria-current="page"{% endif %}>{{ self.t("Correspondents") }}</a>
       <a href="/definitions?kind=tag"{% if self.nav() == "tag" %} aria-current="page"{% endif %}>{{ self.t("Tags") }}</a>
       <a href="/definitions?kind=document_type"{% if self.nav() == "document_type" %} aria-current="page"{% endif %}>{{ self.t("Document types") }}</a>
@@ -119,6 +120,7 @@
         {% endfor %}
         <li><a href="/tasks"{% if self.nav() == "tasks" %} aria-current="page"{% endif %}>{{ self.t("Tasks") }}</a></li>
         <li><a href="/share-links"{% if self.nav() == "share-links" %} aria-current="page"{% endif %}>{{ self.t("Share links") }}</a></li>
+        <li><a href="/workflows"{% if self.nav() == "workflows" %} aria-current="page"{% endif %}>{{ self.t("Workflows") }}</a></li>
         <li><a href="/definitions?kind=correspondent"{% if self.nav() == "correspondent" %} aria-current="page"{% endif %}>{{ self.t("Correspondents") }}</a></li>
         <li><a href="/definitions?kind=tag"{% if self.nav() == "tag" %} aria-current="page"{% endif %}>{{ self.t("Tags") }}</a></li>
         <li><a href="/definitions?kind=document_type"{% if self.nav() == "document_type" %} aria-current="page"{% endif %}>{{ self.t("Document types") }}</a></li>
