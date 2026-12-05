@@ -511,8 +511,9 @@ impl MetaStore {
     /// [`Self::import`]). Upserts on the id, so importing twice changes
     /// nothing. A row is skipped when [`Self::add_workflow`] would refuse it:
     /// a bad name, filter, algorithm or action list, a name another workflow
-    /// already has, or an action whose definition is missing or retired
-    /// (definitions are imported first), or an id a deleted workflow here
+    /// already has, or an action whose definition is missing (definitions
+    /// are imported first; a retired one counts, since a workflow may outlive
+    /// the retirement of a definition it names), or an id a deleted workflow here
     /// held, since deleted ids are never reused. Kept rows keep their id and
     /// action order; the name and filename filter are stored trimmed.
     /// `deleted` are the snapshot's deleted ids: each one not already here
@@ -587,8 +588,7 @@ impl MetaStore {
             }
             let defined = w.actions.iter().all(|a| {
                 let (WorkflowAction::Assign(kind, id) | WorkflowAction::Remove(kind, id)) = *a;
-                defs.iter()
-                    .any(|d| d.kind == kind && d.definition_id == id && !d.retired)
+                defs.iter().any(|d| d.kind == kind && d.definition_id == id)
             });
             if !defined {
                 continue;
@@ -891,6 +891,51 @@ mod tests {
         s.import(&snap, &HashSet::new()).await.expect("import");
         assert_eq!(s.workflows().await.expect("list"), vec![new_row]);
         assert_eq!(s.workflow(old.workflow_id).await.expect("get"), None);
+    }
+
+    /// A workflow naming a definition retired after it was made survives
+    /// export and import whole; one naming a missing definition does not.
+    /// Disable: require live definitions on import too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_keeps_workflows_naming_retired_definitions() {
+        let (_a, src) = fresh().await;
+        let a = src
+            .create_definition(MetaKind::Tag, "A", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let b = src
+            .create_definition(MetaKind::Tag, "B", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let w = src
+            .add_workflow(
+                &new(
+                    "Swap",
+                    vec![
+                        WorkflowAction::Remove(MetaKind::Tag, a),
+                        WorkflowAction::Assign(MetaKind::Tag, b),
+                    ],
+                ),
+                2,
+            )
+            .await
+            .expect("add");
+        src.retire_definition(MetaKind::Tag, a)
+            .await
+            .expect("retire");
+        let mut snap = src.export().await.expect("export");
+        snap.workflows.push(WorkflowRow {
+            name: "Missing".into(),
+            ..row_of(
+                w.workflow_id + 1,
+                vec![WorkflowAction::Assign(MetaKind::Tag, 999)],
+            )
+        });
+        let (_b, dst) = fresh().await;
+        dst.import(&snap, &HashSet::new()).await.expect("import");
+        assert_eq!(dst.workflows().await.expect("list"), vec![w]);
     }
 
     /// A restore into a fresh archive keeps the deleted ids reserved: a
