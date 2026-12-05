@@ -333,6 +333,35 @@ fn workflows_batch(rows: &[&WorkflowRow], deleted: bool) -> Result<RecordBatch, 
     .map_err(|_| StoreError::Malformed("workflows batch assembly"))
 }
 
+/// Names, decided for a whole import before anything is written: a row
+/// clashes with a local workflow that stays (its id is not being replaced) or
+/// with an earlier accepted row. Dropping a row keeps its local workflow,
+/// whose name may clash with another row, so repeat until nothing changes.
+/// The outcome depends only on the snapshot and the workflows that stay, so
+/// importing twice decides the same.
+fn decide_names(local: &[WorkflowRow], accepted: &mut Vec<WorkflowRow>) {
+    loop {
+        let before = accepted.len();
+        let mut taken: Vec<String> = local
+            .iter()
+            .filter(|l| !accepted.iter().any(|a| a.workflow_id == l.workflow_id))
+            .map(|l| l.name.to_ascii_lowercase())
+            .collect();
+        accepted.retain(|a| {
+            let n = a.name.to_ascii_lowercase();
+            if taken.contains(&n) {
+                false
+            } else {
+                taken.push(n);
+                true
+            }
+        });
+        if accepted.len() == before {
+            break;
+        }
+    }
+}
+
 /// Every stored row with whether it is deleted, in run order.
 fn workflows_from_batches(batches: &[RecordBatch]) -> Result<Vec<(WorkflowRow, bool)>, StoreError> {
     let mut out = Vec::new();
@@ -626,32 +655,7 @@ impl MetaStore {
                 ..w.clone()
             });
         }
-        // Then names, decided for the whole batch before anything is written:
-        // a row clashes with a local workflow that stays (its id is not being
-        // replaced) or with an earlier accepted row. Dropping a row keeps its
-        // local workflow, whose name may clash with another row, so repeat
-        // until nothing changes. The outcome depends only on the snapshot and
-        // the workflows that stay, so importing twice decides the same.
-        loop {
-            let before = accepted.len();
-            let mut taken: Vec<String> = local
-                .iter()
-                .filter(|l| !accepted.iter().any(|a| a.workflow_id == l.workflow_id))
-                .map(|l| l.name.to_ascii_lowercase())
-                .collect();
-            accepted.retain(|a| {
-                let n = a.name.to_ascii_lowercase();
-                if taken.contains(&n) {
-                    false
-                } else {
-                    taken.push(n);
-                    true
-                }
-            });
-            if accepted.len() == before {
-                break;
-            }
-        }
+        decide_names(&local, &mut accepted);
         // One write for the whole batch: rows can trade names (1 takes 2's
         // name while 2 takes a new one), and writing them one at a time would
         // leave two workflows with one name between the writes, or for good
@@ -903,9 +907,13 @@ mod tests {
         let snap = src.export().await.expect("export");
         assert_eq!(snap.workflows.len(), 1);
         let (_b, dst) = fresh().await;
-        dst.import_held(&snap, &HashSet::new(), &Default::default())
-            .await
-            .expect("held");
+        dst.import_held(
+            &snap,
+            &HashSet::new(),
+            &crate::archive_meta::ImportRejections::default(),
+        )
+        .await
+        .expect("held");
         assert_eq!(dst.workflows().await.expect("list"), Vec::new());
         dst.import(&snap, &HashSet::new()).await.expect("import");
         assert_eq!(dst.workflows().await.expect("list"), snap.workflows);
