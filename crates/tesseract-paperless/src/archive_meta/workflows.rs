@@ -514,8 +514,10 @@ impl MetaStore {
     /// already has, or an action whose definition is missing (definitions
     /// are imported first; a retired one counts, since a workflow may outlive
     /// the retirement of a definition it names), or an id a deleted workflow here
-    /// held, since deleted ids are never reused. Kept rows keep their id and
-    /// action order; the name and filename filter are stored trimmed.
+    /// held, since deleted ids are never reused. Name clashes are decided for
+    /// the whole batch before anything is written, so a second import of the
+    /// same snapshot decides the same. Kept rows keep their id and action
+    /// order; the name and filename filter are stored trimmed.
     /// `deleted` are the snapshot's deleted ids: each one not already here
     /// is reserved as a deleted row, so a restored archive does not give it
     /// to a new workflow either.
@@ -559,12 +561,12 @@ impl MetaStore {
             .into_iter()
             .filter_map(|(w, deleted)| (!deleted).then_some(w))
             .collect();
-        let mut names: Vec<(u32, String)> = local
-            .iter()
-            .map(|w| (w.workflow_id, w.name.clone()))
-            .collect();
+        // Every check that does not depend on names, first.
+        let mut accepted: Vec<WorkflowRow> = Vec::new();
         for w in rows {
-            if deleted_ids.contains(&w.workflow_id) {
+            if deleted_ids.contains(&w.workflow_id)
+                || accepted.iter().any(|a| a.workflow_id == w.workflow_id)
+            {
                 continue;
             }
             let as_new = NewWorkflow {
@@ -580,12 +582,6 @@ impl MetaStore {
             let Ok(name) = check(&w.name, &as_new) else {
                 continue;
             };
-            if names
-                .iter()
-                .any(|(id, n)| *id != w.workflow_id && n.eq_ignore_ascii_case(&name))
-            {
-                continue;
-            }
             let defined = w.actions.iter().all(|a| {
                 let (WorkflowAction::Assign(kind, id) | WorkflowAction::Remove(kind, id)) = *a;
                 defs.iter().any(|d| d.kind == kind && d.definition_id == id)
@@ -593,17 +589,43 @@ impl MetaStore {
             if !defined {
                 continue;
             }
-            names.retain(|(id, _)| *id != w.workflow_id);
-            names.push((w.workflow_id, name.clone()));
-            let row = WorkflowRow {
+            accepted.push(WorkflowRow {
                 name,
                 filename_filter: w.filename_filter.as_ref().map(|f| f.trim().to_string()),
                 ..w.clone()
-            };
+            });
+        }
+        // Then names, decided for the whole batch before anything is written:
+        // a row clashes with a local workflow that stays (its id is not being
+        // replaced) or with an earlier accepted row. Dropping a row keeps its
+        // local workflow, whose name may clash with another row, so repeat
+        // until nothing changes. The outcome depends only on the snapshot and
+        // the workflows that stay, so importing twice decides the same.
+        loop {
+            let before = accepted.len();
+            let mut taken: Vec<String> = local
+                .iter()
+                .filter(|l| !accepted.iter().any(|a| a.workflow_id == l.workflow_id))
+                .map(|l| l.name.to_ascii_lowercase())
+                .collect();
+            accepted.retain(|a| {
+                let n = a.name.to_ascii_lowercase();
+                if taken.contains(&n) {
+                    false
+                } else {
+                    taken.push(n);
+                    true
+                }
+            });
+            if accepted.len() == before {
+                break;
+            }
+        }
+        for row in &accepted {
             upsert(
                 &self.workflows,
                 &[WORKFLOW_ID],
-                workflow_batch(&row, false)?,
+                workflow_batch(row, false)?,
                 workflows_schema(),
             )
             .await?;
@@ -978,6 +1000,56 @@ mod tests {
             dst.export().await.expect("export").deleted_workflow_ids,
             vec![old.workflow_id]
         );
+    }
+
+    /// Name clashes are decided before anything is written, so importing
+    /// twice gives the same result. Locally (1, Old) and (2, Taken); the
+    /// snapshot replaces both with (1, Taken) and (2, Free), which clash with
+    /// nothing that stays. Disable: decide each row against the names
+    /// written so far.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn importing_twice_decides_names_the_same() {
+        let (_d, s) = fresh().await;
+        let tag = s
+            .create_definition(MetaKind::Tag, "T", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let actions = vec![WorkflowAction::Assign(MetaKind::Tag, tag)];
+        let one = s
+            .add_workflow(&new("Old", actions.clone()), 2)
+            .await
+            .expect("add");
+        let two = s
+            .add_workflow(&new("Taken", actions.clone()), 3)
+            .await
+            .expect("add");
+        let mut snap = crate::archive_meta::MetaSnapshot {
+            definitions: s.definitions().await.expect("defs"),
+            ..Default::default()
+        };
+        snap.workflows.push(WorkflowRow {
+            name: "Taken".into(),
+            ..one.clone()
+        });
+        snap.workflows.push(WorkflowRow {
+            name: "Free".into(),
+            ..two.clone()
+        });
+        let names = |rows: Vec<WorkflowRow>| -> Vec<(u32, String)> {
+            rows.into_iter().map(|w| (w.workflow_id, w.name)).collect()
+        };
+        s.import(&snap, &HashSet::new()).await.expect("import");
+        let first = names(s.workflows().await.expect("list"));
+        assert_eq!(
+            first,
+            vec![
+                (one.workflow_id, "Taken".into()),
+                (two.workflow_id, "Free".into())
+            ]
+        );
+        s.import(&snap, &HashSet::new()).await.expect("again");
+        assert_eq!(names(s.workflows().await.expect("list")), first);
     }
 
     /// Import skips a workflow `add_workflow` would refuse, and the id after
