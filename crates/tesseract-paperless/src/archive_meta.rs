@@ -129,6 +129,12 @@ use lancedb::{Connection, Table};
 
 use crate::store::StoreError;
 
+mod fields;
+pub use fields::{
+    check_template, render_storage_path, CustomFieldRow, DocumentPathRow, FieldType, FieldValueRow,
+    PathContext, StoragePathRow, CUSTOM_FIELDS_TABLE, DOCUMENT_PATHS_TABLE, FIELD_VALUES_TABLE,
+    MAX_NAME_CHARS, MAX_TEMPLATE_CHARS, PATH_PLACEHOLDERS, STORAGE_PATHS_TABLE,
+};
 mod history;
 pub use history::{
     HistoryAction, HistoryEvent, HistoryRow, HISTORY_TABLE, MAX_HISTORY_DETAIL_CHARS,
@@ -425,6 +431,19 @@ fn hash_form_ok(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The storage paths and custom fields of a snapshot that an import did not
+/// write (invalid template, name taken, or another type under the id). A
+/// restore that holds documents keeps this list for its retries
+/// ([`MetaStore::import_held`]): the retry cannot tell from the store alone
+/// whether a local definition under such an id is the snapshot's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportRejections {
+    /// Rejected storage path ids.
+    pub storage_paths: Vec<u32>,
+    /// Rejected custom field ids.
+    pub custom_fields: Vec<u32>,
+}
+
 /// Every metadata row at one moment: what the S3 copy keeps and a restore
 /// writes back ([`MetaStore::export`], [`MetaStore::import`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -450,6 +469,15 @@ pub struct MetaSnapshot {
     /// Every document in the trash, sorted by hash. A snapshot taken before
     /// the trash existed has none.
     pub trash: Vec<TrashRow>,
+    /// Every storage path, retired ones included, by id. A snapshot taken
+    /// before storage paths existed has none.
+    pub storage_paths: Vec<StoragePathRow>,
+    /// Every document's storage path, by hash.
+    pub document_paths: Vec<DocumentPathRow>,
+    /// Every custom field, retired ones included, by id.
+    pub custom_fields: Vec<CustomFieldRow>,
+    /// Every custom field value, by hash then field.
+    pub field_values: Vec<FieldValueRow>,
     /// Every history row, by document then id. A snapshot taken before the
     /// history existed has none.
     pub history: Vec<HistoryRow>,
@@ -513,6 +541,18 @@ pub enum MetaError {
     /// A saved-view name or query [`MetaStore::add_saved_view`] refuses; the
     /// text names the problem.
     InvalidView(&'static str),
+    /// A storage path or custom field name already in use.
+    NameInUse(String),
+    /// A storage path or custom field name that is empty or too long.
+    InvalidField(&'static str),
+    /// A storage path template [`check_template`] refuses.
+    InvalidTemplate(&'static str),
+    /// A custom field value its type refuses.
+    InvalidValue(&'static str),
+    /// No such storage path, or it is retired and takes no new documents.
+    UnknownStoragePath(u32),
+    /// No such custom field, or it is retired and takes no new values.
+    UnknownField(u32),
     /// A share link [`MetaStore::add_share_link`] refuses; the text names the
     /// problem.
     InvalidShareLink(&'static str),
@@ -546,6 +586,12 @@ impl core::fmt::Display for MetaError {
             Self::InvalidDetails(what) => write!(f, "invalid {what}"),
             Self::InvalidNote(what) => write!(f, "invalid note: {what}"),
             Self::InvalidView(what) => write!(f, "invalid saved view: {what}"),
+            Self::NameInUse(name) => write!(f, "the name {name:?} is already in use"),
+            Self::InvalidField(what) | Self::InvalidTemplate(what) | Self::InvalidValue(what) => {
+                write!(f, "{what}")
+            }
+            Self::UnknownStoragePath(id) => write!(f, "no usable storage path with id {id}"),
+            Self::UnknownField(id) => write!(f, "no usable custom field with id {id}"),
             Self::InvalidShareLink(what) => write!(f, "invalid share link: {what}"),
             Self::InvalidWorkflow(what) => write!(f, "invalid workflow: {what}"),
         }
@@ -1048,6 +1094,10 @@ pub struct MetaStore {
     notes: Table,
     saved_views: Table,
     trash: Table,
+    storage_paths: Table,
+    document_paths: Table,
+    custom_fields: Table,
+    field_values: Table,
     history: Table,
     share_links: Table,
     workflows: Table,
@@ -1086,6 +1136,14 @@ impl MetaStore {
                 .await?;
         }
         let trash = open_or_create(db, TRASH_TABLE, trash_schema()).await?;
+        let storage_paths =
+            open_or_create(db, STORAGE_PATHS_TABLE, fields::storage_paths_schema()).await?;
+        let document_paths =
+            open_or_create(db, DOCUMENT_PATHS_TABLE, fields::document_paths_schema()).await?;
+        let custom_fields =
+            open_or_create(db, CUSTOM_FIELDS_TABLE, fields::custom_fields_schema()).await?;
+        let field_values =
+            open_or_create(db, FIELD_VALUES_TABLE, fields::field_values_schema()).await?;
         let history = open_or_create(db, HISTORY_TABLE, history::history_schema()).await?;
         let share_links =
             open_or_create(db, SHARE_LINKS_TABLE, share_links::share_links_schema()).await?;
@@ -1099,6 +1157,10 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            storage_paths,
+            document_paths,
+            custom_fields,
+            field_values,
             history,
             share_links,
             workflows,
@@ -2240,6 +2302,8 @@ impl MetaStore {
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
         self.trash.delete(&predicate).await?;
+        self.document_paths.delete(&predicate).await?;
+        self.field_values.delete(&predicate).await?;
         self.history.delete(&predicate).await?;
         self.share_links.delete(&predicate).await?;
         Ok(())
@@ -2323,6 +2387,9 @@ impl MetaStore {
             .map(|t| t.content_sha256_hex.as_str())
             .collect();
         delete_hashes(&self.trash, &dead_trash).await?;
+        // Storage path and custom field rows of documents that are gone, also
+        // uncounted.
+        self.reconcile_fields_locked(live_hashes).await?;
         // History of documents that are gone is swept too, uncounted like trash.
         let history_rows = self.all_history().await?;
         let dead_history: HashSet<&str> = history_rows
@@ -2371,6 +2438,10 @@ impl MetaStore {
         let deleted_workflow_ids = self.deleted_workflow_ids().await?;
         let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
         trash.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
+        let storage_paths = self.storage_paths().await?;
+        let document_paths = self.all_document_paths().await?;
+        let custom_fields = self.custom_fields().await?;
+        let field_values = self.all_field_values().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
@@ -2380,6 +2451,10 @@ impl MetaStore {
             notes,
             saved_views,
             trash,
+            storage_paths,
+            document_paths,
+            custom_fields,
+            field_values,
             history,
             share_links,
             workflows,
@@ -2389,8 +2464,13 @@ impl MetaStore {
 
     /// Write a snapshot back, keeping every definition id. Assignments and
     /// reviews whose document is not in `live_hashes` are dropped, as
-    /// [`Self::reconcile`] would drop them. Upserts, so importing the same
-    /// snapshot twice changes nothing.
+    /// [`Self::reconcile`] would drop them. Upserts, but importing the same
+    /// snapshot again can decide storage paths and fields differently: the
+    /// first import may have renamed the definition whose name made it reject
+    /// another. Only [`Self::import_resumed`] with the saved rejections (see
+    /// [`Self::plan_import_rejections`]) repeats the same result. Returns the
+    /// storage paths and fields that were not written; a restore that holds
+    /// documents passes them to [`Self::import_held`].
     ///
     /// # Errors
     /// [`StoreError::Db`] on a write failure.
@@ -2398,8 +2478,28 @@ impl MetaStore {
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-    ) -> Result<(), StoreError> {
-        self.import_inner(snapshot, live_hashes, true).await
+    ) -> Result<ImportRejections, StoreError> {
+        self.import_inner(snapshot, live_hashes, false, &ImportRejections::default())
+            .await
+    }
+
+    /// [`Self::import`] for a first restore that resumes after an
+    /// interruption: `earlier` is what the interrupted import rejected, and
+    /// those storage paths and fields stay rejected. The interrupted import
+    /// may have renamed definitions since, so deciding afresh could accept a
+    /// definition the first decision refused and overwrite a local one.
+    /// Returns `earlier` together with what this import rejected.
+    ///
+    /// # Errors
+    /// As [`Self::import`].
+    pub async fn import_resumed(
+        &self,
+        snapshot: &MetaSnapshot,
+        live_hashes: &HashSet<String>,
+        earlier: &ImportRejections,
+    ) -> Result<ImportRejections, StoreError> {
+        self.import_inner(snapshot, live_hashes, false, earlier)
+            .await
     }
 
     /// [`Self::import`] for a retry of held documents (a restore over a live
@@ -2407,6 +2507,9 @@ impl MetaStore {
     /// imported. They belong to no document, so the live-hash filter cannot
     /// keep a retry from writing them; the retry imports the old snapshot
     /// again, and one deleted locally since the first restore would come back.
+    /// `first` is what the first restore's [`Self::import`] rejected: those
+    /// storage paths and fields stay rejected, and their rows are not restored
+    /// onto a local definition that holds the id.
     ///
     /// # Errors
     /// As [`Self::import`].
@@ -2414,16 +2517,19 @@ impl MetaStore {
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-    ) -> Result<(), StoreError> {
-        self.import_inner(snapshot, live_hashes, false).await
+        first: &ImportRejections,
+    ) -> Result<ImportRejections, StoreError> {
+        self.import_inner(snapshot, live_hashes, true, first).await
     }
 
     async fn import_inner(
         &self,
         snapshot: &MetaSnapshot,
         live_hashes: &HashSet<String>,
-        saved_views: bool,
-    ) -> Result<(), StoreError> {
+        held: bool,
+        earlier: &ImportRejections,
+    ) -> Result<ImportRejections, StoreError> {
+        let saved_views = !held;
         let _write = self.writes.lock().await;
         for d in &snapshot.definitions {
             self.upsert_definition(d).await?;
@@ -2500,7 +2606,13 @@ impl MetaStore {
             .await?;
         self.import_share_links_locked(&snapshot.share_links, live_hashes)
             .await?;
-        self.import_trash_locked(&snapshot.trash, live_hashes).await
+        self.import_trash_locked(&snapshot.trash, live_hashes)
+            .await?;
+        // A held retry (no saved views) keeps the live storage path and field
+        // definitions: they belong to no document, and the old snapshot would
+        // undo local renames and retirements.
+        self.import_fields_locked(snapshot, live_hashes, held, earlier)
+            .await
     }
 }
 

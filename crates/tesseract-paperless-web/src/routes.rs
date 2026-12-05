@@ -20,9 +20,10 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, DefinitionRow, DetailsRow, HistoryAction, HistoryEvent, HistoryRow, MetaError,
-    MetaKind, NewWorkflow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, WorkflowAction,
-    MAX_TITLE_CHARS, MAX_WORKFLOW_MATCH_ALGORITHM,
+    render_storage_path, AssignmentRow, DefinitionRow, DetailsRow, FieldType, HistoryAction,
+    HistoryEvent, HistoryRow, MetaError, MetaKind, NewWorkflow, PathContext, SavedViewRow,
+    ShareFileVersion, ShareLinkRow, Source, WorkflowAction, MAX_TITLE_CHARS,
+    MAX_WORKFLOW_MATCH_ALGORITHM,
 };
 use tesseract_paperless::auto_match::{certification, expectation_percent, Cue};
 use tesseract_paperless::auto_model::{doc_content, index_tokenizer};
@@ -82,6 +83,7 @@ branded!(
     DefinitionsTemplate,
     DashboardTemplate,
     TrashTemplate,
+    AttributesTemplate,
     ViewsTemplate,
     TasksTemplate,
     ShareLinksTemplate,
@@ -121,6 +123,11 @@ impl DashboardTemplate {
 impl TrashTemplate {
     fn nav(&self) -> &'static str {
         "trash"
+    }
+}
+impl AttributesTemplate {
+    fn nav(&self) -> &'static str {
+        "attributes"
     }
 }
 impl ViewsTemplate {
@@ -184,6 +191,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/review", post(document_review))
         .route("/documents/:hash/customer", post(document_customer))
         .route("/documents/:hash/details", post(document_details))
+        .route("/documents/:hash/storage-path", post(document_storage_path))
+        .route("/documents/:hash/fields", post(document_fields))
+        .route("/attributes", get(attributes_page))
+        .route("/attributes/storage-paths", post(storage_path_create))
+        .route("/attributes/storage-paths/:id", post(storage_path_update))
+        .route(
+            "/attributes/storage-paths/:id/retire",
+            post(storage_path_retire),
+        )
+        .route("/attributes/custom-fields", post(custom_field_create))
+        .route("/attributes/custom-fields/:id", post(custom_field_rename))
+        .route(
+            "/attributes/custom-fields/:id/retire",
+            post(custom_field_retire),
+        )
         .route("/documents/:hash/notes", post(note_add))
         .route("/documents/:hash/notes/:id/delete", post(note_delete))
         .route("/documents/:hash/share", post(share_link_create))
@@ -1769,7 +1791,33 @@ struct DocumentDetailTemplate {
     /// order (paperless-ngx's previous / next).
     newer: Option<String>,
     older: Option<String>,
+    /// The storage paths that can be chosen (not retired), plus the current one.
+    storage_path_options: Vec<PathOption>,
+    /// The document's storage path filled in; empty without one.
+    rendered_path: String,
+    /// One entry per usable custom field, plus retired fields with a value.
+    custom_fields: Vec<FieldEntryView>,
     error: Option<String>,
+}
+
+/// One storage path in the document page's select.
+struct PathOption {
+    path_id: u32,
+    name: String,
+    /// The document's current storage path.
+    selected: bool,
+}
+
+/// One custom field on the document page.
+struct FieldEntryView {
+    field_id: u32,
+    name: String,
+    /// The stored type name, for the input hint.
+    data_type: &'static str,
+    /// The stored value; empty when not set.
+    value: String,
+    /// A retired field shows its value but takes no input.
+    retired: bool,
 }
 
 /// One history row, for display.
@@ -2055,6 +2103,9 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         share_links: Vec::new(),
         newer: None,
         older: None,
+        storage_path_options: Vec::new(),
+        rendered_path: String::new(),
+        custom_fields: Vec::new(),
         error: Some(error.into()),
     }
 }
@@ -2172,6 +2223,20 @@ async fn document_detail_page(
             ))
         }
     };
+    let (paths, path_id, custom_defs, values) = match (
+        meta.storage_paths().await,
+        meta.path_of(&hash).await,
+        meta.custom_fields().await,
+        meta.values_for(&hash).await,
+    ) {
+        (Ok(p), Ok(i), Ok(f), Ok(v)) => (p, i, f, v),
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            return render(&not_found_detail(
+                &hash,
+                format!("archive metadata read failed: {e}"),
+            ))
+        }
+    };
     let history: Vec<HistoryView> = match meta.history_for(&hash).await {
         Ok(rows) => rows.into_iter().map(HistoryView::of).collect(),
         Err(e) => {
@@ -2197,6 +2262,57 @@ async fn document_detail_page(
     // Every per-document metadata read is done: release the lock before the
     // archive-wide neighbour scan and the render, which need not hold it.
     drop(held);
+    let rendered_path = path_id
+        .and_then(|id| paths.iter().find(|p| p.path_id == id))
+        .map(|p| {
+            let name_of = |kind: MetaKind| -> Vec<String> {
+                assigns
+                    .iter()
+                    .filter(|a| a.kind == kind)
+                    .filter_map(|a| {
+                        defs.iter()
+                            .find(|d| d.kind == kind && d.definition_id == a.definition_id)
+                            .map(|d| d.name.clone())
+                    })
+                    .collect()
+            };
+            let ctx = PathContext {
+                correspondent: name_of(MetaKind::Correspondent).into_iter().next(),
+                document_type: name_of(MetaKind::DocumentType).into_iter().next(),
+                title: details.as_ref().and_then(|d| d.title.clone()),
+                created_day: details.as_ref().and_then(|d| d.created_day.clone()),
+                asn: details.as_ref().and_then(|d| d.asn),
+                original_name: row.filename.clone(),
+                tags: name_of(MetaKind::Tag),
+            };
+            render_storage_path(&p.template, &ctx)
+        })
+        .unwrap_or_default();
+    let storage_path_options = paths
+        .iter()
+        .filter(|p| !p.retired || Some(p.path_id) == path_id)
+        .map(|p| PathOption {
+            path_id: p.path_id,
+            name: p.name.clone(),
+            selected: Some(p.path_id) == path_id,
+        })
+        .collect();
+    let custom_fields = custom_defs
+        .iter()
+        .filter_map(|f| {
+            let value = values
+                .iter()
+                .find(|v| v.field_id == f.field_id)
+                .map(|v| v.value.clone());
+            (!f.retired || value.is_some()).then(|| FieldEntryView {
+                field_id: f.field_id,
+                name: f.name.clone(),
+                data_type: f.data_type.as_str(),
+                value: value.unwrap_or_default(),
+                retired: f.retired,
+            })
+        })
+        .collect();
     // Display only: without the neighbour scan the page renders without its
     // newer/older links.
     let (newer, older) = match visible_rows(state, scope).await {
@@ -2258,6 +2374,9 @@ async fn document_detail_page(
         share_links,
         newer,
         older,
+        storage_path_options,
+        rendered_path,
+        custom_fields,
         error: None,
     })
 }
@@ -3092,14 +3211,21 @@ fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
 
 fn meta_fail(e: &MetaError) -> Response {
     let status = match e {
-        MetaError::NameTaken { .. } | MetaError::AsnTaken { .. } => StatusCode::CONFLICT,
-        MetaError::UnknownDefinition { .. } => StatusCode::NOT_FOUND,
+        MetaError::NameTaken { .. } | MetaError::AsnTaken { .. } | MetaError::NameInUse(_) => {
+            StatusCode::CONFLICT
+        }
+        MetaError::UnknownDefinition { .. }
+        | MetaError::UnknownStoragePath(_)
+        | MetaError::UnknownField(_) => StatusCode::NOT_FOUND,
         MetaError::InvalidCustomer
         | MetaError::InvalidDetails(_)
         | MetaError::InvalidNote(_)
         | MetaError::InvalidView(_)
         | MetaError::InvalidShareLink(_)
-        | MetaError::InvalidWorkflow(_) => StatusCode::BAD_REQUEST,
+        | MetaError::InvalidWorkflow(_)
+        | MetaError::InvalidField(_)
+        | MetaError::InvalidTemplate(_)
+        | MetaError::InvalidValue(_) => StatusCode::BAD_REQUEST,
         MetaError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     fail(status, e.to_string())
@@ -3609,6 +3735,336 @@ async fn document_details(
     .await;
     state.replicate_metadata();
     Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+// ---- storage paths and custom fields ------------------------------------------
+
+#[derive(serde::Deserialize)]
+struct StoragePathForm {
+    /// The path id; empty clears the document's storage path.
+    #[serde(default)]
+    path_id: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+/// Choose a document's storage path, or clear it.
+async fn document_storage_path(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+    Form(f): Form<StoragePathForm>,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
+    let path_id = match f.path_id.trim() {
+        "" => None,
+        id => Some(
+            id.parse::<u32>()
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "not a storage path id"))?,
+        ),
+    };
+    // The page offers a retired path only as the current choice; saving it
+    // unchanged writes nothing (the store refuses new assignments to it).
+    let current = state
+        .store
+        .meta()
+        .path_of(&hash)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    if path_id.is_some() && path_id == current {
+        return Ok(back_to_document(&hash, f.from.as_deref()));
+    }
+    state
+        .store
+        .meta()
+        .set_document_path(std::slice::from_ref(&hash), path_id, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(back_to_document(&hash, f.from.as_deref()))
+}
+
+/// Set a document's custom field values: one `field_<id>` per field; a blank
+/// value clears. Every value is checked before any is written, so one bad
+/// value changes nothing.
+async fn document_fields(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Redirect, Response> {
+    let _held = lock_visible(
+        &state,
+        &scope_of(&state, caller.as_ref()),
+        &hash,
+        Lifecycle::Live,
+    )
+    .await?;
+    let mut from = None;
+    let mut wanted: Vec<(u32, String)> = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(&body) {
+        if k == "from" {
+            from = Some(v.into_owned());
+        } else if let Some(id) = k.strip_prefix("field_") {
+            let id = id
+                .parse::<u32>()
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "not a custom field id"))?;
+            wanted.push((id, v.into_owned()));
+        }
+    }
+    let meta = state.store.meta();
+    let fields = meta.custom_fields().await.map_err(|e| store_fail(&e))?;
+    for (id, value) in &wanted {
+        let Some(field) = fields.iter().find(|f| f.field_id == *id && !f.retired) else {
+            return Err(meta_fail(&MetaError::UnknownField(*id)));
+        };
+        if !value.trim().is_empty() {
+            field
+                .data_type
+                .normalize(value)
+                .map_err(|why| fail(StatusCode::BAD_REQUEST, format!("{}: {why}", field.name)))?;
+        }
+    }
+    // Checked again and written under one lock, so a field retired since the
+    // check above fails the whole form instead of saving part of it.
+    let batch: Vec<(u32, Option<&str>)> = wanted
+        .iter()
+        .map(|(id, value)| (*id, Some(value.as_str())))
+        .collect();
+    meta.set_field_values(&hash, &batch, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(back_to_document(&hash, from.as_deref()))
+}
+
+/// One storage path on the attributes page.
+struct StoragePathView {
+    path_id: u32,
+    name: String,
+    template: String,
+    retired: bool,
+    /// How many documents use it.
+    documents: usize,
+}
+
+/// One field type in the create form's select.
+struct TypeOption {
+    /// The stored name, also the translation key.
+    name: &'static str,
+}
+
+/// One custom field on the attributes page.
+struct CustomFieldView {
+    field_id: u32,
+    name: String,
+    data_type: &'static str,
+    retired: bool,
+    /// How many documents have a value for it.
+    documents: usize,
+}
+
+#[derive(Template)]
+#[template(path = "attributes.html")]
+struct AttributesTemplate {
+    paths: Vec<StoragePathView>,
+    fields: Vec<CustomFieldView>,
+    /// Every field type, for the create form.
+    types: Vec<TypeOption>,
+    /// The placeholders a template may use, for the help text.
+    placeholders: String,
+    error: Option<String>,
+}
+
+/// `/attributes`: storage paths and custom fields (paperless-ngx's Document
+/// attributes, the two sections that are not definitions). The document
+/// counts cover only documents the caller may see.
+async fn attributes_page(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+) -> Html<String> {
+    let scope = scope_of(&state, caller.as_ref());
+    let (visible, visible_error): (HashSet<String>, Option<String>) =
+        match visible_rows(&state, &scope).await {
+            Ok(rows) => (
+                rows.into_iter().map(|r| r.content_sha256_hex).collect(),
+                None,
+            ),
+            // Counts would read 0, which is not the same as no documents, so
+            // the page says the read failed.
+            Err(e) => (HashSet::new(), Some(format!("archive read failed: {e}"))),
+        };
+    let meta = state.store.meta();
+    let read = async {
+        Ok::<_, tesseract_paperless::store::StoreError>((
+            meta.storage_paths().await?,
+            meta.all_document_paths().await?,
+            meta.custom_fields().await?,
+            meta.all_field_values().await?,
+        ))
+    };
+    let (paths, doc_paths, fields, values, error) = match read.await {
+        Ok((p, d, f, v)) => (p, d, f, v, visible_error),
+        Err(e) => (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(format!("archive read failed: {e}")),
+        ),
+    };
+    render(&AttributesTemplate {
+        paths: paths
+            .into_iter()
+            .map(|p| StoragePathView {
+                documents: doc_paths
+                    .iter()
+                    .filter(|d| d.path_id == p.path_id && visible.contains(&d.content_sha256_hex))
+                    .count(),
+                path_id: p.path_id,
+                name: p.name,
+                template: p.template,
+                retired: p.retired,
+            })
+            .collect(),
+        fields: fields
+            .into_iter()
+            .map(|f| CustomFieldView {
+                documents: values
+                    .iter()
+                    .filter(|v| v.field_id == f.field_id && visible.contains(&v.content_sha256_hex))
+                    .count(),
+                field_id: f.field_id,
+                name: f.name,
+                data_type: f.data_type.as_str(),
+                retired: f.retired,
+            })
+            .collect(),
+        types: FieldType::ALL
+            .iter()
+            .map(|t| TypeOption { name: t.as_str() })
+            .collect(),
+        placeholders: tesseract_paperless::archive_meta::PATH_PLACEHOLDERS
+            .iter()
+            .map(|p| format!("{{{p}}}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        error,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct StoragePathDefForm {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    template: String,
+}
+
+async fn storage_path_create(
+    State(state): State<Arc<AppState>>,
+    Form(f): Form<StoragePathDefForm>,
+) -> Result<Redirect, Response> {
+    state
+        .store
+        .meta()
+        .create_storage_path(&f.name, &f.template, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to("/attributes"))
+}
+
+async fn storage_path_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+    Form(f): Form<StoragePathDefForm>,
+) -> Result<Redirect, Response> {
+    state
+        .store
+        .meta()
+        .update_storage_path(id, &f.name, &f.template)
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to("/attributes"))
+}
+
+async fn storage_path_retire(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+) -> Result<Redirect, Response> {
+    state
+        .store
+        .meta()
+        .retire_storage_path(id)
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to("/attributes"))
+}
+
+#[derive(serde::Deserialize)]
+struct CustomFieldDefForm {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    data_type: String,
+}
+
+async fn custom_field_create(
+    State(state): State<Arc<AppState>>,
+    Form(f): Form<CustomFieldDefForm>,
+) -> Result<Redirect, Response> {
+    let ty = FieldType::parse(&f.data_type).ok_or_else(|| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            format!("unknown field type {:?}", f.data_type),
+        )
+    })?;
+    state
+        .store
+        .meta()
+        .create_custom_field(&f.name, ty, now_unix_ms())
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to("/attributes"))
+}
+
+async fn custom_field_rename(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+    Form(f): Form<CustomFieldDefForm>,
+) -> Result<Redirect, Response> {
+    state
+        .store
+        .meta()
+        .rename_custom_field(id, &f.name)
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to("/attributes"))
+}
+
+async fn custom_field_retire(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+) -> Result<Redirect, Response> {
+    state
+        .store
+        .meta()
+        .retire_custom_field(id)
+        .await
+        .map_err(|e| meta_fail(&e))?;
+    state.replicate_metadata();
+    Ok(Redirect::to("/attributes"))
 }
 
 #[derive(serde::Deserialize)]
@@ -10881,6 +11337,193 @@ mod tests {
         ] {
             assert_eq!(download_mime(other), "application/octet-stream", "{other}");
         }
+    }
+
+    // ---- storage paths and custom fields ------------------------------------
+
+    /// A storage path made on `/attributes` can be chosen on a document, and the
+    /// document page shows the path filled in from the document's details.
+    /// Disable: drop the `set_document_path` call in `document_storage_path`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_storage_path_is_created_chosen_and_rendered() {
+        let h = harness().await;
+        let hash = seed(&h, b"path doc").await;
+        let (status, loc, _) = send(
+            &h,
+            post_form(
+                "/attributes/storage-paths",
+                "name=Jahresordner&template=%7Bcreated_year%7D%2F%7Btitle%7D",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/attributes"));
+        let meta = h.state.store.meta();
+        let path = meta.storage_paths().await.expect("paths")[0].clone();
+        meta.set_details(&hash, Some("Stromrechnung"), Some("2025-03-04"), None, 1)
+            .await
+            .expect("details");
+
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &format!("/documents/{hash}/storage-path"),
+                &format!("path_id={}", path.path_id),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(meta.path_of(&hash).await.expect("path"), Some(path.path_id));
+        let (_, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert!(page.contains("<code>2025/Stromrechnung</code>"), "{page}");
+
+        // A blank choice clears it.
+        send(
+            &h,
+            post_form(&format!("/documents/{hash}/storage-path"), "path_id="),
+        )
+        .await;
+        assert_eq!(meta.path_of(&hash).await.expect("path"), None);
+    }
+
+    /// A template with an unknown placeholder is refused and nothing is stored.
+    /// Disable: skip `check_template` in `create_storage_path`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_template_is_refused() {
+        let h = harness().await;
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                "/attributes/storage-paths",
+                "name=Kaputt&template=%7Bno_such_thing%7D",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(h
+            .state
+            .store
+            .meta()
+            .storage_paths()
+            .await
+            .expect("paths")
+            .is_empty());
+    }
+
+    /// Field values are checked against the field type, all before any is
+    /// written: one bad value in the form stores none of them.
+    /// Disable: write each value as it is checked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn custom_field_values_are_checked_before_any_is_written() {
+        let h = harness().await;
+        let hash = seed(&h, b"fields doc").await;
+        for body in [
+            "name=Betrag&data_type=monetary",
+            "name=Faellig&data_type=date",
+        ] {
+            let (status, _, _) = send(&h, post_form("/attributes/custom-fields", body)).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        }
+        let meta = h.state.store.meta();
+        let fields = meta.custom_fields().await.expect("fields");
+        let id = |name: &str| fields.iter().find(|f| f.name == name).expect(name).field_id;
+        let (amount, due) = (id("Betrag"), id("Faellig"));
+        let uri = format!("/documents/{hash}/fields");
+
+        // The amount is valid, the date is not: nothing is written.
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &uri,
+                &format!("field_{amount}=12%2C50&field_{due}=31.02.2025"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(meta.values_for(&hash).await.expect("values").is_empty());
+
+        let (status, _, _) = send(
+            &h,
+            post_form(
+                &uri,
+                &format!("field_{amount}=12%2C50&field_{due}=2025-03-31"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let mut values: Vec<(u32, String)> = meta
+            .values_for(&hash)
+            .await
+            .expect("values")
+            .into_iter()
+            .map(|v| (v.field_id, v.value))
+            .collect();
+        values.sort();
+        assert_eq!(
+            values,
+            vec![
+                (amount, "EUR12.50".to_string()),
+                (due, "2025-03-31".to_string())
+            ]
+        );
+
+        // An unknown field id is a 404.
+        let (status, _, _) = send(&h, post_form(&uri, "field_999=x")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A scoped caller cannot set a storage path or field values on another
+    /// customer's document; it gets the same 404 as for a missing hash.
+    /// Disable: drop `lock_visible` from `document_fields`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_path_and_fields_respect_customer_scope() {
+        let h = harness_with(Some(POLICY)).await;
+        let (_, k02, _) = three_customers(&h).await;
+        let meta = h.state.store.meta();
+        let path = meta
+            .create_storage_path("P", "{title}", 1)
+            .await
+            .expect("path");
+        let field = meta
+            .create_custom_field("F", FieldType::Text, 1)
+            .await
+            .expect("field");
+        for req in [
+            post_form(
+                &format!("/documents/{k02}/storage-path"),
+                &format!("path_id={}", path.path_id),
+            ),
+            post_form(
+                &format!("/documents/{k02}/fields"),
+                &format!("field_{}=x", field.field_id),
+            ),
+        ] {
+            let (status, _, _) = send(&h, as_role(req, "paperless.k01")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(meta.path_of(&k02).await.expect("path"), None);
+        assert!(meta.values_for(&k02).await.expect("values").is_empty());
+    }
+
+    /// The attributes page counts only documents the caller may see.
+    /// Disable: drop the `visible.contains` filter in `attributes_page`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_attributes_page_counts_only_visible_documents() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, _) = three_customers(&h).await;
+        let meta = h.state.store.meta();
+        let path = meta
+            .create_storage_path("Ablage", "{title}", 1)
+            .await
+            .expect("path");
+        meta.set_document_path(&[k01.clone(), k02.clone()], Some(path.path_id), 1)
+            .await
+            .expect("assign");
+        let (_, _, body) = send(&h, as_role(get_req("/attributes"), "paperless.k01")).await;
+        assert!(body.contains("Ablage"), "{body}");
+        assert!(body.contains("1 Dokument<"), "{body}");
+        let (_, _, body) = send(&h, as_role(get_req("/attributes"), "paperless.admin")).await;
+        assert!(body.contains("2 Dokumente<"), "{body}");
     }
 
     // ---- saved views management ---------------------------------------------
