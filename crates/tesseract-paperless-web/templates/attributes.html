@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}{{ self.t("Storage paths and fields") }} — {{ self.brand().name }}{% endblock %}
+{% block style %}
+  .def { border-top: 1px solid var(--brand-border); padding: .75rem 0; }
+  .def.retired { opacity: .6; }
+  .badge {
+    font-size: .75rem; border: 1px solid var(--brand-border);
+    border-radius: 999px; padding: 0 .5rem; margin-left: .4rem;
+    color: var(--brand-muted);
+  }
+  .badge.warn { color: #d97706; border-color: #d97706; }
+  .forms { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-top: .5rem; }
+  form.inline { display: inline-flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: 0; }
+  input[type=text], select {
+    padding: .35rem .5rem; border-radius: var(--brand-radius-sm);
+    border: 1px solid var(--brand-border);
+    background: var(--brand-card-bg); color: var(--brand-fg); font-size: .9rem;
+  }
+  input.template { min-width: 22rem; font-family: monospace; }
+  button {
+    padding: .35rem .8rem; font-weight: 600; border: 0; border-radius: var(--brand-radius-sm); cursor: pointer;
+    background: var(--brand-accent); color: var(--brand-on-accent);
+  }
+  button.secondary { background: transparent; color: inherit; border: 1px solid var(--brand-border); }
+  button.danger { background: #ef4444; color: #fff; }
+  .error { color: #ef4444; }
+{% endblock %}
+{% block content %}
+  <h1>{{ self.t("Storage paths and fields") }}</h1>
+  {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
+
+  <div class="card">
+    <h2>{{ self.t("Storage paths") }}</h2>
+    <p class="muted">{{ self.t("A storage path is a template for where a document is filed. Placeholders:") }} <code>{{ placeholders }}</code></p>
+    {% if paths.is_empty() %}<p class="none">{{ self.t("None yet.") }}</p>{% endif %}
+    {% for p in paths %}
+    <div class="def{% if p.retired %} retired{% endif %}">
+      <div>
+        <strong>{{ p.name }}</strong>
+        <span class="badge">{{ p.documents }} {% if p.documents == 1 %}{{ self.t("document") }}{% else %}{{ self.t("documents") }}{% endif %}</span>
+        {% if p.retired %}<span class="badge warn">{{ self.t("retired") }}</span>{% endif %}
+      </div>
+      <div class="muted"><code>{{ p.template }}</code></div>
+      {% if !p.retired %}
+      <div class="forms">
+        <form class="inline" action="/attributes/storage-paths/{{ p.path_id }}" method="post">
+          <input type="text" name="name" value="{{ p.name }}" aria-label="{{ self.t("Name") }}" required>
+          <input type="text" class="template" name="template" value="{{ p.template }}" aria-label="{{ self.t("Template") }}" required>
+          <button type="submit" class="secondary">{{ self.t("Save") }}</button>
+        </form>
+        <form class="inline" action="/attributes/storage-paths/{{ p.path_id }}/retire" method="post">
+          <button type="submit" class="danger">{{ self.t("Retire") }}</button>
+        </form>
+      </div>
+      {% endif %}
+    </div>
+    {% endfor %}
+    <h3>{{ self.t("New storage path") }}</h3>
+    <form class="inline" action="/attributes/storage-paths" method="post">
+      <input type="text" name="name" placeholder="{{ self.t("Name") }}" aria-label="{{ self.t("Name") }}" required>
+      <input type="text" class="template" name="template" placeholder="{correspondent}/{created_year}/{title}" aria-label="{{ self.t("Template") }}" required>
+      <button type="submit">{{ self.t("Create") }}</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>{{ self.t("Custom fields") }}</h2>
+    {% if fields.is_empty() %}<p class="none">{{ self.t("None yet.") }}</p>{% endif %}
+    {% for f in fields %}
+    <div class="def{% if f.retired %} retired{% endif %}">
+      <div>
+        <strong>{{ f.name }}</strong>
+        <span class="badge">{{ self.t(f.data_type) }}</span>
+        <span class="badge">{{ f.documents }} {% if f.documents == 1 %}{{ self.t("document") }}{% else %}{{ self.t("documents") }}{% endif %}</span>
+        {% if f.retired %}<span class="badge warn">{{ self.t("retired") }}</span>{% endif %}
+      </div>
+      {% if !f.retired %}
+      <div class="forms">
+        <form class="inline" action="/attributes/custom-fields/{{ f.field_id }}" method="post">
+          <input type="text" name="name" value="{{ f.name }}" aria-label="{{ self.t("Name") }}" required>
+          <button type="submit" class="secondary">{{ self.t("Rename") }}</button>
+        </form>
+        <form class="inline" action="/attributes/custom-fields/{{ f.field_id }}/retire" method="post">
+          <button type="submit" class="danger">{{ self.t("Retire") }}</button>
+        </form>
+      </div>
+      {% endif %}
+    </div>
+    {% endfor %}
+    <h3>{{ self.t("New custom field") }}</h3>
+    <form class="inline" action="/attributes/custom-fields" method="post">
+      <input type="text" name="name" placeholder="{{ self.t("Name") }}" aria-label="{{ self.t("Name") }}" required>
+      <select name="data_type" aria-label="{{ self.t("Type") }}">
+        {% for ty in types %}<option value="{{ ty.name }}">{{ self.t(ty.name) }}</option>{% endfor %}
+      </select>
+      <button type="submit">{{ self.t("Create") }}</button>
+    </form>
+  </div>
+{% endblock %}
