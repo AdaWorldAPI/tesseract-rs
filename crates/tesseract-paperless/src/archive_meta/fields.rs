@@ -383,10 +383,13 @@ fn url_has_host(s: &str) -> bool {
         // accepted here; the rarer short, octal and hex forms are refused
         // rather than guessed at.
         let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
-        let numeric = !last.is_empty()
-            && (last.bytes().all(|b| b.is_ascii_digit())
-                || last.starts_with("0x")
-                || last.starts_with("0X"));
+        // A `0x` label is numeric only when the rest is hex digits (or
+        // nothing); `0xproxy` is an ordinary name.
+        let hex = last
+            .strip_prefix("0x")
+            .or_else(|| last.strip_prefix("0X"))
+            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_hexdigit()));
+        let numeric = !last.is_empty() && (last.bytes().all(|b| b.is_ascii_digit()) || hex);
         let ok = ok && (!numeric || host.parse::<std::net::Ipv4Addr>().is_ok());
         (ok, port)
     };
@@ -721,11 +724,16 @@ fn decide_paths(
     let mut ok: HashSet<u32> = HashSet::new();
     let mut names: HashSet<String> = HashSet::new();
     let mut rejected: Vec<u32> = Vec::new();
+    let twice = repeated(snapshot.storage_paths.iter().map(|p| p.path_id));
     for p in &snapshot.storage_paths {
         if ok.contains(&p.path_id) {
             continue;
         }
-        if check_template(&p.template).is_err() || earlier.storage_paths.contains(&p.path_id) {
+        let template = p.template.trim();
+        if twice.contains(&p.path_id)
+            || check_template(template).is_err()
+            || earlier.storage_paths.contains(&p.path_id)
+        {
             rejected.push(p.path_id);
             continue;
         }
@@ -756,6 +764,7 @@ fn decide_paths(
         ok.insert(p.path_id);
         write.push(StoragePathRow {
             name: name.to_string(),
+            template: template.to_string(),
             ..p.clone()
         });
     }
@@ -778,6 +787,20 @@ struct FieldPlan {
     rejected: Vec<u32>,
 }
 
+/// The ids that occur more than once. A snapshot holding two definitions
+/// under one id is ambiguous: which one wins would depend on what an earlier,
+/// interrupted import already wrote, so both are rejected.
+fn repeated(ids: impl Iterator<Item = u32>) -> HashSet<u32> {
+    let mut seen = HashSet::new();
+    let mut twice = HashSet::new();
+    for id in ids {
+        if !seen.insert(id) {
+            twice.insert(id);
+        }
+    }
+    twice
+}
+
 /// Decide each snapshot custom field against `local`, writing nothing. A
 /// field whose local definition under the same id has another type is
 /// rejected, values included: a value the local type happens to accept still
@@ -792,11 +815,12 @@ fn decide_fields(
     let mut types: std::collections::HashMap<u32, FieldType> = std::collections::HashMap::new();
     let mut names: HashSet<String> = HashSet::new();
     let mut rejected: Vec<u32> = Vec::new();
+    let twice = repeated(snapshot.custom_fields.iter().map(|f| f.field_id));
     for f in &snapshot.custom_fields {
         if types.contains_key(&f.field_id) {
             continue;
         }
-        if earlier.custom_fields.contains(&f.field_id) {
+        if twice.contains(&f.field_id) || earlier.custom_fields.contains(&f.field_id) {
             rejected.push(f.field_id);
             continue;
         }
@@ -1154,8 +1178,9 @@ impl MetaStore {
     /// it.
     ///
     /// # Errors
-    /// As [`Self::set_field_value`], for the first value that fails; nothing
-    /// is written then.
+    /// As [`Self::set_field_value`], for the first value that fails;
+    /// [`MetaError::InvalidValue`] when one field appears twice. Nothing is
+    /// written then.
     pub async fn set_field_values(
         &self,
         hash: &str,
@@ -1166,6 +1191,11 @@ impl MetaStore {
         let fields = self.custom_fields().await?;
         let mut rows = Vec::new();
         let mut clear = Vec::new();
+        if !repeated(values.iter().map(|&(id, _)| id)).is_empty() {
+            return Err(MetaError::InvalidValue(
+                "a field appears twice in one change",
+            ));
+        }
         for &(field_id, value) in values {
             let Some(field) = fields.iter().find(|f| f.field_id == field_id && !f.retired) else {
                 return Err(MetaError::UnknownField(field_id));
@@ -1737,6 +1767,8 @@ mod tests {
             "https://256.1.1.1/",
             "https://example.123/",
             "https://0x7f.1/",
+            "https://0x/",
+            "https://a.0xff/",
         ] {
             assert!(FieldType::Url.normalize(bad).is_err(), "{bad}");
         }
@@ -1750,6 +1782,8 @@ mod tests {
             "https://[2001:db8::1]/",
             "https://127.0.0.1:8080/",
             "https://123.example.org/",
+            "https://0xproxy/",
+            "https://a.0Xg/",
         ] {
             assert_eq!(FieldType::Url.normalize(good).as_deref(), Ok(good));
         }
@@ -2215,5 +2249,108 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["Notiz".to_string()]);
         assert_eq!(s.storage_paths().await.expect("paths"), vec![a]);
+    }
+
+    /// A batch naming one field twice is refused and writes nothing; a
+    /// single clear still works. Disable: drop the repeated-id check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_naming_a_field_twice_is_refused() {
+        let (_d, s) = fresh().await;
+        let f = s
+            .create_custom_field("Notiz", FieldType::Text, 1)
+            .await
+            .expect("field");
+        let a = h('a');
+        s.set_field_value(&a, f.field_id, Some("old"), 2)
+            .await
+            .expect("set");
+        assert!(matches!(
+            s.set_field_values(&a, &[(f.field_id, Some("new")), (f.field_id, None)], 3)
+                .await,
+            Err(MetaError::InvalidValue(_))
+        ));
+        let values: Vec<String> = s
+            .values_for(&a)
+            .await
+            .expect("values")
+            .into_iter()
+            .map(|v| v.value)
+            .collect();
+        assert_eq!(values, vec!["old".to_string()]);
+        s.set_field_values(&a, &[(f.field_id, None)], 4)
+            .await
+            .expect("clear");
+        assert_eq!(s.values_for(&a).await.expect("values"), Vec::new());
+    }
+
+    /// A snapshot template is checked as an edited one is: trimmed, so a
+    /// blank one is refused and " {title} " is stored as "{title}".
+    /// Disable: check and store the raw template.
+    #[tokio::test]
+    async fn snapshot_templates_are_trimmed_before_the_check() {
+        let (_d, s) = fresh().await;
+        let mut snap = MetaSnapshot::default();
+        let row = |id: u32, name: &str, template: &str| StoragePathRow {
+            path_id: id,
+            name: name.into(),
+            template: template.into(),
+            retired: false,
+            created_ms: 1,
+        };
+        snap.storage_paths.push(row(0, "Blank", "   "));
+        snap.storage_paths.push(row(1, "Padded", " {title} "));
+        let r = s.import(&snap, &HashSet::new()).await.expect("import");
+        assert_eq!(r.storage_paths, vec![0]);
+        assert_eq!(
+            s.storage_paths().await.expect("paths"),
+            vec![row(1, "Padded", "{title}")]
+        );
+    }
+
+    /// Two snapshot definitions under one id are both refused, so the result
+    /// cannot depend on what an interrupted import wrote first; the resumed
+    /// import decides the same. Disable: keep the first row for an id.
+    #[tokio::test]
+    async fn a_snapshot_id_given_twice_is_refused() {
+        let (_d, s) = fresh().await;
+        let path = |id: u32, name: &str| StoragePathRow {
+            path_id: id,
+            name: name.into(),
+            template: "{title}".into(),
+            retired: false,
+            created_ms: 1,
+        };
+        let field = |id: u32, name: &str| CustomFieldRow {
+            field_id: id,
+            name: name.into(),
+            data_type: FieldType::Text,
+            retired: false,
+            created_ms: 1,
+        };
+        let mut snap = MetaSnapshot::default();
+        snap.storage_paths
+            .extend([path(0, "Review"), path(0, "Inbox"), path(1, "Archive")]);
+        snap.custom_fields
+            .extend([field(0, "Notiz"), field(0, "Datum"), field(1, "Betrag")]);
+        let r = s.import(&snap, &HashSet::new()).await.expect("import");
+        assert_eq!(r.storage_paths, vec![0]);
+        assert_eq!(r.custom_fields, vec![0]);
+        assert_eq!(
+            s.storage_paths().await.expect("paths"),
+            vec![path(1, "Archive")]
+        );
+        assert_eq!(
+            s.custom_fields().await.expect("fields"),
+            vec![field(1, "Betrag")]
+        );
+        let again = s
+            .import_resumed(&snap, &HashSet::new(), &r)
+            .await
+            .expect("resume");
+        assert_eq!(again, r);
+        assert_eq!(
+            s.storage_paths().await.expect("paths"),
+            vec![path(1, "Archive")]
+        );
     }
 }
