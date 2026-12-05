@@ -277,26 +277,57 @@ pub(super) fn workflows_schema() -> SchemaRef {
 }
 
 fn workflow_batch(w: &WorkflowRow, deleted: bool) -> Result<RecordBatch, StoreError> {
-    let actions = w
-        .actions
+    workflows_batch(&[w], deleted)
+}
+
+/// Several workflows in one batch, so one `upsert` writes them in one commit.
+fn workflows_batch(rows: &[&WorkflowRow], deleted: bool) -> Result<RecordBatch, StoreError> {
+    let actions: Vec<String> = rows
         .iter()
-        .map(|a| a.encode())
-        .collect::<Vec<_>>()
-        .join(";");
+        .map(|w| {
+            w.actions
+                .iter()
+                .map(|a| a.encode())
+                .collect::<Vec<_>>()
+                .join(";")
+        })
+        .collect();
     RecordBatch::try_new(
         workflows_schema(),
         vec![
-            Arc::new(UInt32Array::from(vec![w.workflow_id])),
-            Arc::new(StringArray::from(vec![w.name.as_str()])),
-            Arc::new(BooleanArray::from(vec![w.enabled])),
-            Arc::new(Int32Array::from(vec![w.sort_order])),
-            Arc::new(StringArray::from(vec![w.filename_filter.as_deref()])),
-            Arc::new(UInt8Array::from(vec![w.match_algorithm])),
-            Arc::new(StringArray::from(vec![w.match_pattern.as_str()])),
-            Arc::new(BooleanArray::from(vec![w.match_insensitive])),
-            Arc::new(StringArray::from(vec![actions.as_str()])),
-            Arc::new(Int64Array::from(vec![w.created_ms])),
-            Arc::new(BooleanArray::from(vec![deleted])),
+            Arc::new(UInt32Array::from_iter_values(
+                rows.iter().map(|w| w.workflow_id),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|w| w.name.as_str()),
+            )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|w| w.enabled).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                rows.iter().map(|w| w.sort_order),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|w| w.filename_filter.as_deref())
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt8Array::from_iter_values(
+                rows.iter().map(|w| w.match_algorithm),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|w| w.match_pattern.as_str()),
+            )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|w| w.match_insensitive).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                actions.iter().map(String::as_str),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter().map(|w| w.created_ms),
+            )),
+            Arc::new(BooleanArray::from(vec![deleted; rows.len()])),
         ],
     )
     .map_err(|_| StoreError::Malformed("workflows batch assembly"))
@@ -621,11 +652,16 @@ impl MetaStore {
                 break;
             }
         }
-        for row in &accepted {
+        // One write for the whole batch: rows can trade names (1 takes 2's
+        // name while 2 takes a new one), and writing them one at a time would
+        // leave two workflows with one name between the writes, or for good
+        // if a later write failed.
+        if !accepted.is_empty() {
+            let refs: Vec<&WorkflowRow> = accepted.iter().collect();
             upsert(
                 &self.workflows,
                 &[WORKFLOW_ID],
-                workflow_batch(row, false)?,
+                workflows_batch(&refs, false)?,
                 workflows_schema(),
             )
             .await?;
@@ -1050,6 +1086,55 @@ mod tests {
         );
         s.import(&snap, &HashSet::new()).await.expect("again");
         assert_eq!(names(s.workflows().await.expect("list")), first);
+    }
+
+    /// Workflows that trade names in an import are written in one commit,
+    /// so no version of the table holds two workflows with one name.
+    /// Disable: upsert the accepted rows one at a time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_swap_is_written_in_one_commit() {
+        let (_d, s) = fresh().await;
+        let tag = s
+            .create_definition(MetaKind::Tag, "T", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let actions = vec![WorkflowAction::Assign(MetaKind::Tag, tag)];
+        let one = s
+            .add_workflow(&new("A", actions.clone()), 2)
+            .await
+            .expect("add");
+        let two = s
+            .add_workflow(&new("B", actions.clone()), 3)
+            .await
+            .expect("add");
+        let mut snap = crate::archive_meta::MetaSnapshot {
+            definitions: s.definitions().await.expect("defs"),
+            ..Default::default()
+        };
+        snap.workflows.push(WorkflowRow {
+            name: "B".into(),
+            ..one.clone()
+        });
+        snap.workflows.push(WorkflowRow {
+            name: "A".into(),
+            ..two.clone()
+        });
+        let before = s.workflows.version().await.expect("version");
+        s.import(&snap, &HashSet::new()).await.expect("import");
+        let after = s.workflows.version().await.expect("version");
+        assert_eq!(after - before, 1, "one commit for the whole batch");
+        let names: Vec<(u32, String)> = s
+            .workflows()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|w| (w.workflow_id, w.name))
+            .collect();
+        assert_eq!(
+            names,
+            vec![(one.workflow_id, "B".into()), (two.workflow_id, "A".into())]
+        );
     }
 
     /// Import skips a workflow `add_workflow` would refuse, and the id after
