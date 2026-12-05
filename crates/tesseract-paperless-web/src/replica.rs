@@ -208,6 +208,10 @@ pub struct SnapshotFile {
     /// existed, which then restores with none.
     #[serde(default)]
     workflows: Vec<WorkflowJson>,
+    /// The ids of deleted workflows, kept reserved. Absent in a snapshot
+    /// written before they were kept, which then restores with none.
+    #[serde(default)]
+    deleted_workflow_ids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +424,7 @@ impl SnapshotFile {
                     created_ms: w.created_ms,
                 })
                 .collect(),
+            deleted_workflow_ids: s.deleted_workflow_ids.clone(),
         }
     }
 
@@ -579,6 +584,7 @@ impl SnapshotFile {
                     })
                 })
                 .collect::<Result<_, ReplicaError>>()?,
+            deleted_workflow_ids: self.deleted_workflow_ids.clone(),
         })
     }
 }
@@ -2265,18 +2271,22 @@ mod tests {
                 ],
                 created_ms: 9,
             }],
+            deleted_workflow_ids: vec![1, 2],
             ..MetaSnapshot::default()
         };
         let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
         let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
-        assert_eq!(
-            back.to_snapshot().expect("snapshot").workflows,
-            snapshot.workflows
-        );
+        let back = back.to_snapshot().expect("snapshot");
+        assert_eq!(back.workflows, snapshot.workflows);
+        assert_eq!(back.deleted_workflow_ids, snapshot.deleted_workflow_ids);
 
         let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
-        old.as_object_mut().expect("object").remove("workflows");
+        let obj = old.as_object_mut().expect("object");
+        obj.remove("workflows");
+        obj.remove("deleted_workflow_ids");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
-        assert_eq!(old.to_snapshot().expect("snapshot").workflows, Vec::new());
+        let old = old.to_snapshot().expect("snapshot");
+        assert_eq!(old.workflows, Vec::new());
+        assert_eq!(old.deleted_workflow_ids, Vec::<u32>::new());
     }
 }

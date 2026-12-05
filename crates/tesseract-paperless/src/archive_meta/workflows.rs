@@ -494,6 +494,19 @@ impl MetaStore {
         Ok(true)
     }
 
+    /// The ids of deleted workflows, ascending (for [`Self::export`]).
+    ///
+    /// # Errors
+    /// [`StoreError::Db`] on a read failure.
+    pub(super) async fn deleted_workflow_ids(&self) -> Result<Vec<u32>, StoreError> {
+        let mut ids: Vec<u32> = workflows_from_batches(&collect(&self.workflows, None).await?)?
+            .into_iter()
+            .filter_map(|(w, deleted)| deleted.then_some(w.workflow_id))
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
     /// Write workflow rows back, under the caller's write lock (part of
     /// [`Self::import`]). Upserts on the id, so importing twice changes
     /// nothing. A row is skipped when [`Self::add_workflow`] would refuse it:
@@ -502,16 +515,45 @@ impl MetaStore {
     /// (definitions are imported first), or an id a deleted workflow here
     /// held, since deleted ids are never reused. Kept rows keep their id and
     /// action order; the name and filename filter are stored trimmed.
+    /// `deleted` are the snapshot's deleted ids: each one not already here
+    /// is reserved as a deleted row, so a restored archive does not give it
+    /// to a new workflow either.
     pub(super) async fn import_workflows_locked(
         &self,
         rows: &[WorkflowRow],
+        deleted: &[u32],
     ) -> Result<(), StoreError> {
         let defs = self.definitions().await?;
         let all = workflows_from_batches(&collect(&self.workflows, None).await?)?;
-        let deleted_ids: Vec<u32> = all
+        let mut deleted_ids: Vec<u32> = all
             .iter()
             .filter_map(|(w, deleted)| deleted.then_some(w.workflow_id))
             .collect();
+        for &id in deleted {
+            if all.iter().any(|(w, _)| w.workflow_id == id) {
+                continue;
+            }
+            let reserved = WorkflowRow {
+                workflow_id: id,
+                name: String::new(),
+                enabled: false,
+                sort_order: 0,
+                filename_filter: None,
+                match_algorithm: 0,
+                match_pattern: String::new(),
+                match_insensitive: false,
+                actions: Vec::new(),
+                created_ms: 0,
+            };
+            upsert(
+                &self.workflows,
+                &[WORKFLOW_ID],
+                workflow_batch(&reserved, true)?,
+                workflows_schema(),
+            )
+            .await?;
+            deleted_ids.push(id);
+        }
         let local: Vec<WorkflowRow> = all
             .into_iter()
             .filter_map(|(w, deleted)| (!deleted).then_some(w))
@@ -849,6 +891,46 @@ mod tests {
         s.import(&snap, &HashSet::new()).await.expect("import");
         assert_eq!(s.workflows().await.expect("list"), vec![new_row]);
         assert_eq!(s.workflow(old.workflow_id).await.expect("get"), None);
+    }
+
+    /// A restore into a fresh archive keeps the deleted ids reserved: a
+    /// workflow created there at the deleted one's millisecond gets a new id,
+    /// and both stale actions reach nothing. Disable: leave
+    /// `deleted_workflow_ids` out of the export, or do not write them back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restore_keeps_deleted_ids_reserved() {
+        let (_a, src) = fresh().await;
+        let tag = src
+            .create_definition(MetaKind::Tag, "T", 1)
+            .await
+            .expect("tag")
+            .definition_id;
+        let w = new("W", vec![WorkflowAction::Assign(MetaKind::Tag, tag)]);
+        let old = src.add_workflow(&w, 5).await.expect("add");
+        assert!(src
+            .delete_workflow(old.workflow_id, old.created_ms)
+            .await
+            .expect("delete"));
+        let snap = src.export().await.expect("export");
+        assert_eq!(snap.deleted_workflow_ids, vec![old.workflow_id]);
+
+        let (_b, dst) = fresh().await;
+        dst.import(&snap, &HashSet::new()).await.expect("import");
+        let new_row = dst.add_workflow(&w, 5).await.expect("add");
+        assert_ne!(new_row.workflow_id, old.workflow_id);
+        assert!(!dst
+            .set_workflow_enabled(old.workflow_id, old.created_ms, false)
+            .await
+            .expect("stale toggle"));
+        assert!(!dst
+            .delete_workflow(old.workflow_id, old.created_ms)
+            .await
+            .expect("stale delete"));
+        assert_eq!(dst.workflows().await.expect("list"), vec![new_row]);
+        assert_eq!(
+            dst.export().await.expect("export").deleted_workflow_ids,
+            vec![old.workflow_id]
+        );
     }
 
     /// Import skips a workflow `add_workflow` would refuse, and the id after

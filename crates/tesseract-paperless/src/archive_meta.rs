@@ -459,6 +459,9 @@ pub struct MetaSnapshot {
     /// Every workflow, in run order. A snapshot taken before workflows
     /// existed has none.
     pub workflows: Vec<WorkflowRow>,
+    /// The ids of deleted workflows, ascending. They are never given to a
+    /// new workflow, and a restore keeps them reserved.
+    pub deleted_workflow_ids: Vec<u32>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -2365,6 +2368,7 @@ impl MetaStore {
         let history = self.all_history().await?;
         let share_links = self.all_share_links().await?;
         let workflows = self.workflows().await?;
+        let deleted_workflow_ids = self.deleted_workflow_ids().await?;
         let mut trash: Vec<TrashRow> = self.trashed().await?.into_values().collect();
         trash.sort_by(|a, b| a.content_sha256_hex.cmp(&b.content_sha256_hex));
         Ok(MetaSnapshot {
@@ -2379,6 +2383,7 @@ impl MetaStore {
             history,
             share_links,
             workflows,
+            deleted_workflow_ids,
         })
     }
 
@@ -2488,7 +2493,8 @@ impl MetaStore {
         if saved_views {
             self.import_saved_views_locked(&snapshot.saved_views)
                 .await?;
-            self.import_workflows_locked(&snapshot.workflows).await?;
+            self.import_workflows_locked(&snapshot.workflows, &snapshot.deleted_workflow_ids)
+                .await?;
         }
         self.import_history_locked(&snapshot.history, live_hashes)
             .await?;
