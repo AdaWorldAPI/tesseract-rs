@@ -1,7 +1,7 @@
 From e9f0d68fdcc6af5231658ce66f7b92eecb73137c Mon Sep 17 00:00:00 2001
 From: agent <agent@example.com>
 Date: Mon, 7 Dec 2026 08:58:34 +0800
-Subject: [PATCH] Add exact correction-history read-back
+Subject: [PATCH 1/2] Add exact correction-history read-back
 
 ---
  crates/tesseract-paperless/src/consistency.rs | 334 +++++++++++++++++-
@@ -201,7 +201,9 @@ index 7a6c1b9..9dccc6b 100644
 +                                if pool.set_edge(slot, observation.belief).is_err() {
 +                                    continue;
 +                                }
-+                                let Ok(belief) = pool.edge(slot) else { continue };
++                                let Ok(belief) = pool.edge(slot) else {
++                                    continue;
++                                };
 +                                offers.push((observation.endorsed, slot.index, Some(belief)));
 +                                read_back.push(CorrectionReadBack {
 +                                    observation_id: observation.observation_id,
@@ -401,5 +403,84 @@ index 7a6c1b9..9dccc6b 100644
      #[test]
      fn recover_gives_each_correction_of_a_page_its_own_lanes() {
          let Some((vocab_dir, bible_vocab, codebook, codes)) = data_paths() else {
+-- 
+2.39.5
+
+
+From 95005ddd046380f4bcd537015c0ee1f6956b9abc Mon Sep 17 00:00:00 2001
+From: agent <agent@example.com>
+Date: Mon, 7 Dec 2026 09:29:29 +0800
+Subject: [PATCH 2/2] Address OCR history rescue review findings
+
+---
+ crates/tesseract-paperless/src/consistency.rs | 47 +++++++++++++++----
+ 1 file changed, 39 insertions(+), 8 deletions(-)
+
+diff --git a/crates/tesseract-paperless/src/consistency.rs b/crates/tesseract-paperless/src/consistency.rs
+index 9dccc6b..5c97220 100644
+--- a/crates/tesseract-paperless/src/consistency.rs
++++ b/crates/tesseract-paperless/src/consistency.rs
+@@ -307,15 +307,21 @@ impl CorrectionHistory {
+         else {
+             return false;
+         };
+-        let endorsed = correction.lanes.1 == Some(landed);
+-        if !endorsed && correction.lanes.0 != landed {
+-            return false;
+-        }
+-        let Some(mut belief) = (if endorsed {
+-            correction.beliefs.1
++        let current = if correction.lanes.1 == Some(landed) {
++            Some((true, correction.beliefs.1))
++        } else if correction.lanes.0 == landed {
++            Some((false, correction.beliefs.0))
+         } else {
+-            correction.beliefs.0
+-        }) else {
++            None
++        };
++        let selected = current.or_else(|| {
++            correction
++                .history
++                .iter()
++                .find(|h| h.lane == landed)
++                .map(|h| (h.endorsed, Some(h.belief)))
++        });
++        let Some((endorsed, Some(mut belief))) = selected else {
+             return false;
+         };
+         belief.set_w_slot(0);
+@@ -1795,6 +1801,31 @@ mod tests {
+     }
+ 
+     #[test]
++    fn history_records_a_landed_historical_belief_without_w() {
++        let mut c = correction((0, 0, 1, 1), Some("Grass"), (5, Some(6)), Some(9));
++        let mut belief = GraphEngine::similarity_belief(0.8, 3);
++        belief.set_w_slot(9);
++        c.history.push(CorrectionReadBack {
++            observation_id: "document-1/token-3".into(),
++            generation: 0,
++            endorsed: true,
++            belief,
++            lane: 9,
++        });
++        let mut history = CorrectionHistory::default();
++        assert!(history.record("document-2/token-7", &c));
++        assert!(!history.record("document-2/token-7", &c));
++        assert_eq!(history.len(), 1);
++        let saved = &history.observations[0];
++        assert!(saved.endorsed);
++        assert_eq!(saved.candidate, "grass");
++        assert_eq!(saved.belief.w_slot(), 0);
++        assert_eq!(saved.belief.frequency_u8(), belief.frequency_u8());
++        assert_eq!(saved.belief.confidence_u8(), belief.confidence_u8());
++    }
++
++    #[test]
++    #[ignore = "requires the sibling lance-graph vocabulary and DEEPNSM_V2_CAM96_DIR assets"]
+     fn exact_history_has_positive_negative_disable_and_temporal_readback_effects() {
+         let Some((vocab_dir, bible_vocab, codebook, codes)) = data_paths() else {
+             eprintln!("exact history readback: skipping — real cam96 data assets not present");
 -- 
 2.39.5
