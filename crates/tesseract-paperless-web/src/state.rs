@@ -87,6 +87,9 @@ pub struct AppState {
     /// policy is configured and every admitted caller sees every document.
     /// Set by `main` after [`Self::load`], from the environment.
     pub policy: Option<crate::customers::CustomerPolicy>,
+    /// Days a document stays in the trash before it is deleted for good
+    /// (`PAPERLESS_EMPTY_TRASH_DELAY`); `0` keeps it until deleted by hand.
+    pub empty_trash_days: u32,
 }
 
 /// Where the AUTO model stands.
@@ -342,6 +345,7 @@ impl AppState {
             tasks: crate::tasks::TaskBoard::default(),
             auto: std::sync::RwLock::new(AutoSlot::Pending),
             policy: None,
+            empty_trash_days: crate::routes::DEFAULT_EMPTY_TRASH_DAYS,
         })
     }
 

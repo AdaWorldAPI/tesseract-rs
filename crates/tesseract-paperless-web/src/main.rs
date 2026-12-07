@@ -107,6 +107,16 @@ async fn main() {
         ),
     }
 
+    let empty_trash_days = match routes::empty_trash_days(
+        std::env::var("PAPERLESS_EMPTY_TRASH_DELAY").ok().as_deref(),
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+
     let model_dir =
         PathBuf::from(std::env::var("MODEL_DIR").unwrap_or_else(|_| "corpus/model".to_string()));
     // Local filesystem path (Railway: a mounted volume) or any URI
@@ -197,6 +207,7 @@ async fn main() {
     {
         Ok(mut s) => {
             s.policy = policy;
+            s.empty_trash_days = empty_trash_days;
             Arc::new(s)
         }
         Err(e) => {
@@ -227,6 +238,26 @@ async fn main() {
             loop {
                 every.tick().await;
                 st.replicate_now().await;
+            }
+        });
+    }
+
+    // Empty the trash of documents older than the delay: once at start, then
+    // every hour. A delay of 0 keeps the trash until it is emptied by hand.
+    if state.empty_trash_days > 0 {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+            loop {
+                every.tick().await;
+                let n = routes::purge_trash(st.clone(), ingest::now_unix_ms(), st.empty_trash_days)
+                    .await;
+                if n > 0 {
+                    eprintln!(
+                        "trash: deleted {n} document(s) older than {} days",
+                        st.empty_trash_days
+                    );
+                }
             }
         });
     }
