@@ -9066,6 +9066,10 @@ mod tests {
             body.contains("2 Dokumente"),
             "the source itself is not a hit: {body}"
         );
+        assert!(
+            body.contains(&format!("name=\"back\" value=\"more_like={source}\"")),
+            "the list's links keep more_like: {body}"
+        );
 
         let other = format!("/documents?more_like={hidden}");
         let (_, _, body) = send(&h, as_role(get_req(&other), "paperless.k01")).await;
