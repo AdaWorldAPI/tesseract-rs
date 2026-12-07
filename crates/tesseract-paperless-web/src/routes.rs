@@ -11028,7 +11028,8 @@ mod tests {
     /// not the archive's: `b` sits between `a` and `c` by title, while by
     /// archive order (newest first) it is the newest with `a` after it. The
     /// links keep the list and the back link returns to it.
-    /// Disable: ignore `dq.list` in `document_detail_page` (always archive order).
+    /// Disable: ignore `dq.list` in `document_detail_page` (always archive
+    /// order).
     #[tokio::test(flavor = "multi_thread")]
     async fn neighbours_follow_the_list_the_document_was_opened_from() {
         let h = harness().await;
@@ -11061,7 +11062,8 @@ mod tests {
 
     /// A list that no longer holds the document (here: a filter nothing
     /// matches) falls back to the archive order and its labels.
-    /// Disable: return `(None, None, None)` when the list does not hold it.
+    /// Disable: keep the list, with no neighbours, when it does not hold the
+    /// document.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_list_without_the_document_falls_back_to_archive_order() {
         let h = harness().await;
