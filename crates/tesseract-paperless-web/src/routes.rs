@@ -3168,6 +3168,70 @@ async fn trash_empty(
     Redirect::to("/trash").into_response()
 }
 
+/// Days a trashed document is kept before [`purge_trash`] deletes it, when
+/// `PAPERLESS_EMPTY_TRASH_DELAY` is unset: paperless-ngx's `EMPTY_TRASH_DELAY`
+/// default.
+pub const DEFAULT_EMPTY_TRASH_DAYS: u32 = 30;
+
+/// One day in milliseconds.
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// `PAPERLESS_EMPTY_TRASH_DELAY`: whole days, `0` to keep the trash until it
+/// is emptied by hand. Unset or blank is [`DEFAULT_EMPTY_TRASH_DAYS`].
+///
+/// # Errors
+/// A value that is not a whole number of days.
+pub fn empty_trash_days(var: Option<&str>) -> Result<u32, String> {
+    match var.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(DEFAULT_EMPTY_TRASH_DAYS),
+        Some(v) => v.parse().map_err(|_| {
+            format!("PAPERLESS_EMPTY_TRASH_DELAY must be a whole number of days, got {v:?}")
+        }),
+    }
+}
+
+/// When a document moved to the trash at `trashed_ms` is deleted for good, or
+/// `None` when the trash is never emptied automatically.
+fn purge_at(trashed_ms: i64, days: u32) -> Option<i64> {
+    (days > 0).then(|| trashed_ms.saturating_add(i64::from(days).saturating_mul(DAY_MS)))
+}
+
+/// Delete for good every document that has been in the trash for `days` or
+/// longer at `now_ms`, through the same sequence as a manual delete, each under
+/// its own lock. `days == 0` deletes nothing. A document restored since the
+/// trash was read is skipped. Returns how many were deleted.
+pub(crate) async fn purge_trash(state: Arc<AppState>, now_ms: i64, days: u32) -> usize {
+    let trashed = match state.store.meta().trashed().await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("trash: read failed, nothing deleted: {e}");
+            return 0;
+        }
+    };
+    let mut due: Vec<String> = trashed
+        .into_values()
+        .filter(|t| purge_at(t.trashed_ms, days).is_some_and(|at| at <= now_ms))
+        .map(|t| t.content_sha256_hex)
+        .collect();
+    due.sort();
+    let mut deleted = 0;
+    for hash in due {
+        let task = tokio::spawn(delete_document_and_original(
+            state.clone(),
+            hash,
+            Scope::All,
+            Lifecycle::Trashed,
+        ));
+        match task.await {
+            Ok(Ok(())) => deleted += 1,
+            // Restored (or deleted by hand) since the trash was read.
+            Ok(Err(_)) => {}
+            Err(e) => eprintln!("trash: delete task failed: {e}"),
+        }
+    }
+    deleted
+}
+
 /// Every document in the trash the scope may see, newest trashed first.
 async fn trashed_rows(
     state: &AppState,
@@ -3194,6 +3258,9 @@ struct TrashItem {
     trashed: String,
     /// Who moved it there, or an em dash.
     trashed_by: String,
+    /// When it is deleted for good, formatted; empty when the trash is not
+    /// emptied automatically.
+    purge_on: String,
 }
 
 #[derive(Template)]
@@ -3201,6 +3268,8 @@ struct TrashItem {
 struct TrashTemplate {
     items: Vec<TrashItem>,
     error: Option<String>,
+    /// [`AppState::empty_trash_days`]; `0` when the trash is kept.
+    empty_after_days: u32,
 }
 
 /// The trash page: the caller's trashed documents with restore, permanent
@@ -3225,6 +3294,9 @@ async fn trash_page(
                 let t = trash.get(&r.content_sha256_hex);
                 TrashItem {
                     trashed: t.map_or_else(String::new, |t| format_unix_ms(t.trashed_ms)),
+                    purge_on: t
+                        .and_then(|t| purge_at(t.trashed_ms, state.empty_trash_days))
+                        .map_or_else(String::new, format_unix_ms),
                     trashed_by: t
                         .and_then(|t| t.trashed_by.clone())
                         .unwrap_or_else(|| "\u{2014}".to_string()),
@@ -3236,10 +3308,15 @@ async fn trash_page(
         Ok::<_, tesseract_paperless::store::StoreError>(items)
     };
     match read.await {
-        Ok(items) => render(&TrashTemplate { items, error: None }),
+        Ok(items) => render(&TrashTemplate {
+            items,
+            error: None,
+            empty_after_days: state.empty_trash_days,
+        }),
         Err(e) => render(&TrashTemplate {
             items: Vec::new(),
             error: Some(format!("archive read failed: {e}")),
+            empty_after_days: state.empty_trash_days,
         }),
     }
 }
@@ -11028,6 +11105,82 @@ mod tests {
         assert!(h.state.store.get(&hash).await.expect("get").is_none());
         assert!(!h.state.blobs.contains(&key));
         assert!(h.state.store.meta().trashed().await.expect("t").is_empty());
+    }
+
+    /// The automatic purge deletes a document trashed `days` or more ago (the
+    /// boundary included), keeps a more recent one and a live one, and with
+    /// `days = 0` deletes nothing. Disable: compare with `<` instead of `<=`,
+    /// or ignore the trash date.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_trash_is_purged_after_the_delay() {
+        let h = harness().await;
+        let now = 100 * DAY_MS;
+        let old = seed(&h, b"trashed long ago").await;
+        let edge = seed(&h, b"trashed exactly 30 days ago").await;
+        let recent = seed(&h, b"trashed yesterday").await;
+        let live = seed(&h, b"never trashed").await;
+        let meta = h.state.store.meta();
+        meta.trash(&old, 0, None).await.expect("old");
+        meta.trash(&edge, now - 30 * DAY_MS, None)
+            .await
+            .expect("edge");
+        meta.trash(&recent, now - DAY_MS, None)
+            .await
+            .expect("recent");
+
+        assert_eq!(
+            purge_trash(h.state.clone(), now, 0).await,
+            0,
+            "0 keeps the trash"
+        );
+        assert!(h.state.store.get(&old).await.expect("get").is_some());
+
+        assert_eq!(purge_trash(h.state.clone(), now, 30).await, 2);
+        for gone in [&old, &edge] {
+            assert!(h.state.store.get(gone).await.expect("get").is_none());
+        }
+        for kept in [&recent, &live] {
+            assert!(h.state.store.get(kept).await.expect("get").is_some());
+        }
+        assert!(meta.is_trashed(&recent).await.expect("t"));
+        assert!(!meta.is_trashed(&live).await.expect("t"));
+    }
+
+    /// `PAPERLESS_EMPTY_TRASH_DELAY`: unset or blank is 30 days, a number is
+    /// taken as days, `0` turns the purge off, anything else is refused.
+    #[test]
+    fn the_trash_delay_setting_parses() {
+        assert_eq!(empty_trash_days(None), Ok(DEFAULT_EMPTY_TRASH_DAYS));
+        assert_eq!(empty_trash_days(Some("  ")), Ok(DEFAULT_EMPTY_TRASH_DAYS));
+        assert_eq!(empty_trash_days(Some("7")), Ok(7));
+        assert_eq!(empty_trash_days(Some("0")), Ok(0));
+        assert!(empty_trash_days(Some("30d")).is_err());
+        assert!(empty_trash_days(Some("-1")).is_err());
+        assert_eq!(purge_at(5, 0), None);
+        assert_eq!(purge_at(5, 2), Some(5 + 2 * DAY_MS));
+    }
+
+    /// The trash page states the delay and when each document goes. Disable:
+    /// leave `purge_on` empty.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_trash_page_shows_when_a_document_is_deleted() {
+        let h = harness().await;
+        let hash = seed(&h, b"shown in trash").await;
+        h.state
+            .store
+            .meta()
+            .trash(&hash, 0, None)
+            .await
+            .expect("trash");
+        let (_, _, body) = send(&h, get_req("/trash")).await;
+        assert!(body.contains("endgültig gelöscht werden: 30."), "{body}");
+        assert!(
+            body.contains(&format!(
+                "endgültig gelöscht am {}",
+                format_unix_ms(30 * DAY_MS)
+            )),
+            "{body}"
+        );
     }
 
     /// Empty trash deletes every trashed document and leaves a live one alone.
