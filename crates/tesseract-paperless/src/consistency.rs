@@ -63,25 +63,25 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use deepnsm_v2::coca::{fsm_pos_tag, reading_set};
-use deepnsm_v2::codebook::{load_cam96_codes, load_cam96_space, CodebookError};
-use deepnsm_v2::fsm::{parse_readings, Pos as V2Pos, PosSet, Reading};
+use deepnsm_v2::codebook::{CodebookError, load_cam96_codes, load_cam96_space};
+use deepnsm_v2::fsm::{Pos as V2Pos, PosSet, Reading, parse_readings};
 #[cfg(test)]
-use deepnsm_v2::fsm::{parse_to_spo, Tagged};
-use deepnsm_v2::lexical::{load_word_forms_csv, LexicalEvidence};
+use deepnsm_v2::fsm::{Tagged, parse_to_spo};
+use deepnsm_v2::lexical::{LexicalEvidence, load_word_forms_csv};
 use deepnsm_v2::vocab::WordId;
 use deepnsm_v2::{Nsm, PaletteVocab};
 
-use lance_graph_thought_git::resolve::{decide, Decision};
-use lance_graph_thought_git::slots::{Eviction, SlotPool};
+use lance_graph_thought_git::resolve::{Decision, certification_rank, decide, expectation_key};
+use lance_graph_thought_git::slots::{Eviction, Slot, SlotPool};
 use ogar_doc_ir::area::addresses;
 use ogar_doc_ir::branch::{AreaBranches, BranchOffer, BranchOutcome};
 use ogar_from_docv1::quantize_px;
-use tesseract_ogar::correction::{suggest, CorrectionPolicy, Lexicon};
-pub use tesseract_ogar::reasoning::{CausalEdge64, CausalMask};
-use tesseract_ogar::reasoning::{ReasoningError, SentenceReasoner};
-use tesseract_ogar::sentences::{assemble_sentences, AssembledSentence};
 #[cfg(test)]
 use tesseract_ogar::PoS as V1Pos;
+use tesseract_ogar::correction::{CorrectionPolicy, Lexicon, suggest};
+pub use tesseract_ogar::reasoning::{CausalEdge64, CausalMask};
+use tesseract_ogar::reasoning::{ReasoningError, SentenceReasoner};
+use tesseract_ogar::sentences::{AssembledSentence, assemble_sentences};
 use tesseract_ogar::{DocPage, Token as V1Token};
 
 /// Which SPO role a word occupies — the address a [`ConsistencyCorrection`]
@@ -209,8 +209,8 @@ pub struct ConsistencyCorrection {
     pub beliefs: (Option<CausalEdge64>, Option<CausalEdge64>),
     /// The two lanes' thought-git lane numbers (`1..=63`): `.0` keeps the
     /// OCR text, `.1` takes the candidate (`None` when there is no
-    /// candidate). One pool serves the whole page, so the lanes of the
-    /// corrections of a page differ until the pool's 63 lanes are used up.
+    /// candidate). Lanes are scoped to this correction and released after
+    /// resolution; they are never durable observation identities.
     pub lanes: (u8, Option<u8>),
     /// The lane the divergence resolver landed, or `None` when the conflict
     /// stays open (or there was no candidate to decide against).
@@ -220,6 +220,165 @@ pub struct ConsistencyCorrection {
     /// leans for it (context similarity above ½). The graph layer's OWN
     /// verdict, independent of whether the lexical layer proposed anything.
     pub endorsed: bool,
+    /// Frozen observations admitted after the current document's own lanes
+    /// stayed open. Empty for O0, for a current decision, and when no exact
+    /// reusable ambiguity matches. Every entry retains its unique observation
+    /// receipt, generation and polarity. A native generation-qualified `slot`
+    /// identifies the single synthesized counterfactual, if one landed; it is
+    /// shared by the observations and is not an observation identifier.
+    pub history: Vec<CorrectionReadBack>,
+    /// The synthesized thought's complete resident register, read once from
+    /// the native slot before release. Its W names that ephemeral thought;
+    /// every other field is preserved without reconstruction. `None` when no
+    /// historical counterfactual landed.
+    pub history_edge: Option<CausalEdge64>,
+}
+
+/// One frozen correction observation. `observation_id` identifies the event;
+/// `(role, original, candidate)` is the reusable relationship key. The full
+/// `CausalEdge64` word is retained, except W, which is episode-local by contract.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CorrectionObservation {
+    /// Unique document/token receipt for the original observation event.
+    pub observation_id: String,
+    /// Frozen generation at which this observation was recorded.
+    pub generation: u64,
+    /// SPO role: one component of the reusable relationship key.
+    pub role: Role,
+    /// Normalized originally recognized surface.
+    pub original: String,
+    /// Normalized lexical candidate surface.
+    pub candidate: String,
+    /// Whether the historical decision chose the candidate rather than keep.
+    pub endorsed: bool,
+    /// Selected lane's complete register word, with W cleared for storage.
+    pub belief: CausalEdge64,
+}
+
+/// Provenance for one historical observation that participated in a later
+/// decision. `DRⁿ` observation offers are folded by polarity before any `DR²`
+/// thought is branched, so observations never consume W slots or contribute
+/// distinct-thought corroboration individually.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CorrectionReadBack {
+    /// Unique receipt of the admitted historical observation.
+    pub observation_id: String,
+    /// Generation of the admitted historical observation.
+    pub generation: u64,
+    /// The polarity offered by this observation, retained even when the
+    /// synthesized counterfactual takes the opposite polarity.
+    pub endorsed: bool,
+    /// This observation's stored belief with W cleared. W is not a witness.
+    pub belief: CausalEdge64,
+    /// The native, generation-qualified synthesized thought that landed, or
+    /// `None` when historical divergence stayed open and no thought was
+    /// branched. The handle is provenance, not a live read capability after
+    /// the correction releases its slots.
+    pub slot: Option<Slot>,
+}
+
+/// A frozen, generation-gated exact-recall history. Recording and recovery are
+/// deliberately separate: an observation is invisible until `advance` opens
+/// the next generation, so a document cannot learn from its own new decision.
+#[derive(Clone, Debug, Default)]
+pub struct CorrectionHistory {
+    generation: u64,
+    observations: Vec<CorrectionObservation>,
+}
+
+impl CorrectionHistory {
+    /// Open a history at `generation`; only earlier observations can be read.
+    #[must_use]
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            observations: Vec::new(),
+        }
+    }
+
+    /// Close the current generation and make its observations visible later.
+    pub fn advance(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Record only a landed decision backed by the current document's own
+    /// evidence. Returns false for an open/unbacked correction, a duplicate
+    /// receipt, or any correction that consumed history. The last rule stops
+    /// recalled evidence from being recorded again and reinforcing itself
+    /// without a new admissible observation.
+    pub fn record(
+        &mut self,
+        observation_id: impl Into<String>,
+        correction: &ConsistencyCorrection,
+    ) -> bool {
+        let observation_id = observation_id.into();
+        if !correction.history.is_empty()
+            || correction.history_edge.is_some()
+            || self
+                .observations
+                .iter()
+                .any(|o| o.observation_id == observation_id)
+        {
+            return false;
+        }
+        let (Some(candidate), Some(landed)) = (&correction.lexical_candidate, correction.landed)
+        else {
+            return false;
+        };
+        let (endorsed, belief) = if correction.lanes.1 == Some(landed) {
+            (true, correction.beliefs.1)
+        } else if correction.lanes.0 == landed {
+            (false, correction.beliefs.0)
+        } else {
+            return false;
+        };
+        let Some(mut belief) = belief else {
+            return false;
+        };
+        belief.set_w_slot(0);
+        self.observations.push(CorrectionObservation {
+            observation_id,
+            generation: self.generation,
+            role: correction.role,
+            original: GraphEngine::normalize(&correction.original),
+            candidate: GraphEngine::normalize(candidate),
+            endorsed,
+            belief,
+        });
+        true
+    }
+
+    #[cfg(test)]
+    fn admit(&mut self, observation: CorrectionObservation) {
+        self.observations.push(observation);
+    }
+
+    fn matching(&self, role: Role, original: &str, candidate: &str) -> Vec<CorrectionObservation> {
+        let original = GraphEngine::normalize(original);
+        let candidate = GraphEngine::normalize(candidate);
+        self.observations
+            .iter()
+            .filter(|o| {
+                o.generation < self.generation
+                    && o.role == role
+                    && o.original == original
+                    && o.candidate == candidate
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Number of recorded observations, including not-yet-admitted ones.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.observations.len()
+    }
+
+    /// Whether no observations have been recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.observations.is_empty()
+    }
 }
 
 /// Failure loading a [`GraphEngine`]'s data assets.
@@ -464,6 +623,58 @@ impl GraphEngine {
             Decision::Lands { by, .. } => by.first().copied(),
             Decision::Open => None,
         }
+    }
+
+    /// Fold `DRⁿ` observation offers by polarity before any `DR²` thought is
+    /// branched. The polarity key is not a receipt or W address: repeated
+    /// observations corroborate one offered value at most once in the native
+    /// resolver. Their receipts remain knowledge-level provenance; they never
+    /// become thought identities or thought-cardinality evidence.
+    /// At most one W slot is allocated, regardless of observation count.
+    fn synthesize_history(
+        pool: &mut SlotPool,
+        next_thought: &mut u32,
+        observations: &[CorrectionObservation],
+    ) -> (Option<Slot>, Option<bool>, Vec<CorrectionReadBack>) {
+        let decision = decide(observations.iter().map(|observation| {
+            (
+                observation.endorsed,
+                observation.endorsed, // Polarity fold key, not a receipt or W lane.
+                Some(observation.belief),
+            )
+        }));
+        let mut landed_polarity = None;
+        let slot = match decision {
+            Decision::Lands { value, .. } => {
+                landed_polarity = Some(value);
+                let best = observations
+                    .iter()
+                    .filter(|observation| observation.endorsed == value)
+                    .map(|observation| observation.belief)
+                    .max_by_key(|belief| (certification_rank(*belief), expectation_key(*belief)))
+                    .expect("a landed historical value has at least one belief");
+                let (slot, pressure) = pool
+                    .branch(*next_thought, None)
+                    .expect("branching synthesized history from main cannot be stale");
+                *next_thought += 1;
+                assert!(pressure.is_none(), "a correction releases its slots");
+                pool.set_edge(slot, best)
+                    .expect("a newly branched synthesized thought is live");
+                Some(slot)
+            }
+            Decision::Open => None,
+        };
+        let history = observations
+            .iter()
+            .map(|observation| CorrectionReadBack {
+                observation_id: observation.observation_id.clone(),
+                generation: observation.generation,
+                endorsed: observation.endorsed,
+                belief: observation.belief,
+                slot,
+            })
+            .collect();
+        (slot, landed_polarity, history)
     }
 
     /// The plain Levenshtein/frequency correction [`Self::recover`] uses as
@@ -722,12 +933,51 @@ impl GraphEngine {
         page: &DocPage,
         low_conf_threshold: f32,
     ) -> (Vec<GraphSentence>, Vec<ConsistencyCorrection>) {
+        self.recover_with_history(page, low_conf_threshold, &CorrectionHistory::default())
+    }
+
+    /// O1: exact frozen-history recall is a fallback, not a numerically louder
+    /// competitor to the current document's differently calibrated evidence.
+    /// It runs only when the existing keep/fix resolver leaves the conflict open.
+    /// # Panics
+    ///
+    /// Panics only if the native slot pool violates its branch/free contract:
+    /// each correction releases every slot before the next one begins.
+    #[must_use]
+    pub fn recover_with_history(
+        &self,
+        page: &DocPage,
+        low_conf_threshold: f32,
+        history: &CorrectionHistory,
+    ) -> (Vec<GraphSentence>, Vec<ConsistencyCorrection>) {
+        self.recover_with_history_impl(page, low_conf_threshold, history, false)
+    }
+
+    /// Exercise O1's fallback with the current conflict explicitly held open.
+    /// Production always computes that conflict normally through `recover_with_history`.
+    #[cfg(test)]
+    fn recover_with_history_forced_open(
+        &self,
+        page: &DocPage,
+        low_conf_threshold: f32,
+        history: &CorrectionHistory,
+    ) -> (Vec<GraphSentence>, Vec<ConsistencyCorrection>) {
+        self.recover_with_history_impl(page, low_conf_threshold, history, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn recover_with_history_impl(
+        &self,
+        page: &DocPage,
+        low_conf_threshold: f32,
+        history: &CorrectionHistory,
+        force_current_open: bool,
+    ) -> (Vec<GraphSentence>, Vec<ConsistencyCorrection>) {
         let sentences = self.analyze(page);
         let mut corrections = Vec::new();
-        // One pool for the page: every correction branches its own two lanes,
-        // so the conflicts of one page hold distinct lanes side by side. Each
-        // conflict is decided as soon as its lanes are written; past 63 lanes
-        // the oldest (already decided) thought gives way.
+        // At most three thoughts are live for one correction: current keep,
+        // current fix, and one synthesized historical counterfactual. Every
+        // slot is released immediately after the correction is reported.
         let mut pool = SlotPool::new(Eviction::Fifo);
         let mut next_thought = 0u32;
 
@@ -765,28 +1015,62 @@ impl GraphEngine {
                     let original_sim = sim_against(text);
                     let candidate_sim = lexical_candidate.as_deref().and_then(sim_against);
 
-                    // Two thought-git lanes: keep the OCR text, or take the
-                    // candidate. Each lane's belief carries its own W.
-                    // A root branch has no parent to go stale, so `branch`
-                    // cannot fail here; were it to, the correction is skipped
-                    // rather than reported without lanes.
-                    let mut lane = |sim: Option<(f32, u32)>| -> Option<(u8, Option<CausalEdge64>)> {
-                        let (slot, _) = pool.branch(next_thought, None).ok()?;
-                        next_thought += 1;
-                        let belief = sim.and_then(|(s, n)| {
-                            pool.set_edge(slot, Self::similarity_belief(s, n)).ok()?;
-                            pool.edge(slot).ok()
-                        });
-                        Some((slot.index, belief))
-                    };
-                    let Some((keep_lane, keep)) = lane(original_sim) else {
+                    // Two native counterfactuals: keep the OCR text, or take
+                    // the candidate. Their W values name thoughts, never the
+                    // observations that may later support a third thought.
+                    let mut lane =
+                        |sim: Option<(f32, u32)>| -> Option<(Slot, Option<CausalEdge64>)> {
+                            let (slot, pressure) = pool.branch(next_thought, None).ok()?;
+                            assert!(pressure.is_none(), "a correction releases its slots");
+                            next_thought += 1;
+                            let belief = sim.and_then(|(s, n)| {
+                                pool.set_edge(slot, Self::similarity_belief(s, n)).ok()?;
+                                pool.edge(slot).ok()
+                            });
+                            Some((slot, belief))
+                        };
+                    let Some((keep_slot, keep)) = lane(original_sim) else {
                         continue;
                     };
                     let fix_lane = lexical_candidate.as_ref().and_then(|_| lane(candidate_sim));
-                    let fix = fix_lane.and_then(|(_, b)| b);
+                    let fix = fix_lane.and_then(|(_, belief)| belief);
+                    let fix_slot = fix_lane.map(|(slot, _)| slot);
 
-                    let landed = fix_lane.and_then(|f| Self::decide_lane((keep_lane, keep), f));
-                    let endorsed = fix_lane.is_some_and(|(l, _)| landed == Some(l));
+                    let mut landed = if force_current_open {
+                        None
+                    } else {
+                        fix_slot.and_then(|slot| {
+                            Self::decide_lane((keep_slot.index, keep), (slot.index, fix))
+                        })
+                    };
+                    let mut historical_slot = None;
+                    let mut historical_polarity = None;
+                    let mut read_back = Vec::new();
+                    if landed.is_none() {
+                        if let Some(candidate) = lexical_candidate.as_deref() {
+                            let observations = history.matching(role, text, candidate);
+                            (historical_slot, historical_polarity, read_back) =
+                                Self::synthesize_history(
+                                    &mut pool,
+                                    &mut next_thought,
+                                    &observations,
+                                );
+                            landed = historical_slot.map(|slot| slot.index);
+                        }
+                    }
+                    let mut endorsed = fix_slot.is_some_and(|slot| landed == Some(slot.index));
+                    if let Some(polarity) = historical_polarity {
+                        endorsed = polarity;
+                        debug_assert!(
+                            read_back
+                                .iter()
+                                .all(|observation| observation.slot == historical_slot)
+                        );
+                    }
+                    let history_edge = historical_slot.map(|slot| {
+                        pool.edge(slot)
+                            .expect("synthesized history remains live until reported")
+                    });
 
                     corrections.push(ConsistencyCorrection {
                         line_indices: triple.line_indices.clone(),
@@ -798,10 +1082,24 @@ impl GraphEngine {
                         context_similarity_original: original_sim.map(|(s, _)| s),
                         context_similarity_candidate: candidate_sim.map(|(s, _)| s),
                         beliefs: (keep, fix),
-                        lanes: (keep_lane, fix_lane.map(|(l, _)| l)),
+                        lanes: (keep_slot.index, fix_slot.map(|slot| slot.index)),
                         landed,
                         endorsed,
+                        history: read_back,
+                        history_edge,
                     });
+                    for slot in std::iter::once(keep_slot)
+                        .chain(fix_slot)
+                        .chain(historical_slot)
+                    {
+                        pool.free(slot)
+                            .expect("correction slots remain live until reported");
+                    }
+                    assert_eq!(
+                        pool.live(),
+                        0,
+                        "one correction cannot consume the thought horizon"
+                    );
                 }
             }
         }
@@ -875,12 +1173,24 @@ pub fn branch_overlay(
             frequency: belief.map_or(0, CausalEdge64::frequency_u8),
             confidence: belief.map_or(0, CausalEdge64::confidence_u8),
         };
+        let mut offers = vec![
+            offer(c.lanes.0, &c.original, c.beliefs.0),
+            offer(fix_lane, candidate, c.beliefs.1),
+        ];
+        if let (Some(slot), Some(belief)) = (
+            c.history.iter().find_map(|observation| observation.slot),
+            c.history_edge,
+        ) {
+            debug_assert_eq!(belief.w_slot(), slot.index);
+            offers.push(offer(
+                slot.index,
+                if c.endorsed { candidate } else { &c.original },
+                Some(belief),
+            ));
+        }
         overlay.records.push(AreaBranches {
             addr: *addr,
-            offers: vec![
-                offer(c.lanes.0, &c.original, c.beliefs.0),
-                offer(fix_lane, candidate, c.beliefs.1),
-            ],
+            offers,
             outcome: c
                 .landed
                 .map_or(BranchOutcome::Open, |lane| BranchOutcome::Landed { lane }),
@@ -1152,10 +1462,22 @@ mod tests {
     fn v1_to_v2_seam_is_pinned_on_fixed_input() {
         let reasoner = SentenceReasoner::from_vocab_dir(&v1_vocab_dir()).expect("load v1 vocab");
         let cases: [(&str, &str); 4] = [
-            ("This dog saw all the men.", "this:Other dog:Noun saw:Verb all:Other the:Det men:Noun | (dog,saw,men)"),
-            ("The man who slept woke the child.", "the:Det man:Noun who:Rel slept:Noun woke:Verb the:Det child:Noun | (slept,woke,man)"),
-            ("They record the deeds.", "they:Noun record:Verb the:Det deeds:Noun | (they,record,deeds)"),
-            ("Some people found that record.", "some:Other people:Noun found:Verb that:Rel record:Verb | "),
+            (
+                "This dog saw all the men.",
+                "this:Other dog:Noun saw:Verb all:Other the:Det men:Noun | (dog,saw,men)",
+            ),
+            (
+                "The man who slept woke the child.",
+                "the:Det man:Noun who:Rel slept:Noun woke:Verb the:Det child:Noun | (slept,woke,man)",
+            ),
+            (
+                "They record the deeds.",
+                "they:Noun record:Verb the:Det deeds:Noun | (they,record,deeds)",
+            ),
+            (
+                "Some people found that record.",
+                "some:Other people:Noun found:Verb that:Rel record:Verb | ",
+            ),
         ];
         let got: Vec<String> = cases
             .iter()
@@ -1364,7 +1686,7 @@ mod tests {
     /// strings (`from_line_words` needs a real `CharSet` and
     /// `WordResult`-shaped `LineWords`), so this is the one way an external
     /// caller reaches one, mirroring `ocr_demo.rs`'s own composition.
-    fn real_page() -> Option<DocPage> {
+    fn real_page_at(img: &Path) -> Option<DocPage> {
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/model");
         if !model.join("eng.lstm").exists() {
             eprintln!("real_page: skipping — {} not present", model.display());
@@ -1384,9 +1706,7 @@ mod tests {
         )
         .expect("load the eng recognizer");
 
-        let img = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../corpus/pages/page_01.pgm");
-        let bytes = std::fs::read(&img).expect("read page_01.pgm");
+        let bytes = std::fs::read(img).expect("read real page pgm");
         let (grey, w, h) = tesseract_ogar::parse_pgm(&bytes).expect("parse P5 pgm");
 
         let words = match executor
@@ -1407,6 +1727,13 @@ mod tests {
             u32::try_from(w).expect("page width fits u32"),
             u32::try_from(h).expect("page height fits u32"),
         ))
+    }
+
+    fn real_page() -> Option<DocPage> {
+        real_page_at(
+            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../corpus/pages/page_01.pgm"),
+        )
     }
 
     // ── branch_overlay: corrections -> the a2ui overlay's records ──
@@ -1465,6 +1792,8 @@ mod tests {
             lanes,
             landed,
             endorsed: landed.is_some() && landed == lanes.1,
+            history: Vec::new(),
+            history_edge: None,
         }
     }
 
@@ -1496,6 +1825,46 @@ mod tests {
                 },
             ],
             "keep carries no evidence (no code); the candidate's F/C are its belief's bytes"
+        );
+    }
+
+    #[test]
+    fn a_landed_historical_lane_is_visible_in_the_overlay() {
+        let mut c = correction((300, 800, 900, 900), Some("grass"), (5, Some(6)), Some(9));
+        c.endorsed = true;
+        c.history.push(CorrectionReadBack {
+            observation_id: "document-1/token-3".into(),
+            generation: 0,
+            endorsed: true,
+            belief: GraphEngine::similarity_belief(0.8, 3),
+            slot: Some(Slot {
+                index: 9,
+                generation: 0,
+            }),
+        });
+        let mut resident = GraphEngine::similarity_belief(0.8, 3)
+            .with_epistemic_raw5(3 << 2)
+            .with_novelty_wisdom(7)
+            .with_w_slot(9);
+        resident.set_causal_mask(CausalMask::SPO);
+        c.history_edge = Some(resident);
+        assert_eq!(resident.causal_mask(), CausalMask::SPO);
+        assert_eq!(resident.epistemic_raw5(), 3 << 2);
+        assert_eq!(resident.plasticity().bits(), 7);
+        let overlay = branch_overlay(&[c], &overlay_page());
+        assert_eq!(overlay.records[0].offers.len(), 3);
+        assert_eq!(overlay.records[0].offers[2].lane, 9);
+        assert_eq!(
+            overlay.records[0].offers[2].frequency,
+            resident.frequency_u8()
+        );
+        assert_eq!(
+            overlay.records[0].offers[2].confidence,
+            resident.confidence_u8()
+        );
+        assert_eq!(
+            overlay.records[0].outcome,
+            BranchOutcome::Landed { lane: 9 }
         );
     }
 
@@ -1551,9 +1920,402 @@ mod tests {
     }
 
     #[test]
-    fn recover_gives_each_correction_of_a_page_its_own_lanes() {
+    fn resident_epistemic_state_drives_native_decisions() {
+        let mut pool = SlotPool::new(Eviction::Fifo);
+        let (open, pressure) = pool.branch(0, None).unwrap();
+        assert!(pressure.is_none());
+        let (certified, pressure) = pool.branch(1, None).unwrap();
+        assert!(pressure.is_none());
+        let mut open_belief = GraphEngine::similarity_belief(0.9, 3).with_novelty_wisdom(7);
+        open_belief.set_causal_mask(CausalMask::SO);
+        let mut certified_belief = GraphEngine::similarity_belief(0.8, 3)
+            .with_epistemic_raw5(3 << 2)
+            .with_novelty_wisdom(0);
+        certified_belief.set_causal_mask(CausalMask::SPO);
+        pool.set_edge(open, open_belief).unwrap();
+        pool.set_edge(certified, certified_belief).unwrap();
+
+        // Native resolution consumes the resident registers directly. The
+        // certified state outranks the numerically stronger Open state; no
+        // external epistemic record or observer thought is constructed.
+        let open_resident = pool.edge(open).unwrap();
+        let certified_resident = pool.edge(certified).unwrap();
+        assert_eq!(certification_rank(open_resident), 0);
+        assert_eq!(certification_rank(certified_resident), 3);
+        assert_eq!(pool.live(), 2);
+        let decision = decide([
+            (false, open.index, Some(open_resident)),
+            (true, certified.index, Some(certified_resident)),
+        ]);
+        assert!(matches!(
+            decision,
+            Decision::Lands { value: true, ref by } if *by == vec![certified.index]
+        ));
+        assert_eq!(pool.live(), 2, "resolution allocates no thoughts");
+
+        // SlotPool changes only W: every other resident field survives writes.
+        assert_eq!(open_resident.w_slot(), open.index);
+        assert_eq!(certified_resident.w_slot(), certified.index);
+        assert_eq!(open_resident.with_w_slot(0), open_belief.with_w_slot(0));
+        assert_eq!(
+            certified_resident.with_w_slot(0),
+            certified_belief.with_w_slot(0)
+        );
+        pool.free(open).unwrap();
+        pool.free(certified).unwrap();
+    }
+
+    #[test]
+    fn active_thought_register_projections_allocate_no_observer() {
+        let mut pool = SlotPool::new(Eviction::Fifo);
+        let (associative, pressure) = pool.branch(0, None).unwrap();
+        assert!(pressure.is_none());
+        let (counterfactual, pressure) = pool.branch(1, Some(associative)).unwrap();
+        assert!(pressure.is_none());
+        let mut association = GraphEngine::similarity_belief(0.7, 2).with_novelty_wisdom(7);
+        association.set_causal_mask(CausalMask::SO);
+        let mut intervention = GraphEngine::similarity_belief(0.8, 3)
+            .with_epistemic_raw5(2 << 2)
+            .with_novelty_wisdom(0);
+        intervention.set_causal_mask(CausalMask::PO);
+        pool.set_edge(associative, association).unwrap();
+        pool.set_edge(counterfactual, intervention).unwrap();
+
+        let association = pool.edge(associative).unwrap();
+        let intervention = pool.edge(counterfactual).unwrap();
+        assert!(association.matches_causal_mask(CausalMask::SO));
+        assert!(!association.matches_causal_mask(CausalMask::PO));
+        assert!(association.s_active() && !association.p_active() && association.o_active());
+        assert!(intervention.matches_causal_mask(CausalMask::PO));
+        assert!(!intervention.s_active() && intervention.p_active() && intervention.o_active());
+        assert_eq!(association.plasticity().bits(), 7);
+        assert_eq!(intervention.plasticity().bits(), 0);
+        assert_eq!(intervention.epistemic_raw5(), 2 << 2);
+        assert_eq!(association.w_slot(), associative.index);
+        assert_eq!(intervention.w_slot(), counterfactual.index);
+        assert_eq!(pool.lineage(counterfactual).unwrap().len(), 3);
+        assert_eq!(pool.live(), 2, "inspection needs no observer thought");
+        pool.free(counterfactual).unwrap();
+        pool.free(associative).unwrap();
+    }
+
+    #[test]
+    fn history_records_canonical_beliefs_without_w_or_duplicate_receipts() {
+        let c = correction((0, 0, 1, 1), Some("Grass"), (5, Some(6)), Some(6));
+        let mut history = CorrectionHistory::default();
+        assert!(history.record("document-2/token-7", &c));
+        assert!(!history.record("document-2/token-7", &c));
+        assert_eq!(history.len(), 1);
+        let saved = &history.observations[0];
+        assert_eq!(saved.original, "grasz");
+        assert_eq!(saved.candidate, "grass");
+        assert_eq!(saved.belief.w_slot(), 0);
+        assert_eq!(
+            CausalEdge64::from_le_bytes(saved.belief.to_le_bytes()),
+            saved.belief
+        );
+        assert_eq!(history.matching(Role::Object, "Grasz.", "grass").len(), 0);
+        history.advance();
+        assert_eq!(history.matching(Role::Object, "Grasz.", "GRASS").len(), 1);
+        assert_eq!(history.matching(Role::Subject, "grasz", "grass").len(), 0);
+        assert_eq!(history.matching(Role::Object, "other", "grass").len(), 0);
+    }
+
+    #[test]
+    fn recalled_evidence_cannot_record_and_reinforce_itself() {
+        let mut c = correction((0, 0, 1, 1), Some("Grass"), (5, Some(6)), Some(9));
+        c.history.push(CorrectionReadBack {
+            observation_id: "document-1/token-3".into(),
+            generation: 0,
+            endorsed: true,
+            belief: GraphEngine::similarity_belief(0.8, 3),
+            slot: Some(Slot {
+                index: 9,
+                generation: 0,
+            }),
+        });
+        let mut history = CorrectionHistory::default();
+        assert!(
+            !history.record("document-2/token-7", &c),
+            "a recall is not a new admissible observation"
+        );
+        assert!(history.is_empty());
+
+        let mut register_only = correction((0, 0, 1, 1), Some("Grass"), (5, Some(6)), Some(9));
+        register_only.history_edge = Some(
+            GraphEngine::similarity_belief(0.8, 3).with_w_slot(9),
+        );
+        assert!(
+            !history.record("document-2/token-8", &register_only),
+            "resident historical state is sufficient to reject recursive reinforcement"
+        );
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn observation_multiplicity_uses_one_reusable_counterfactual_slot() {
+        let mut pool = SlotPool::new(Eviction::Fifo);
+        let mut next_thought = 0;
+        let mut previous_slot: Option<Slot> = None;
+        for count in [10_usize, 100, 1_000, 10_000] {
+            for round in 0..140u32 {
+                let majority = round % 2 == 0;
+                let majority_receipts = count / 2 + 1;
+                let observations: Vec<CorrectionObservation> = (0..count)
+                    .map(|i| CorrectionObservation {
+                        observation_id: format!("document-{count}-{round}/token-{i}"),
+                        generation: u64::from(round),
+                        role: Role::Object,
+                        original: "grasz".into(),
+                        candidate: "grass".into(),
+                        endorsed: if i < majority_receipts {
+                            majority
+                        } else {
+                            !majority
+                        },
+                        belief: GraphEngine::similarity_belief(if i == 0 { 0.9 } else { 0.8 }, 3),
+                    })
+                    .collect();
+                let (slot, polarity, read_back) =
+                    GraphEngine::synthesize_history(&mut pool, &mut next_thought, &observations);
+                let slot = slot.expect("the strongest polarity register lands");
+                assert_eq!(polarity, Some(majority));
+                assert_eq!(
+                    pool.live(),
+                    1,
+                    "{count} observations still branch only once"
+                );
+                assert_eq!(read_back.len(), count, "all receipts remain provenance");
+                assert!(read_back.iter().all(|r| r.slot == Some(slot)));
+                assert!(read_back.iter().any(|r| r.endorsed == majority));
+                assert!(read_back.iter().any(|r| r.endorsed != majority));
+                assert!(read_back.iter().all(|r| r.belief.w_slot() == 0));
+                assert_eq!(pool.edge(slot).unwrap().w_slot(), slot.index);
+                if let Some(previous) = previous_slot {
+                    assert_eq!(slot.index, previous.index, "the released lane is reused");
+                    assert!(slot.generation > previous.generation);
+                }
+                previous_slot = Some(slot);
+                pool.free(slot).unwrap();
+                assert_eq!(pool.live(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn replaying_history_conserves_receipts_and_recorded_support() {
+        let c = correction((0, 0, 1, 1), Some("Grass"), (5, Some(6)), Some(6));
+        let mut history = CorrectionHistory::default();
+        assert!(history.record("document-1/token-3", &c));
+        history.advance();
+        let admitted = history.observations.clone();
+        let mut pool = SlotPool::new(Eviction::Fifo);
+        let mut next_thought = 0;
+
+        for _ in 0..140 {
+            let observations = history.matching(Role::Object, "grasz", "grass");
+            assert_eq!(observations.len(), 1);
+            let (slot, polarity, read_back) =
+                GraphEngine::synthesize_history(&mut pool, &mut next_thought, &observations);
+            let slot = slot.expect("the single admitted observation still lands");
+            assert_eq!(polarity, Some(admitted[0].endorsed));
+            assert_eq!(read_back.len(), 1, "replay creates no additional receipts");
+            assert_eq!(read_back[0].observation_id, "document-1/token-3");
+            assert_eq!(read_back[0].belief, admitted[0].belief);
+            assert_eq!(read_back[0].endorsed, admitted[0].endorsed);
+            assert_eq!(read_back[0].slot, Some(slot));
+            assert_eq!(pool.live(), 1, "replay still has one counterfactual");
+            assert_eq!(
+                history.observations, admitted,
+                "read-back cannot mutate the admitted evidence"
+            );
+            assert!(
+                !history.record("document-1/token-3", &c),
+                "replaying an attributable receipt cannot duplicate its support"
+            );
+            pool.free(slot).unwrap();
+            assert_eq!(pool.live(), 0);
+        }
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.observations, admitted);
+    }
+
+    #[test]
+    fn unresolved_history_branches_nothing_and_keeps_both_polarities() {
+        let observations: Vec<CorrectionObservation> = (0..2)
+            .map(|i| CorrectionObservation {
+                observation_id: format!("document-1/token-{i}"),
+                generation: 0,
+                role: Role::Object,
+                original: "grasz".into(),
+                candidate: "grass".into(),
+                endorsed: i == 0,
+                belief: GraphEngine::similarity_belief(0.8, 3),
+            })
+            .collect();
+        let mut pool = SlotPool::new(Eviction::Fifo);
+        let (slot, polarity, read_back) =
+            GraphEngine::synthesize_history(&mut pool, &mut 0, &observations);
+        assert_eq!(slot, None, "an exact tie stays open");
+        assert_eq!(polarity, None);
+        assert_eq!(pool.live(), 0);
+        assert_eq!(read_back.len(), 2);
+        assert!(read_back.iter().all(|r| r.slot.is_none()));
+        assert_ne!(read_back[0].endorsed, read_back[1].endorsed);
+    }
+
+    #[test]
+    fn kv_observation_cardinality_is_not_dr2_thought_corroboration() {
+        for majority_count in [2_usize, 10_000] {
+            let observations: Vec<CorrectionObservation> = (0..=majority_count)
+                .map(|i| CorrectionObservation {
+                    observation_id: format!("document-1/token-{i}"),
+                    generation: 0,
+                    role: Role::Object,
+                    original: "grasz".into(),
+                    candidate: "grass".into(),
+                    endorsed: i < majority_count,
+                    belief: GraphEngine::similarity_belief(0.8, 3),
+                })
+                .collect();
+            let mut pool = SlotPool::new(Eviction::Fifo);
+            let (slot, polarity, read_back) =
+                GraphEngine::synthesize_history(&mut pool, &mut 0, &observations);
+            assert_eq!(slot, None, "DRⁿ receipt count is not DR² corroboration");
+            assert_eq!(polarity, None, "equal folded registers stay open");
+            assert_eq!(pool.live(), 0, "an open fold branches no thought");
+            assert_eq!(read_back.len(), majority_count + 1);
+            assert!(read_back.iter().all(|r| r.slot.is_none()));
+            assert_eq!(
+                read_back.iter().filter(|r| r.endorsed).count(),
+                majority_count,
+                "knowledge-level multiplicity remains intact as provenance"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the sibling lance-graph vocabulary and DEEPNSM_V2_CAM96_DIR assets"]
+    fn exact_history_has_positive_negative_disable_and_temporal_readback_effects() {
+        let (vocab_dir, bible_vocab, codebook, codes) = data_paths().expect(
+            "explicit O1 integration test requires the sibling lance-graph vocabulary and DEEPNSM_V2_CAM96_DIR",
+        );
+        let mut engine = GraphEngine::from_paths(&vocab_dir, &bible_vocab, &codebook, &codes)
+            .expect("load real assets");
+        // Keep the native FSM vocabulary and evidence intact. Restrict only the
+        // correction guard's lexicon so the known subject can offer these edits.
+        engine.lexicon = Lexicon::from_words([
+            ("horse".to_string(), 100),
+            ("mouse".to_string(), 90),
+        ]);
+        let threshold = 100.0;
+        let mut page = real_page()
+            .expect("explicit O1 integration test requires corpus/model and page_01.pgm");
+        // Real OCR geometry and model assets, with a controlled sentence whose
+        // in-vocabulary subject has a real one-edit lexical alternative. This
+        // avoids depending on whatever typos a recognizer revision emits.
+        let line_index = page
+            .lines
+            .iter()
+            .position(|line| line.words.len() >= 5)
+            .expect("real page needs a five-word line for the controlled sentence");
+        let mut line = page.lines[line_index].clone();
+        line.words.truncate(5);
+        for (word, text) in line
+            .words
+            .iter_mut()
+            .zip(["The", "house", "saw", "the", "men"])
+        {
+            word.text = text.into();
+            word.conf = 100.0;
+        }
+        line.words[1].conf = 60.0;
+        page.lines = vec![line];
+        let (_, baseline) = engine.recover(&page, threshold);
+        let target = baseline
+            .iter()
+            .find(|c| c.lexical_candidate.is_some())
+            .expect("real page needs a correction with a lexical candidate");
+        let observation = |endorsed: bool| CorrectionObservation {
+            observation_id: "document-1/token-3".into(),
+            generation: 0,
+            role: target.role,
+            original: target.original.clone(),
+            candidate: target.lexical_candidate.clone().unwrap(),
+            endorsed,
+            belief: GraphEngine::similarity_belief(0.8, 3),
+        };
+        let same = |c: &ConsistencyCorrection| {
+            c.role == target.role
+                && c.original == target.original
+                && c.line_indices == target.line_indices
+        };
+
+        let mut positive = CorrectionHistory::default();
+        positive.admit(observation(true));
+        positive.advance();
+        let (_, actual) = engine.recover_with_history_forced_open(&page, threshold, &positive);
+        let recalled = actual.iter().find(|c| same(c)).unwrap();
+        assert!(recalled.endorsed);
+        assert_eq!(recalled.history.len(), 1);
+        assert_eq!(
+            recalled.landed,
+            recalled.history[0].slot.map(|slot| slot.index)
+        );
+        assert_eq!(recalled.history[0].observation_id, "document-1/token-3");
+        assert_eq!(recalled.history[0].generation, 0);
+        assert_eq!(recalled.history[0].belief.w_slot(), 0);
+        let resident = recalled.history_edge.expect("landed history has a register");
+        assert_eq!(resident.w_slot(), recalled.landed.unwrap());
+        assert_eq!(resident.with_w_slot(0), recalled.history[0].belief);
+
+        let mut negative = CorrectionHistory::default();
+        negative.admit(observation(false));
+        negative.advance();
+        let (_, actual) = engine.recover_with_history_forced_open(&page, threshold, &negative);
+        let recalled = actual.iter().find(|c| same(c)).unwrap();
+        assert!(!recalled.endorsed);
+        assert_eq!(recalled.history.len(), 1);
+        assert_eq!(
+            recalled.landed,
+            recalled.history[0].slot.map(|slot| slot.index)
+        );
+        assert_eq!(
+            recalled.history_edge.map(CausalEdge64::w_slot),
+            recalled.landed
+        );
+
+        // Disable: the unchanged O0 entry point has no historical offers.
+        let (_, disabled) = engine.recover(&page, threshold);
+        let disabled = disabled.iter().find(|c| same(c)).unwrap();
+        assert_eq!(disabled.history.len(), 0);
+        assert!(disabled.history_edge.is_none());
+        assert_eq!(disabled.landed, target.landed);
+        assert_eq!(disabled.endorsed, target.endorsed);
+
+        // Temporal admission: a same-generation observation is not visible.
+        let unadvanced = CorrectionHistory::default();
+        let mut unadvanced = unadvanced;
+        unadvanced.admit(observation(true));
+        let (_, actual) = engine.recover_with_history_forced_open(&page, threshold, &unadvanced);
+        assert_eq!(actual.iter().find(|c| same(c)).unwrap().history.len(), 0);
+
+        // Negative key control: identical evidence at another ambiguity is inert.
+        let mut wrong_key = CorrectionHistory::default();
+        let mut wrong = observation(true);
+        wrong.original = "a-different-recognition".into();
+        wrong_key.admit(wrong);
+        wrong_key.advance();
+        let (_, actual) = engine.recover_with_history_forced_open(&page, threshold, &wrong_key);
+        assert_eq!(actual.iter().find(|c| same(c)).unwrap().history.len(), 0);
+    }
+
+    #[test]
+    fn recover_reuses_correction_scoped_lanes_without_exhausting_the_pool() {
         let Some((vocab_dir, bible_vocab, codebook, codes)) = data_paths() else {
-            eprintln!("recover_gives_each_correction_of_a_page_its_own_lanes: skipping — real cam96 data assets not present (set DEEPNSM_V2_CAM96_DIR)");
+            eprintln!(
+                "recover_gives_each_correction_of_a_page_its_own_lanes: skipping — real cam96 data assets not present (set DEEPNSM_V2_CAM96_DIR)"
+            );
             return;
         };
         let Some(page) = real_page() else {
@@ -1568,16 +2330,9 @@ mod tests {
             corrections.len() > 1,
             "need two corrections to compare lanes"
         );
-        let mut lanes: Vec<u8> = corrections
-            .iter()
-            .flat_map(|c| std::iter::once(c.lanes.0).chain(c.lanes.1))
-            .collect();
-        let n = lanes.len();
-        assert!(n <= 63, "the page fits one pool without eviction");
-        lanes.sort_unstable();
-        lanes.dedup();
-        assert_eq!(lanes.len(), n, "no two lanes of one page coincide");
         for c in &corrections {
+            assert_eq!(c.lanes.0, 1, "the previous correction released its slots");
+            assert_eq!(c.lanes.1, c.lexical_candidate.as_ref().map(|_| 2));
             assert_eq!(
                 c.beliefs.0.map(CausalEdge64::w_slot),
                 c.beliefs.0.map(|_| c.lanes.0)
@@ -1593,7 +2348,9 @@ mod tests {
     #[test]
     fn analyze_extracts_real_triples_from_a_recognized_page() {
         let Some((vocab_dir, bible_vocab, codebook, codes)) = data_paths() else {
-            eprintln!("analyze_extracts_real_triples_from_a_recognized_page: skipping — real cam96 data assets not present (set DEEPNSM_V2_CAM96_DIR)");
+            eprintln!(
+                "analyze_extracts_real_triples_from_a_recognized_page: skipping — real cam96 data assets not present (set DEEPNSM_V2_CAM96_DIR)"
+            );
             return;
         };
         let Some(page) = real_page() else {
