@@ -469,9 +469,14 @@ fn lowercase_word_column(forms_csv: &str) -> String {
 /// pipeline's own "confident garbage" cell would have supplied trusted
 /// context for correcting other roles. `95.0` sits strictly between cell
 /// 12's floor (99.32, so genuinely clean text is never flagged) and cell
-/// 15's mean (90.04, so confident-garbage-grade confidence is never
-/// flagged). Scoped to this module rather than argued at
-/// each of the several call sites.
+/// 15's mean (90.04, so confident-garbage-grade text reliably is).
+///
+/// **Scope, stated honestly:** this is ONE degradation axis (image
+/// resolution/blur) on ONE fixture. It has not been checked against
+/// illumination, faded-contrast, or skew degradation (this crate's siblings
+/// have fixtures for those — `corpus/quality/{uneven,faded}_*.pgm` — but
+/// `conf_cliff_probe.rs` has not been run against them). Re-measure before
+/// defending this number outside the resolution axis.
 pub const LOW_CONFIDENCE_THRESHOLD: f32 = 95.0;
 
 /// A document's real path into lance-graph: v1's tagger (reused, not
@@ -519,10 +524,10 @@ impl GraphEngine {
     /// noun-noun (Subject/Object) — this bar may need to differ by role.
     pub const ABSOLUTE_ENDORSE_THRESHOLD: f32 = 0.5;
 
-    /// Load the v1 COCA vocabulary (`vocab_dir`, the `deepnsm`
-    /// `word_frequency/` directory) and v2's trained CAM-PQ 96 space
-    /// (`bible_vocab_txt`, `cam96_codebook_bin`, `cam96_codes_bin` — the
-    /// `v0.1.0-cam96-data` release assets; see `deepnsm-v2/data/README.md`).
+    /// Load the v1 COCA tagger (`vocab_dir`, the `deepnsm` `word_frequency/`
+    /// directory) and v2's trained CAM-PQ 96 space (`bible_vocab_txt`,
+    /// `cam96_codebook_bin`, `cam96_codes_bin` — the `v0.1.0-cam96-data`
+    /// release assets; see `deepnsm-v2/data/README.md`).
     ///
     /// # Errors
     ///
@@ -540,7 +545,7 @@ impl GraphEngine {
 
         let vocab_text = std::fs::read_to_string(bible_vocab_txt).map_err(GraphEngineError::Io)?;
         let mut vocab = PaletteVocab::new();
-        vocab.from_frequency_ranked(bible_vocab_txt.lines());
+        vocab.from_frequency_ranked(vocab_text.lines());
 
         let codebook_bytes = std::fs::read(cam96_codebook_bin).map_err(GraphEngineError::Io)?;
         let space = load_cam96_space(&codebook_bytes).map_err(GraphEngineError::Codebook)?;
@@ -676,7 +681,7 @@ impl GraphEngine {
     /// Map v1's context-free COCA tag onto v2's FSM tag. Not a lossless
     /// mapping — v1's `is_negated` flag has no v2 counterpart and is
     /// dropped here, a genuine (small) capability loss, documented rather
-    /// than hidden. `that`/`which`/`whom`/`whose` are promoted to
+    /// than hidden. `that`/`which`/`who`/`whom`/`whose` are promoted to
     /// [`V2Pos::Rel`] regardless of their v1 tag (Pronoun or Conjunction —
     /// v1's tag set does not distinguish a relativizer from either), since
     /// v2's relative-clause machinery is exactly what those words feed.
@@ -1142,6 +1147,7 @@ pub fn branch_overlay(
                 (bb.tl.x..=bb.br.x).contains(&x) && (bb.tl.y..=bb.br.y).contains(&y)
             })
             .min_by_key(|(_, reg)| {
+                let bb = &reg.bbox;
                 (u32::from(bb.br.x - bb.tl.x) + 1) * (u32::from(bb.br.y - bb.tl.y) + 1)
             });
         let Some((addr, _)) = area else {
@@ -1611,7 +1617,7 @@ mod tests {
             ),
             (
                 "Some people found that record.",
-                "some:Det people:Noun found:Verb that:Rel record:Verb | (people,found,record) ~ ",
+                "some:Det people:Noun found:Verb that:Rel record:Noun | (people,found,record) ~ ",
             ),
             (
                 "The locks held the door.",
