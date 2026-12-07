@@ -77,11 +77,16 @@
   button.danger:hover { filter: brightness(1.08); }
 {% endblock %}
 {% block content %}
-  <p class="back">{% if from_inbox %}<a href="/inbox">&larr; {{ self.t("Inbox") }}</a>{% else %}<a href="/documents">&larr; {{ self.t("All documents") }}</a>{% endif %}</p>
+  <p class="back">{% if from_inbox %}<a href="/inbox">&larr; {{ self.t("Inbox") }}</a>{% else if let Some(l) = list_query %}<a href="/documents{% if !l.is_empty() %}?{{ l }}{% endif %}">&larr; {{ self.t("Back to the list") }}</a>{% else %}<a href="/documents">&larr; {{ self.t("All documents") }}</a>{% endif %}</p>
   {% if error.is_none() %}{% if newer.is_some() || older.is_some() %}
   <nav class="neighbours" aria-label="{{ self.t("Previous and next document") }}">
+    {% if list_query.is_some() %}
+    {% if let Some(h) = newer %}<a href="{{ self.in_list(h) }}" rel="prev">&larr; {{ self.t("Previous document") }}</a>{% endif %}
+    {% if let Some(h) = older %}<a href="{{ self.in_list(h) }}" rel="next">{{ self.t("Next document") }} &rarr;</a>{% endif %}
+    {% else %}
     {% if let Some(h) = newer %}<a href="/documents/{{ h }}" rel="prev">&larr; {{ self.t("Newer document") }}</a>{% endif %}
     {% if let Some(h) = older %}<a href="/documents/{{ h }}" rel="next">{{ self.t("Older document") }} &rarr;</a>{% endif %}
+    {% endif %}
   </nav>
   {% endif %}{% endif %}
 

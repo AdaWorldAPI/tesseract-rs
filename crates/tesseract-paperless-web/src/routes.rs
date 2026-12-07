@@ -102,6 +102,12 @@ impl DocumentsTemplate {
     }
 }
 impl DocumentDetailTemplate {
+    /// A neighbour's page opened with the same list, so its previous / next
+    /// keep following it.
+    fn in_list(&self, hash: &str) -> String {
+        detail_href_in_list(hash, self.list_query.as_deref().unwrap_or_default())
+    }
+
     fn nav(&self) -> &'static str {
         if self.from_inbox {
             "inbox"
@@ -825,6 +831,9 @@ struct DocumentListItem {
     /// keeping the list's filters and page; empty where there is no pane (the
     /// inbox).
     preview_href: String,
+    /// The link that opens this document with the list it came from, so its
+    /// previous / next follow the list; empty on the inbox.
+    detail_href: String,
 }
 
 /// Characters of document text shown as a list preview.
@@ -869,7 +878,14 @@ impl DocumentListItem {
             confidence: confidence_str(r.mean_confidence, text),
             low_confidence: r.low_confidence,
             preview_href: String::new(),
+            detail_href: String::new(),
         }
+    }
+
+    /// The row with its document link set.
+    fn with_detail_href(mut self, href: String) -> Self {
+        self.detail_href = href;
+        self
     }
 
     /// The row with its preview-pane link set.
@@ -922,6 +938,8 @@ struct ActiveTag {
 /// The document shown in the preview pane.
 struct PreviewView {
     hash_hex: String,
+    /// The document page, opened with the list it came from.
+    detail_href: String,
     filename: String,
     /// Whether the original is kept: without it there is no preview image and
     /// no archive PDF, only the document page.
@@ -1297,6 +1315,45 @@ fn documents_href(query: &str, f: &ListFilter) -> String {
     }
 }
 
+/// The list's own query: the filters, plus the document a "more like this"
+/// list is about (kept out of `filter_query`, which a saved view stores).
+fn list_query_of(filter_query: &str, more_like: Option<&str>) -> String {
+    match more_like {
+        Some(h) if filter_query.is_empty() => format!("more_like={}", pct(h)),
+        Some(h) => format!("{filter_query}&more_like={}", pct(h)),
+        None => filter_query.to_string(),
+    }
+}
+
+/// A document's page opened from a list: its previous / next then follow
+/// that list. `list_query` is the list's own query ([`list_query_of`]).
+fn detail_href_in_list(hash: &str, list_query: &str) -> String {
+    format!("/documents/{hash}?list={}", pct(list_query))
+}
+
+/// The list query a document page was opened with, parsed back into the
+/// fields the document list reads. Unknown keys are ignored; `page` and
+/// `preview` do not change which documents the list holds.
+fn parse_list_query(list: &str) -> DocumentsQuery {
+    let mut q = DocumentsQuery::default();
+    for (k, v) in url::form_urlencoded::parse(list.as_bytes()) {
+        let v = Some(v.into_owned());
+        match k.as_ref() {
+            "q" => q.q = v,
+            "correspondent" => q.correspondent = v,
+            "document_type" => q.document_type = v,
+            "tags" => q.tags = v,
+            "tag_add" => q.tag_add = v,
+            "added_from" => q.added_from = v,
+            "added_to" => q.added_to = v,
+            "sort" => q.sort = v,
+            "more_like" => q.more_like = v,
+            _ => {}
+        }
+    }
+    q
+}
+
 /// The document list's link up to where `page=` goes.
 fn documents_page_base(filter_query: &str) -> String {
     if filter_query.is_empty() {
@@ -1451,6 +1508,40 @@ fn archive_neighbours(rows: &[DocumentRow], hash: &str) -> (Option<String>, Opti
     (newer, older)
 }
 
+/// The documents before and after `hash` in a list, in its order:
+/// `(previous, next)`. `None` when `hash` is not in the list.
+fn list_neighbours(rows: &[DocumentRow], hash: &str) -> Option<(Option<String>, Option<String>)> {
+    let i = rows.iter().position(|r| r.content_sha256_hex == hash)?;
+    let previous = i.checked_sub(1).map(|j| rows[j].content_sha256_hex.clone());
+    let next = rows.get(i + 1).map(|r| r.content_sha256_hex.clone());
+    Some((previous, next))
+}
+
+/// The documents of the list a document page was opened from, in list order,
+/// and that list's canonical query (rebuilt from what was parsed, never the
+/// raw text). The selection is the document list's own: the same search,
+/// filters, order and "more like this".
+async fn list_selection(
+    state: &Arc<AppState>,
+    scope: &Scope,
+    list: &str,
+) -> Result<(Vec<DocumentRow>, String), String> {
+    let q = parse_list_query(list);
+    let more_like = non_empty(&q.more_like).map(str::to_string);
+    let query = if more_like.is_some() {
+        String::new()
+    } else {
+        non_empty(&q.q).unwrap_or_default().to_string()
+    };
+    let (filter, _) = ListFilter::from_query(&q);
+    let canonical = list_query_of(&filter_query(&query, &filter), more_like.as_deref());
+    let rows = match &more_like {
+        Some(h) => select_similar(state, scope, h, &filter).await?.0,
+        None => select_listed(state, scope, &query, &filter).await?.0,
+    };
+    Ok((rows, canonical))
+}
+
 /// The document list: every document the caller may see that matches the
 /// search text and every filter, in the chosen order, `PAGE_SIZE` to a page.
 /// Without a search the order is the chosen one (newest first by default); with
@@ -1536,6 +1627,7 @@ async fn documents(
             has_original: ContentSha256::from_hex(&r.content_sha256_hex)
                 .is_some_and(|k| state.blobs.contains(&k)),
             hash_hex: r.content_sha256_hex.clone(),
+            detail_href: String::new(),
             filename: r
                 .filename
                 .clone()
@@ -1543,11 +1635,10 @@ async fn documents(
         });
     // The list's own query: the filters, plus the document a "more like this"
     // list is about. Kept out of `filter_query`, which a saved view stores.
-    let list_query = match &more_like {
-        Some(h) if view.filter_query.is_empty() => format!("more_like={}", pct(h)),
-        Some(h) => format!("{}&more_like={}", view.filter_query, pct(h)),
-        None => view.filter_query.clone(),
-    };
+    let list_query = list_query_of(&view.filter_query, more_like.as_deref());
+    if let Some(p) = view.preview.as_mut() {
+        p.detail_href = detail_href_in_list(&p.hash_hex, &list_query);
+    }
     let base = documents_page_base(&list_query);
     let pager = Pager::sized(
         total,
@@ -1569,11 +1660,12 @@ async fn documents(
         .take(PAGE_SIZE)
         .map(|r| {
             let href = format!("{base}page={page}&preview={}", r.content_sha256_hex);
+            let detail = detail_href_in_list(&r.content_sha256_hex, &list_query);
             let item = match &hits {
                 Some(results) => DocumentListItem::from_search_hit(r, results),
                 None => DocumentListItem::from(r),
             };
-            item.with_preview_href(href)
+            item.with_preview_href(href).with_detail_href(detail)
         })
         .collect();
 
@@ -1884,10 +1976,15 @@ struct DocumentDetailTemplate {
     history: Vec<HistoryView>,
     /// The document's share links, oldest first.
     share_links: Vec<ShareLinkView>,
-    /// The next newer and next older document the caller may see, in archive
-    /// order (paperless-ngx's previous / next).
+    /// The documents before and after this one: in the list the page was
+    /// opened from, or else the next newer and next older document the caller
+    /// may see, in archive order (paperless-ngx's previous / next).
     newer: Option<String>,
     older: Option<String>,
+    /// The list the page was opened from, as its canonical query: the
+    /// neighbour links keep it and the back link returns to it. `None`: no
+    /// list, the neighbours are in archive order.
+    list_query: Option<String>,
     /// The storage paths that can be chosen (not retired), plus the current one.
     storage_path_options: Vec<PathOption>,
     /// The document's storage path filled in; empty without one.
@@ -2200,6 +2297,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         share_links: Vec::new(),
         newer: None,
         older: None,
+        list_query: None,
         storage_path_options: Vec::new(),
         rendered_path: String::new(),
         custom_fields: Vec::new(),
@@ -2211,6 +2309,9 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
 struct DetailQuery {
     /// `inbox` when opened from the inbox; anything else is ignored.
     from: Option<String>,
+    /// The query of the document list the page was opened from: previous /
+    /// next then follow that list instead of the archive order.
+    list: Option<String>,
 }
 
 async fn document_detail(
@@ -2411,13 +2512,31 @@ async fn document_detail_page(
         })
         .collect();
     // Display only: without the neighbour scan the page renders without its
-    // newer/older links.
-    let (newer, older) = match visible_rows(state, scope).await {
-        Ok(rows) => archive_neighbours(&rows, &hash),
-        Err(e) => {
-            eprintln!("document detail: neighbour lookup failed: {e} (no newer/older links)");
-            (None, None)
-        }
+    // newer/older links. Opened from a list that still holds the document,
+    // the neighbours are the list's; otherwise (no list, or the document has
+    // left it, e.g. a filter no longer matches) they are the archive order.
+    let in_list = match dq.list.as_deref() {
+        Some(list) => match list_selection(state, scope, list).await {
+            Ok((rows, canonical)) => list_neighbours(&rows, &hash).map(|(p, n)| (p, n, canonical)),
+            Err(e) => {
+                eprintln!("document detail: list neighbour lookup failed: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+    let (newer, older, list_query) = match in_list {
+        Some((p, n, canonical)) => (p, n, Some(canonical)),
+        None => match visible_rows(state, scope).await {
+            Ok(rows) => {
+                let (newer, older) = archive_neighbours(&rows, &hash);
+                (newer, older, None)
+            }
+            Err(e) => {
+                eprintln!("document detail: neighbour lookup failed: {e} (no newer/older links)");
+                (None, None, None)
+            }
+        },
     };
     let (suggestions, suggestions_note) = suggestions_for(state, &row, &assigns);
     let has_original =
@@ -2471,6 +2590,7 @@ async fn document_detail_page(
         share_links,
         newer,
         older,
+        list_query,
         storage_path_options,
         rendered_path,
         custom_fields,
@@ -8417,7 +8537,9 @@ mod tests {
         let (_, _, body) = send(&h, get_req(&format!("/documents?preview={hash}"))).await;
         assert!(!body.contains("<img class=\"preview\""), "{body}");
         assert!(!body.contains(&format!("/documents/{hash}/archive.pdf")));
-        assert!(body.contains(&format!("<a href=\"/documents/{hash}\">")));
+        // The page link keeps the (here empty) list, so previous / next
+        // follow it.
+        assert!(body.contains(&format!("<a href=\"/documents/{hash}?list=\">")));
         assert!(
             body.contains("Laden Sie dieselbe Datei erneut hoch"),
             "{body}"
@@ -9130,7 +9252,7 @@ mod tests {
 
         let uri = format!("/documents?more_like={source}");
         let (_, _, body) = send(&h, as_role(get_req(&uri), "paperless.k01")).await;
-        let at = |hash: &str| body.find(&format!("/documents/{hash}\""));
+        let at = |hash: &str| body.find(&format!("/documents/{hash}?list="));
         assert!(body.contains("Dokumente ähnlich wie"), "{body}");
         let (c, f) = (
             at(&close).expect("close listed"),
@@ -10887,7 +11009,110 @@ mod tests {
         let tail = format!("\" rel=\"{rel}\"");
         let end = body.find(&tail)?;
         let start = body[..end].rfind("/documents/")? + "/documents/".len();
-        Some(body[start..end].to_string())
+        let link = &body[start..end];
+        Some(link.split('?').next().unwrap_or(link).to_string())
+    }
+
+    /// Seed a document with its own filename, ingested at `at_ms`.
+    async fn seed_named(h: &Harness, name: &str, at_ms: i64) -> String {
+        let hash = ContentSha256::of(name.as_bytes());
+        h.state
+            .store
+            .put(&hash, Some(name), 90, false, &sample_ir(), at_ms, None)
+            .await
+            .expect("put");
+        format!("{hash:?}")
+    }
+
+    /// Opened from a list sorted by title, the neighbours are the list's,
+    /// not the archive's: `b` sits between `a` and `c` by title, while by
+    /// archive order (newest first) it is the newest with `a` after it. The
+    /// links keep the list and the back link returns to it.
+    /// Disable: ignore `dq.list` in `document_detail_page` (always archive
+    /// order).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighbours_follow_the_list_the_document_was_opened_from() {
+        let h = harness().await;
+        let c = seed_named(&h, "c.png", 1_000).await;
+        let a = seed_named(&h, "a.png", 2_000).await;
+        let b = seed_named(&h, "b.png", 3_000).await;
+
+        let (_, _, body) = send(&h, get_req(&format!("/documents/{b}"))).await;
+        assert_eq!(newer_link(&body), None, "archive: b is the newest");
+        assert_eq!(older_link(&body).as_deref(), Some(a.as_str()));
+
+        let (_, _, body) = send(
+            &h,
+            get_req(&format!("/documents/{b}?list=sort%3Dtitle_asc")),
+        )
+        .await;
+        assert_eq!(newer_link(&body).as_deref(), Some(a.as_str()));
+        assert_eq!(older_link(&body).as_deref(), Some(c.as_str()));
+        assert!(
+            body.contains(&format!(
+                "/documents/{c}?list=sort%3Dtitle_asc\" rel=\"next\""
+            )),
+            "the next link keeps the list"
+        );
+        assert!(
+            body.contains("href=\"/documents?sort=title_asc\""),
+            "the back link returns to the list"
+        );
+    }
+
+    /// A list that no longer holds the document (here: a filter nothing
+    /// matches) falls back to the archive order and its labels.
+    /// Disable: keep the list, with no neighbours, when it does not hold the
+    /// document.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_without_the_document_falls_back_to_archive_order() {
+        let h = harness().await;
+        let old = seed_named(&h, "old.png", 1_000).await;
+        let mid = seed_named(&h, "mid.png", 2_000).await;
+        let new = seed_named(&h, "new.png", 3_000).await;
+        let (_, _, body) = send(
+            &h,
+            get_req(&format!("/documents/{mid}?list=correspondent%3D999")),
+        )
+        .await;
+        assert_eq!(newer_link(&body).as_deref(), Some(new.as_str()));
+        assert_eq!(older_link(&body).as_deref(), Some(old.as_str()));
+        assert!(!body.contains("?list="), "no list is kept");
+    }
+
+    /// The document list links each document with its own query, so the
+    /// detail page knows the list.
+    /// Disable: drop `.with_detail_href(detail)` in `documents`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_links_documents_with_the_list_query() {
+        let h = harness().await;
+        let a = seed_named(&h, "a.png", 1_000).await;
+        let (_, _, body) = send(&h, get_req("/documents?sort=title_asc")).await;
+        assert!(
+            body.contains(&format!("href=\"/documents/{a}?list=sort%3Dtitle_asc\"")),
+            "the list links the document with its query"
+        );
+    }
+
+    /// The list a page was opened from is the caller's own: a scoped caller
+    /// gets no neighbour from another customer through `list=` either.
+    /// Disable: pass `&Scope::All` to `list_selection`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_neighbours_skip_documents_outside_the_scope() {
+        let h = harness_with(Some(POLICY)).await;
+        let (k01, k02, none) = three_customers(&h).await;
+        let (_, _, body) = send(
+            &h,
+            as_role(get_req(&format!("/documents/{k01}?list=")), "paperless.k01"),
+        )
+        .await;
+        assert_eq!(newer_link(&body), None);
+        assert_eq!(older_link(&body), None);
+        assert!(
+            !body.contains(k02.as_str()),
+            "another customer's document leaked"
+        );
+        assert!(!body.contains(none.as_str()), "an unfiled document leaked");
     }
 
     /// The middle document links to the newer and the older one; the newest
