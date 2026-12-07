@@ -79,7 +79,8 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | Mark reviewed (inbox) | `POST …/review` | ✅ ("next" goes to the next unreviewed document) |
 | Previous / next document | "Newer document" / "Older document" links above the heading | ◐ archive order (newest first; same-millisecond ties by hash) over the documents the caller may see; paperless-ngx follows the current list view and its filters, ours does not |
 | Share link | the "Share links" card: create (file, expiry), list, delete | ◐ see `/share-links` |
-| Print, email, more like this | — | ✗ |
+| More like this | "More like this" link on the document page → `/documents?more_like=<hash>` | ◐ lists the documents sharing the most distinctive words of this one, most similar first: the 25 terms with the highest term frequency times inverse document frequency, English and German stopwords removed (Tantivy's more-like-this query over the plain text field). The document itself is never listed; the list's filters and sort order still apply and the search text is ignored. A document the caller may not see, a trashed one and an unknown hash show the same "No such document." |
+| Print, email | — | ✗ |
 | Edit PDF, rotate, split, merge, remove password, reprocess | — | ✗ |
 
 ## Document list actions
@@ -88,7 +89,7 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 |---|---|---|
 | Full-text search | `/documents?q=` | ✅ ranked, snippets |
 | Filter by correspondent / type / tag (`clickTag` …) | `/documents?correspondent=&document_type=&tags=`, or the desktop folder of one definition | ✓ combined filters in the list; tag chips remove one tag |
-| Bulk select and bulk edit (tags, correspondent, type, permissions, delete, download, merge, rotate, reprocess, email) | — | ✗ |
+| Bulk select and bulk edit (tags, correspondent, type, permissions, delete, download, merge, rotate, reprocess, email) | checkboxes on the list + `POST /documents/bulk` | ◐ assign or remove a tag, correspondent or document type, or move to the trash, for up to two list pages of selected documents; every selected document must be visible to the caller, checked under its lock; one history row per document. No permissions, download, merge, rotate, reprocess or email. |
 | Save view / save view as | `POST /views` (name, query) from the form above the list | ◐ saves the current search text and filters (correspondent, type, tags, added-date range, sort order) under a name of 1 to 128 characters; a blank name, a bad date or an over-long query is a 400 and writes nothing. No "save as" over an existing view, no sharing between users, no column choice, no page size. |
 
 ## Codegraph: what the compiler facts can show about these click paths

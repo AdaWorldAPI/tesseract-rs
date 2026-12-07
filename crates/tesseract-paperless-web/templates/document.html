@@ -97,6 +97,7 @@
     <span>{{ self.t("confidence") }} {{ confidence }}{% if low_confidence %} <span class="low-conf">({{ self.t("low") }})</span>{% endif %}</span>
     <span>{{ self.t("ingested") }} {{ ingested_at }}</span>
     <span class="hash">{{ hash_hex }}</span>
+    <a href="/documents?more_like={{ hash_hex }}">{{ self.t("More like this") }}</a>
   </div>
   <div class="a2-duo doc-duo">
   <section class="pane pane-folders">
