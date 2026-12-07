@@ -72,7 +72,10 @@ index 7a6c1b9..9dccc6b 100644
 +    /// Open a history at `generation`; only earlier observations can be read.
 +    #[must_use]
 +    pub fn new(generation: u64) -> Self {
-+        Self { generation, observations: Vec::new() }
++        Self {
++            generation,
++            observations: Vec::new(),
++        }
 +    }
 +
 +    /// Close the current generation and make its observations visible later.
@@ -82,19 +85,32 @@ index 7a6c1b9..9dccc6b 100644
 +
 +    /// Record only a landed decision with an actual belief. Returns false for
 +    /// an open/unbacked correction or a duplicate observation receipt.
-+    pub fn record(&mut self, observation_id: impl Into<String>, correction: &ConsistencyCorrection) -> bool {
++    pub fn record(
++        &mut self,
++        observation_id: impl Into<String>,
++        correction: &ConsistencyCorrection,
++    ) -> bool {
 +        let observation_id = observation_id.into();
-+        if self.observations.iter().any(|o| o.observation_id == observation_id) {
++        if self
++            .observations
++            .iter()
++            .any(|o| o.observation_id == observation_id)
++        {
 +            return false;
 +        }
-+        let (Some(candidate), Some(landed)) = (&correction.lexical_candidate, correction.landed) else {
++        let (Some(candidate), Some(landed)) = (&correction.lexical_candidate, correction.landed)
++        else {
 +            return false;
 +        };
 +        let endorsed = correction.lanes.1 == Some(landed);
 +        if !endorsed && correction.lanes.0 != landed {
 +            return false;
 +        }
-+        let Some(mut belief) = (if endorsed { correction.beliefs.1 } else { correction.beliefs.0 }) else {
++        let Some(mut belief) = (if endorsed {
++            correction.beliefs.1
++        } else {
++            correction.beliefs.0
++        }) else {
 +            return false;
 +        };
 +        belief.set_w_slot(0);
@@ -118,19 +134,29 @@ index 7a6c1b9..9dccc6b 100644
 +    fn matching(&self, role: Role, original: &str, candidate: &str) -> Vec<CorrectionObservation> {
 +        let original = GraphEngine::normalize(original);
 +        let candidate = GraphEngine::normalize(candidate);
-+        self.observations.iter().filter(|o| {
-+            o.generation < self.generation && o.role == role
-+                && o.original == original && o.candidate == candidate
-+        }).cloned().collect()
++        self.observations
++            .iter()
++            .filter(|o| {
++                o.generation < self.generation
++                    && o.role == role
++                    && o.original == original
++                    && o.candidate == candidate
++            })
++            .cloned()
++            .collect()
 +    }
 +
 +    /// Number of recorded observations, including not-yet-admitted ones.
 +    #[must_use]
-+    pub fn len(&self) -> usize { self.observations.len() }
++    pub fn len(&self) -> usize {
++        self.observations.len()
++    }
 +
 +    /// Whether no observations have been recorded.
 +    #[must_use]
-+    pub fn is_empty(&self) -> bool { self.observations.is_empty() }
++    pub fn is_empty(&self) -> bool {
++        self.observations.is_empty()
++    }
  }
  
  /// Failure loading a [`GraphEngine`]'s data assets.
@@ -168,9 +194,13 @@ index 7a6c1b9..9dccc6b 100644
 +                            let observations = history.matching(role, text, candidate);
 +                            let mut offers = Vec::new();
 +                            for observation in observations {
-+                                let Ok((slot, _)) = pool.branch(next_thought, None) else { continue };
++                                let Ok((slot, _)) = pool.branch(next_thought, None) else {
++                                    continue;
++                                };
 +                                next_thought += 1;
-+                                if pool.set_edge(slot, observation.belief).is_err() { continue; }
++                                if pool.set_edge(slot, observation.belief).is_err() {
++                                    continue;
++                                }
 +                                let Ok(belief) = pool.edge(slot) else { continue };
 +                                offers.push((observation.endorsed, slot.index, Some(belief)));
 +                                read_back.push(CorrectionReadBack {
@@ -190,7 +220,9 @@ index 7a6c1b9..9dccc6b 100644
 +                    // A recalled correction has its own historical lane. Keep
 +                    // `endorsed` true for it, while `landed` remains the actual
 +                    // lane returned by the resolver.
-+                    endorsed |= read_back.iter().any(|r| r.endorsed && landed == Some(r.lane));
++                    endorsed |= read_back
++                        .iter()
++                        .any(|r| r.endorsed && landed == Some(r.lane));
  
                      corrections.push(ConsistencyCorrection {
                          line_indices: triple.line_indices.clone(),
@@ -253,7 +285,10 @@ index 7a6c1b9..9dccc6b 100644
 +        let overlay = branch_overlay(&[c], &overlay_page());
 +        assert_eq!(overlay.records[0].offers.len(), 3);
 +        assert_eq!(overlay.records[0].offers[2].lane, 9);
-+        assert_eq!(overlay.records[0].outcome, BranchOutcome::Landed { lane: 9 });
++        assert_eq!(
++            overlay.records[0].outcome,
++            BranchOutcome::Landed { lane: 9 }
++        );
 +    }
 +
      #[test]
@@ -274,7 +309,10 @@ index 7a6c1b9..9dccc6b 100644
 +        assert_eq!(saved.original, "grasz");
 +        assert_eq!(saved.candidate, "grass");
 +        assert_eq!(saved.belief.w_slot(), 0);
-+        assert_eq!(CausalEdge64::from_le_bytes(saved.belief.to_le_bytes()), saved.belief);
++        assert_eq!(
++            CausalEdge64::from_le_bytes(saved.belief.to_le_bytes()),
++            saved.belief
++        );
 +        assert_eq!(history.matching(Role::Object, "Grasz.", "grass").len(), 0);
 +        history.advance();
 +        assert_eq!(history.matching(Role::Object, "Grasz.", "GRASS").len(), 1);
@@ -288,13 +326,16 @@ index 7a6c1b9..9dccc6b 100644
 +            eprintln!("exact history readback: skipping — real cam96 data assets not present");
 +            return;
 +        };
-+        let Some(page) = real_page() else { return; };
++        let Some(page) = real_page() else {
++            return;
++        };
 +        let engine = GraphEngine::from_paths(&vocab_dir, &bible_vocab, &codebook, &codes)
 +            .expect("load real assets");
 +        let (_, baseline) = engine.recover(&page, 100.0);
-+        let Some(target) = baseline.iter().find(|c| {
-+            c.landed.is_none() && c.lexical_candidate.is_some()
-+        }) else {
++        let Some(target) = baseline
++            .iter()
++            .find(|c| c.landed.is_none() && c.lexical_candidate.is_some())
++        else {
 +            panic!("real page needs an open correction with a lexical candidate");
 +        };
 +        let observation = |endorsed: bool| CorrectionObservation {
@@ -307,7 +348,8 @@ index 7a6c1b9..9dccc6b 100644
 +            belief: GraphEngine::similarity_belief(0.8, 3),
 +        };
 +        let same = |c: &ConsistencyCorrection| {
-+            c.role == target.role && c.original == target.original
++            c.role == target.role
++                && c.original == target.original
 +                && c.line_indices == target.line_indices
 +        };
 +
