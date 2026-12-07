@@ -162,11 +162,16 @@
   </div>
   {% endif %}
 
+  {% if let Some(ml) = filters.more_like %}
+  <p class="more-like">{{ self.t("Documents like") }} &ldquo;<a href="/documents/{{ ml.hash_hex }}">{{ ml.title }}</a>&rdquo;, {{ self.t("most similar first.") }} <a href="/documents">{{ self.t("Show all documents") }}</a></p>
+  {% endif %}
   <p class="count">{{ count }} {% if count == 1 %}{{ self.t("document") }}{% else %}{{ self.t("documents") }}{% endif %}{% if !query.is_empty() %} {{ self.t("matching") }} &ldquo;{{ query }}&rdquo;{% endif %}{% if nav == "inbox" %} {{ self.t("to review") }}{% endif %}</p>
 
   {% if documents.is_empty() %}
   {% if nav == "inbox" %}
   <p class="empty">{{ self.t("Nothing to review.") }}</p>
+  {% else if filters.more_like.is_some() %}
+  <p class="empty">{{ self.t("No similar documents.") }}</p>
   {% else if filters.filtered || !query.is_empty() %}
   <p class="empty">{{ self.t("No documents match these filters.") }}</p>
   {% else %}

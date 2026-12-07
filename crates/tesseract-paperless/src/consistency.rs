@@ -63,25 +63,25 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use deepnsm_v2::coca::{fsm_pos_tag, reading_set};
-use deepnsm_v2::codebook::{CodebookError, load_cam96_codes, load_cam96_space};
-use deepnsm_v2::fsm::{Pos as V2Pos, PosSet, Reading, parse_readings};
+use deepnsm_v2::codebook::{load_cam96_codes, load_cam96_space, CodebookError};
+use deepnsm_v2::fsm::{parse_readings, Pos as V2Pos, PosSet, Reading};
 #[cfg(test)]
-use deepnsm_v2::fsm::{Tagged, parse_to_spo};
-use deepnsm_v2::lexical::{LexicalEvidence, load_word_forms_csv};
+use deepnsm_v2::fsm::{parse_to_spo, Tagged};
+use deepnsm_v2::lexical::{load_word_forms_csv, LexicalEvidence};
 use deepnsm_v2::vocab::WordId;
 use deepnsm_v2::{Nsm, PaletteVocab};
 
-use lance_graph_thought_git::resolve::{Decision, certification_rank, decide, expectation_key};
+use lance_graph_thought_git::resolve::{certification_rank, decide, expectation_key, Decision};
 use lance_graph_thought_git::slots::{Eviction, Slot, SlotPool};
 use ogar_doc_ir::area::addresses;
 use ogar_doc_ir::branch::{AreaBranches, BranchOffer, BranchOutcome};
 use ogar_from_docv1::quantize_px;
-#[cfg(test)]
-use tesseract_ogar::PoS as V1Pos;
-use tesseract_ogar::correction::{CorrectionPolicy, Lexicon, suggest};
+use tesseract_ogar::correction::{suggest, CorrectionPolicy, Lexicon};
 pub use tesseract_ogar::reasoning::{CausalEdge64, CausalMask};
 use tesseract_ogar::reasoning::{ReasoningError, SentenceReasoner};
-use tesseract_ogar::sentences::{AssembledSentence, assemble_sentences};
+use tesseract_ogar::sentences::{assemble_sentences, AssembledSentence};
+#[cfg(test)]
+use tesseract_ogar::PoS as V1Pos;
 use tesseract_ogar::{DocPage, Token as V1Token};
 
 /// Which SPO role a word occupies — the address a [`ConsistencyCorrection`]
@@ -1061,11 +1061,9 @@ impl GraphEngine {
                     let mut endorsed = fix_slot.is_some_and(|slot| landed == Some(slot.index));
                     if let Some(polarity) = historical_polarity {
                         endorsed = polarity;
-                        debug_assert!(
-                            read_back
-                                .iter()
-                                .all(|observation| observation.slot == historical_slot)
-                        );
+                        debug_assert!(read_back
+                            .iter()
+                            .all(|observation| observation.slot == historical_slot));
                     }
                     let history_edge = historical_slot.map(|slot| {
                         pool.edge(slot)
@@ -2042,9 +2040,7 @@ mod tests {
         assert!(history.is_empty());
 
         let mut register_only = correction((0, 0, 1, 1), Some("Grass"), (5, Some(6)), Some(9));
-        register_only.history_edge = Some(
-            GraphEngine::similarity_belief(0.8, 3).with_w_slot(9),
-        );
+        register_only.history_edge = Some(GraphEngine::similarity_belief(0.8, 3).with_w_slot(9));
         assert!(
             !history.record("document-2/token-8", &register_only),
             "resident historical state is sufficient to reject recursive reinforcement"
@@ -2204,10 +2200,8 @@ mod tests {
             .expect("load real assets");
         // Keep the native FSM vocabulary and evidence intact. Restrict only the
         // correction guard's lexicon so the known subject can offer these edits.
-        engine.lexicon = Lexicon::from_words([
-            ("horse".to_string(), 100),
-            ("mouse".to_string(), 90),
-        ]);
+        engine.lexicon =
+            Lexicon::from_words([("horse".to_string(), 100), ("mouse".to_string(), 90)]);
         let threshold = 100.0;
         let mut page = real_page()
             .expect("explicit O1 integration test requires corpus/model and page_01.pgm");
@@ -2265,7 +2259,9 @@ mod tests {
         assert_eq!(recalled.history[0].observation_id, "document-1/token-3");
         assert_eq!(recalled.history[0].generation, 0);
         assert_eq!(recalled.history[0].belief.w_slot(), 0);
-        let resident = recalled.history_edge.expect("landed history has a register");
+        let resident = recalled
+            .history_edge
+            .expect("landed history has a register");
         assert_eq!(resident.w_slot(), recalled.landed.unwrap());
         assert_eq!(resident.with_w_slot(0), recalled.history[0].belief);
 

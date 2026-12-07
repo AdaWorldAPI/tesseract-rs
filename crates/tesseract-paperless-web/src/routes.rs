@@ -970,6 +970,14 @@ struct FilterView {
     /// The list's query string with its page, carried by the bulk form so the
     /// list it returns to is the one it was sent from.
     bulk_back: String,
+    /// Set when the list shows the documents like one document.
+    more_like: Option<MoreLikeView>,
+}
+
+/// The document a "more like this" list is about.
+struct MoreLikeView {
+    hash_hex: String,
+    title: String,
 }
 
 /// The order of the document list.
@@ -1033,6 +1041,9 @@ struct DocumentsQuery {
     page: Option<String>,
     /// The hash of the document shown in the preview pane.
     preview: Option<String>,
+    /// List the documents like this one (its hash), most similar first:
+    /// paperless-ngx's "more like this". The search text is then ignored.
+    more_like: Option<String>,
 }
 
 /// `v` trimmed, or `None` for an absent or blank value.
@@ -1369,6 +1380,7 @@ impl FilterView {
             bulk_document_types: active(MetaKind::DocumentType),
             bulk_tags: active(MetaKind::Tag),
             bulk_back: String::new(),
+            more_like: None,
         }
     }
 }
@@ -1448,12 +1460,17 @@ async fn documents(
     caller: Option<Extension<Caller>>,
     Query(q): Query<DocumentsQuery>,
 ) -> Html<String> {
+    let more_like = non_empty(&q.more_like).map(str::to_string);
     // Trimmed once: a whitespace-only search is no search, everywhere below.
-    let query =
+    // A "more like this" list ignores the search text.
+    let query = if more_like.is_some() {
+        String::new()
+    } else {
         q.q.as_deref()
             .map(str::trim)
             .unwrap_or_default()
-            .to_string();
+            .to_string()
+    };
     let scope = scope_of(&state, caller.as_ref());
     let (filter, problems) = ListFilter::from_query(&q);
     let problem = (!problems.is_empty()).then(|| problems.join("; "));
@@ -1489,9 +1506,22 @@ async fn documents(
         }
         Err(e) => eprintln!("documents: saved views read failed: {e}"),
     }
-    let (selected, hits) = match select_listed(&state, &scope, &query, &filter).await {
-        Ok(r) => r,
-        Err(e) => return documents_error(query, view, e),
+    let (selected, hits) = if let Some(hash) = &more_like {
+        match select_similar(&state, &scope, hash, &filter).await {
+            Ok((rows, title)) => {
+                view.more_like = Some(MoreLikeView {
+                    hash_hex: hash.clone(),
+                    title,
+                });
+                (rows, None)
+            }
+            Err(e) => return documents_error(query, view, e),
+        }
+    } else {
+        match select_listed(&state, &scope, &query, &filter).await {
+            Ok(r) => r,
+            Err(e) => return documents_error(query, view, e),
+        }
     };
 
     let total = selected.len();
@@ -1511,7 +1541,14 @@ async fn documents(
                 .clone()
                 .unwrap_or_else(|| "(untitled)".to_string()),
         });
-    let base = documents_page_base(&view.filter_query);
+    // The list's own query: the filters, plus the document a "more like this"
+    // list is about. Kept out of `filter_query`, which a saved view stores.
+    let list_query = match &more_like {
+        Some(h) if view.filter_query.is_empty() => format!("more_like={}", pct(h)),
+        Some(h) => format!("{}&more_like={}", view.filter_query, pct(h)),
+        None => view.filter_query.clone(),
+    };
+    let base = documents_page_base(&list_query);
     let pager = Pager::sized(
         total,
         non_empty(&q.page).and_then(|s| s.parse().ok()),
@@ -1524,7 +1561,7 @@ async fn documents(
             .trim_start_matches("/documents?")
             .to_string()
     } else {
-        view.filter_query.clone()
+        list_query.clone()
     };
     let documents = selected
         .into_iter()
@@ -1633,6 +1670,66 @@ async fn select_listed(
         sort_documents(&mut ordered, order);
     }
     Ok((ordered, Some(results)))
+}
+
+/// The documents like `hash`, most similar first ("more like this"), narrowed
+/// by `filter` and in its order when one is asked for, plus the title of the
+/// document they are like. `hash` must be a document the caller may see: one
+/// that is absent, trashed or another customer's gives the same error.
+async fn select_similar(
+    state: &Arc<AppState>,
+    scope: &Scope,
+    hash: &str,
+    filter: &ListFilter,
+) -> Result<(Vec<DocumentRow>, String), String> {
+    let assignments = if filter.needs_assignments() {
+        state
+            .store
+            .meta()
+            .all_assignments()
+            .await
+            .map_err(|e| format!("archive read failed: {e}"))?
+    } else {
+        Vec::new()
+    };
+    let mut rows = visible_rows(state, scope)
+        .await
+        .map_err(|e| format!("archive read failed: {e}"))?;
+    match state.store.meta().all_details().await {
+        Ok(details) => overlay_titles(&mut rows, &details),
+        Err(e) => eprintln!("documents: details read failed: {e} (filenames shown)"),
+    }
+    let Some(source) = rows.iter().find(|r| r.content_sha256_hex == hash) else {
+        return Err("No such document.".to_string());
+    };
+    let title = source
+        .filename
+        .clone()
+        .unwrap_or_else(|| "(untitled)".to_string());
+    let text = source
+        .text()
+        .map_err(|e| format!("archive read failed: {e}"))?;
+    let st = state.clone();
+    let h = hash.to_string();
+    let hits = match tokio::task::spawn_blocking(move || st.search.more_like_this(&h, &text)).await
+    {
+        Ok(Ok(hits)) => hits,
+        Ok(Err(e)) => return Err(format!("search failed: {e}")),
+        Err(e) => return Err(format!("search task failed: {e}")),
+    };
+    let mut by_hash: HashMap<String, DocumentRow> = rows
+        .into_iter()
+        .map(|r| (r.content_sha256_hex.clone(), r))
+        .collect();
+    let ordered: Vec<DocumentRow> = hits
+        .iter()
+        .filter_map(|hit| by_hash.remove(&hit.hash_hex))
+        .collect();
+    let mut ordered = filter_documents(ordered, &assignments, filter);
+    if let Some(order) = filter.sort {
+        sort_documents(&mut ordered, order);
+    }
+    Ok((ordered, title))
 }
 
 /// One region, flattened for display — the detail page shows a document as a
@@ -8920,6 +9017,64 @@ mod tests {
             StatusCode::FORBIDDEN,
             "no policy, no per-customer API"
         );
+    }
+
+    /// "More like this" lists the documents sharing the source's words, most
+    /// similar first, never the source itself, and pages keep `more_like`.
+    /// A document the caller may not see lists nothing. Disable: list with
+    /// `select_listed` instead, or drop `more_like` from the page base.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn more_like_this_lists_similar_documents() {
+        let h = harness_with(Some(POLICY)).await;
+        let meta = h.state.store.meta();
+        let index = |hash: &str, text: &str| {
+            h.state
+                .search
+                .index_document(hash, "doc.png", text)
+                .expect("index");
+        };
+        // The source's archive text is `sample_ir`'s: "Stadtwerke Rechnung Strom".
+        let source = seed(&h, b"source").await;
+        index(&source, "Stadtwerke Rechnung Strom");
+        let close = seed(&h, b"close").await;
+        index(&close, "Stadtwerke Rechnung Strom Mai");
+        let far = seed(&h, b"far").await;
+        index(&far, "Rechnung Gartenmöbel");
+        let none = seed(&h, b"none").await;
+        index(&none, "Urlaubsfoto vom Strand");
+        let hidden = seed(&h, b"hidden").await;
+        index(&hidden, "Stadtwerke Rechnung Strom Juni");
+        for hash in [&source, &close, &far, &none] {
+            meta.set_customer(hash, Some("K01"), 1).await.expect("k01");
+        }
+        meta.set_customer(&hidden, Some("K02"), 1)
+            .await
+            .expect("k02");
+
+        let uri = format!("/documents?more_like={source}");
+        let (_, _, body) = send(&h, as_role(get_req(&uri), "paperless.k01")).await;
+        let at = |hash: &str| body.find(&format!("/documents/{hash}\""));
+        assert!(body.contains("Dokumente ähnlich wie"), "{body}");
+        let (c, f) = (
+            at(&close).expect("close listed"),
+            at(&far).expect("far listed"),
+        );
+        assert!(c < f, "the closer document ranks first");
+        assert!(at(&none).is_none(), "shares no word: {body}");
+        assert!(at(&hidden).is_none(), "another customer's: {body}");
+        assert!(
+            body.contains("2 Dokumente"),
+            "the source itself is not a hit: {body}"
+        );
+        assert!(
+            body.contains(&format!("name=\"back\" value=\"more_like={source}\"")),
+            "the list's links keep more_like: {body}"
+        );
+
+        let other = format!("/documents?more_like={hidden}");
+        let (_, _, body) = send(&h, as_role(get_req(&other), "paperless.k01")).await;
+        assert!(body.contains("No such document."), "{body}");
+        assert!(!body.contains(&close), "{body}");
     }
 
     /// A scoped caller's search is filtered before it is cut to LIST_LIMIT:

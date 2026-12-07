@@ -84,9 +84,10 @@ use std::sync::Mutex;
 
 use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::directory::MmapDirectory;
-use tantivy::query::{AllQuery, QueryParser};
+use tantivy::query::{AllQuery, MoreLikeThisQuery, QueryParser};
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING, TEXT,
+    Field, IndexRecordOption, OwnedValue, Schema, TextFieldIndexing, TextOptions, Value, STORED,
+    STRING, TEXT,
 };
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{
@@ -165,6 +166,38 @@ pub fn stem_languages_for(text: &str) -> [bool; STEM_LANGUAGES.len()] {
             out[i] = true;
             break;
         }
+    }
+    out
+}
+
+/// Most distinct terms of a document a "more like this" query is built from:
+/// the highest-scoring ones by term frequency and inverse document frequency.
+/// A policy pin, not a measurement.
+pub const MORE_LIKE_THIS_TERMS: usize = 25;
+
+/// Shortest term a "more like this" query uses, in characters. Shorter tokens
+/// are mostly OCR fragments and abbreviations. A policy pin.
+const MORE_LIKE_THIS_MIN_WORD: usize = 3;
+
+/// `text`'s tokens without the English and German Snowball stopwords, joined
+/// by spaces: the words that can tell one document from another.
+fn content_words(text: &str) -> String {
+    let mut builder = TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(LowerCaser)
+        .dynamic();
+    for (_, _, language) in STEM_LANGUAGES {
+        if let Some(stop) = StopWordFilter::new(language) {
+            builder = builder.filter_dynamic(stop);
+        }
+    }
+    let mut analyzer = builder.build();
+    let mut stream = analyzer.token_stream(text);
+    let mut out = String::new();
+    while stream.advance() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&stream.token().text);
     }
     out
 }
@@ -529,6 +562,52 @@ impl SearchIndex {
         self.search_on(&searcher, query_str, limit)
     }
 
+    /// Documents like the one with `hash_hex`, most similar first: paperless-ngx's
+    /// "more like this". `text` is that document's text from the archive (the
+    /// index stores none). The query is built from its words minus English and
+    /// German stopwords: the [`MORE_LIKE_THIS_TERMS`] terms with the highest
+    /// term frequency times inverse document frequency. The document itself is
+    /// never a hit. Without content words there are no hits.
+    ///
+    /// # Errors
+    /// [`SearchError::Tantivy`] on a search failure.
+    pub fn more_like_this(
+        &self,
+        hash_hex: &str,
+        text: &str,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        let words = content_words(text);
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let limit = usize::try_from(searcher.num_docs())
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let query = MoreLikeThisQuery::builder()
+            .with_min_doc_frequency(1)
+            .with_min_term_frequency(1)
+            .with_min_word_length(MORE_LIKE_THIS_MIN_WORD)
+            .with_max_query_terms(MORE_LIKE_THIS_TERMS)
+            .with_document_fields(vec![(self.fields.text, vec![OwnedValue::Str(words)])]);
+        let top_docs = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
+        let mut hits = Vec::with_capacity(top_docs.len());
+        for (score, addr) in top_docs {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let hit = doc
+                .get_first(self.fields.hash)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if hit != hash_hex {
+                hits.push(SearchHit {
+                    hash_hex: hit.to_string(),
+                    score,
+                });
+            }
+        }
+        Ok(hits)
+    }
+
     fn search_on(
         &self,
         searcher: &tantivy::Searcher,
@@ -571,6 +650,60 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let idx = SearchIndex::open_or_create(dir.path()).expect("open_or_create");
         (dir, idx)
+    }
+
+    /// The most similar document ranks first, the document itself is never a
+    /// hit, and one sharing no content word is not returned. Disable: drop the
+    /// self filter, or build the query from the raw text with stopwords.
+    #[test]
+    fn more_like_this_ranks_by_shared_content_words() {
+        let (_dir, idx) = index();
+        let src = "invoice electricity supplier meter reading kilowatt hours";
+        idx.index_document("a", "a.pdf", src).expect("a");
+        idx.index_document(
+            "b",
+            "b.pdf",
+            "electricity invoice meter reading for the kilowatt hours of May",
+        )
+        .expect("b");
+        idx.index_document("c", "c.pdf", "invoice for garden furniture")
+            .expect("c");
+        idx.index_document("d", "d.pdf", "the and of with for a to in")
+            .expect("d");
+        let hits: Vec<String> = idx
+            .more_like_this("a", src)
+            .expect("mlt")
+            .into_iter()
+            .map(|h| h.hash_hex)
+            .collect();
+        assert_eq!(hits.first().map(String::as_str), Some("b"), "{hits:?}");
+        assert!(
+            !hits.contains(&"a".to_string()),
+            "the document itself: {hits:?}"
+        );
+        assert!(
+            hits.contains(&"c".to_string()),
+            "shares 'invoice': {hits:?}"
+        );
+        assert!(!hits.contains(&"d".to_string()), "stopwords only: {hits:?}");
+    }
+
+    /// Stopwords alone build no query. Disable: skip the stopword filter.
+    #[test]
+    fn more_like_this_of_stopwords_only_is_empty() {
+        let (_dir, idx) = index();
+        idx.index_document("a", "a.pdf", "the and of with")
+            .expect("a");
+        idx.index_document("b", "b.pdf", "the and of with for")
+            .expect("b");
+        assert!(idx
+            .more_like_this("a", "the and of with")
+            .expect("mlt")
+            .is_empty());
+        assert_eq!(
+            content_words("Der Vertrag und die Rechnung"),
+            "vertrag rechnung"
+        );
     }
 
     /// `search_every_match` returns every matching document, not a page.
