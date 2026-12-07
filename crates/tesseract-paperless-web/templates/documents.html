@@ -201,7 +201,7 @@
     {% for d in documents %}
     <li class="doc">
       {% if nav != "inbox" %}<label class="pick"><input type="checkbox" form="bulk" name="hash" value="{{ d.hash_hex }}"> {{ self.t("Select") }}</label>{% endif %}
-      <a class="title" href="/documents/{{ d.hash_hex }}{% if nav == "inbox" %}?from=inbox{% endif %}">{{ d.filename }}</a>
+      <a class="title" href="{% if !d.detail_href.is_empty() %}{{ d.detail_href }}{% else %}/documents/{{ d.hash_hex }}{% if nav == "inbox" %}?from=inbox{% endif %}{% endif %}">{{ d.filename }}</a>
       {% if !d.preview_href.is_empty() %}<a class="preview-link" href="{{ d.preview_href }}">{{ self.t("Preview") }}</a>{% endif %}
       {% if let Some(html) = d.snippet_html %}
       <p class="preview">{{ html|safe }}</p>
@@ -233,10 +233,10 @@
     <h2>{{ p.filename }}</h2>
     {% if p.has_original %}
     <img class="preview" src="/documents/{{ p.hash_hex }}/preview" alt="{{ self.t("Preview of the original") }}">
-    <p class="meta"><a href="/documents/{{ p.hash_hex }}">{{ self.t("Open document") }}</a> &middot; <a href="/documents/{{ p.hash_hex }}/archive.pdf">{{ self.t("Open archive PDF") }}</a></p>
+    <p class="meta"><a href="{{ p.detail_href }}">{{ self.t("Open document") }}</a> &middot; <a href="/documents/{{ p.hash_hex }}/archive.pdf">{{ self.t("Open archive PDF") }}</a></p>
     {% else %}
     <p class="note">{{ self.t("The original is not available: this document was stored before originals were kept. Upload the same file again to attach it.") }}</p>
-    <p class="meta"><a href="/documents/{{ p.hash_hex }}">{{ self.t("Open document") }}</a></p>
+    <p class="meta"><a href="{{ p.detail_href }}">{{ self.t("Open document") }}</a></p>
     {% endif %}
     {% else %}
     <p class="empty">{{ self.t("Select a document to preview it.") }}</p>
