@@ -227,6 +227,11 @@ pub struct ConsistencyCorrection {
     /// identifies the single synthesized counterfactual, if one landed; it is
     /// shared by the observations and is not an observation identifier.
     pub history: Vec<CorrectionReadBack>,
+    /// The synthesized thought's complete resident register, read once from
+    /// the native slot before release. Its W names that ephemeral thought;
+    /// every other field is preserved without reconstruction. `None` when no
+    /// historical counterfactual landed.
+    pub history_edge: Option<CausalEdge64>,
 }
 
 /// One frozen correction observation. `observation_id` identifies the event;
@@ -251,8 +256,9 @@ pub struct CorrectionObservation {
 }
 
 /// Provenance for one historical observation that participated in a later
-/// decision. Observation multiplicity is resolved by receipt before any
-/// thought is branched, so observations never consume W slots individually.
+/// decision. `DRⁿ` observation offers are folded by polarity before any `DR²`
+/// thought is branched, so observations never consume W slots or contribute
+/// distinct-thought corroboration individually.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CorrectionReadBack {
     /// Unique receipt of the admitted historical observation.
@@ -307,6 +313,7 @@ impl CorrectionHistory {
     ) -> bool {
         let observation_id = observation_id.into();
         if !correction.history.is_empty()
+            || correction.history_edge.is_some()
             || self
                 .observations
                 .iter()
@@ -618,31 +625,32 @@ impl GraphEngine {
         }
     }
 
-    /// Resolve historical observations by their receipts, then branch only the
-    /// synthesized polarity. This uses the native divergence order for belief
-    /// strength and multiplicity without turning observations into thoughts.
+    /// Fold `DRⁿ` observation offers by polarity before any `DR²` thought is
+    /// branched. The polarity key is not a receipt or W address: repeated
+    /// observations corroborate one offered value at most once in the native
+    /// resolver. Their receipts remain knowledge-level provenance; they never
+    /// become thought identities or thought-cardinality evidence.
     /// At most one W slot is allocated, regardless of observation count.
     fn synthesize_history(
         pool: &mut SlotPool,
         next_thought: &mut u32,
         observations: &[CorrectionObservation],
     ) -> (Option<Slot>, Option<bool>, Vec<CorrectionReadBack>) {
-        let decision = decide(observations.iter().enumerate().map(|(i, observation)| {
+        let decision = decide(observations.iter().map(|observation| {
             (
                 observation.endorsed,
-                i, // Receipt position, not a W lane or durable witness id.
+                observation.endorsed, // Polarity fold key, not a receipt or W lane.
                 Some(observation.belief),
             )
         }));
         let mut landed_polarity = None;
         let slot = match decision {
-            Decision::Lands { value, by } => {
+            Decision::Lands { value, .. } => {
                 landed_polarity = Some(value);
                 let best = observations
                     .iter()
-                    .enumerate()
-                    .filter(|(i, observation)| observation.endorsed == value && by.contains(i))
-                    .map(|(_, observation)| observation.belief)
+                    .filter(|observation| observation.endorsed == value)
+                    .map(|observation| observation.belief)
                     .max_by_key(|belief| (certification_rank(*belief), expectation_key(*belief)))
                     .expect("a landed historical value has at least one belief");
                 let (slot, pressure) = pool
@@ -1059,6 +1067,10 @@ impl GraphEngine {
                                 .all(|observation| observation.slot == historical_slot)
                         );
                     }
+                    let history_edge = historical_slot.map(|slot| {
+                        pool.edge(slot)
+                            .expect("synthesized history remains live until reported")
+                    });
 
                     corrections.push(ConsistencyCorrection {
                         line_indices: triple.line_indices.clone(),
@@ -1074,6 +1086,7 @@ impl GraphEngine {
                         landed,
                         endorsed,
                         history: read_back,
+                        history_edge,
                     });
                     for slot in std::iter::once(keep_slot)
                         .chain(fix_slot)
@@ -1164,22 +1177,16 @@ pub fn branch_overlay(
             offer(c.lanes.0, &c.original, c.beliefs.0),
             offer(fix_lane, candidate, c.beliefs.1),
         ];
-        if let Some(slot) = c.history.iter().find_map(|observation| observation.slot) {
-            let endorsed = c.endorsed;
-            if let Some(mut belief) = c
-                .history
-                .iter()
-                .filter(|observation| observation.endorsed == endorsed)
-                .map(|observation| observation.belief)
-                .max_by_key(|belief| (certification_rank(*belief), expectation_key(*belief)))
-            {
-                belief.set_w_slot(slot.index);
-                offers.push(offer(
-                    slot.index,
-                    if endorsed { candidate } else { &c.original },
-                    Some(belief),
-                ));
-            }
+        if let (Some(slot), Some(belief)) = (
+            c.history.iter().find_map(|observation| observation.slot),
+            c.history_edge,
+        ) {
+            debug_assert_eq!(belief.w_slot(), slot.index);
+            offers.push(offer(
+                slot.index,
+                if c.endorsed { candidate } else { &c.original },
+                Some(belief),
+            ));
         }
         overlay.records.push(AreaBranches {
             addr: *addr,
@@ -1786,6 +1793,7 @@ mod tests {
             landed,
             endorsed: landed.is_some() && landed == lanes.1,
             history: Vec::new(),
+            history_edge: None,
         }
     }
 
@@ -1834,9 +1842,26 @@ mod tests {
                 generation: 0,
             }),
         });
+        let mut resident = GraphEngine::similarity_belief(0.8, 3)
+            .with_epistemic_raw5(3 << 2)
+            .with_novelty_wisdom(7)
+            .with_w_slot(9);
+        resident.set_causal_mask(CausalMask::SPO);
+        c.history_edge = Some(resident);
+        assert_eq!(resident.causal_mask(), CausalMask::SPO);
+        assert_eq!(resident.epistemic_raw5(), 3 << 2);
+        assert_eq!(resident.plasticity().bits(), 7);
         let overlay = branch_overlay(&[c], &overlay_page());
         assert_eq!(overlay.records[0].offers.len(), 3);
         assert_eq!(overlay.records[0].offers[2].lane, 9);
+        assert_eq!(
+            overlay.records[0].offers[2].frequency,
+            resident.frequency_u8()
+        );
+        assert_eq!(
+            overlay.records[0].offers[2].confidence,
+            resident.confidence_u8()
+        );
         assert_eq!(
             overlay.records[0].outcome,
             BranchOutcome::Landed { lane: 9 }
@@ -1895,6 +1920,86 @@ mod tests {
     }
 
     #[test]
+    fn resident_epistemic_state_drives_native_decisions() {
+        let mut pool = SlotPool::new(Eviction::Fifo);
+        let (open, pressure) = pool.branch(0, None).unwrap();
+        assert!(pressure.is_none());
+        let (certified, pressure) = pool.branch(1, None).unwrap();
+        assert!(pressure.is_none());
+        let mut open_belief = GraphEngine::similarity_belief(0.9, 3).with_novelty_wisdom(7);
+        open_belief.set_causal_mask(CausalMask::SO);
+        let mut certified_belief = GraphEngine::similarity_belief(0.8, 3)
+            .with_epistemic_raw5(3 << 2)
+            .with_novelty_wisdom(0);
+        certified_belief.set_causal_mask(CausalMask::SPO);
+        pool.set_edge(open, open_belief).unwrap();
+        pool.set_edge(certified, certified_belief).unwrap();
+
+        // Native resolution consumes the resident registers directly. The
+        // certified state outranks the numerically stronger Open state; no
+        // external epistemic record or observer thought is constructed.
+        let open_resident = pool.edge(open).unwrap();
+        let certified_resident = pool.edge(certified).unwrap();
+        assert_eq!(certification_rank(open_resident), 0);
+        assert_eq!(certification_rank(certified_resident), 3);
+        assert_eq!(pool.live(), 2);
+        let decision = decide([
+            (false, open.index, Some(open_resident)),
+            (true, certified.index, Some(certified_resident)),
+        ]);
+        assert!(matches!(
+            decision,
+            Decision::Lands { value: true, ref by } if *by == vec![certified.index]
+        ));
+        assert_eq!(pool.live(), 2, "resolution allocates no thoughts");
+
+        // SlotPool changes only W: every other resident field survives writes.
+        assert_eq!(open_resident.w_slot(), open.index);
+        assert_eq!(certified_resident.w_slot(), certified.index);
+        assert_eq!(open_resident.with_w_slot(0), open_belief.with_w_slot(0));
+        assert_eq!(
+            certified_resident.with_w_slot(0),
+            certified_belief.with_w_slot(0)
+        );
+        pool.free(open).unwrap();
+        pool.free(certified).unwrap();
+    }
+
+    #[test]
+    fn active_thought_register_projections_allocate_no_observer() {
+        let mut pool = SlotPool::new(Eviction::Fifo);
+        let (associative, pressure) = pool.branch(0, None).unwrap();
+        assert!(pressure.is_none());
+        let (counterfactual, pressure) = pool.branch(1, Some(associative)).unwrap();
+        assert!(pressure.is_none());
+        let mut association = GraphEngine::similarity_belief(0.7, 2).with_novelty_wisdom(7);
+        association.set_causal_mask(CausalMask::SO);
+        let mut intervention = GraphEngine::similarity_belief(0.8, 3)
+            .with_epistemic_raw5(2 << 2)
+            .with_novelty_wisdom(0);
+        intervention.set_causal_mask(CausalMask::PO);
+        pool.set_edge(associative, association).unwrap();
+        pool.set_edge(counterfactual, intervention).unwrap();
+
+        let association = pool.edge(associative).unwrap();
+        let intervention = pool.edge(counterfactual).unwrap();
+        assert!(association.matches_causal_mask(CausalMask::SO));
+        assert!(!association.matches_causal_mask(CausalMask::PO));
+        assert!(association.s_active() && !association.p_active() && association.o_active());
+        assert!(intervention.matches_causal_mask(CausalMask::PO));
+        assert!(!intervention.s_active() && intervention.p_active() && intervention.o_active());
+        assert_eq!(association.plasticity().bits(), 7);
+        assert_eq!(intervention.plasticity().bits(), 0);
+        assert_eq!(intervention.epistemic_raw5(), 2 << 2);
+        assert_eq!(association.w_slot(), associative.index);
+        assert_eq!(intervention.w_slot(), counterfactual.index);
+        assert_eq!(pool.lineage(counterfactual).unwrap().len(), 3);
+        assert_eq!(pool.live(), 2, "inspection needs no observer thought");
+        pool.free(counterfactual).unwrap();
+        pool.free(associative).unwrap();
+    }
+
+    #[test]
     fn history_records_canonical_beliefs_without_w_or_duplicate_receipts() {
         let c = correction((0, 0, 1, 1), Some("Grass"), (5, Some(6)), Some(6));
         let mut history = CorrectionHistory::default();
@@ -1935,6 +2040,16 @@ mod tests {
             "a recall is not a new admissible observation"
         );
         assert!(history.is_empty());
+
+        let mut register_only = correction((0, 0, 1, 1), Some("Grass"), (5, Some(6)), Some(9));
+        register_only.history_edge = Some(
+            GraphEngine::similarity_belief(0.8, 3).with_w_slot(9),
+        );
+        assert!(
+            !history.record("document-2/token-8", &register_only),
+            "resident historical state is sufficient to reject recursive reinforcement"
+        );
+        assert!(history.is_empty());
     }
 
     #[test]
@@ -1958,12 +2073,12 @@ mod tests {
                         } else {
                             !majority
                         },
-                        belief: GraphEngine::similarity_belief(0.8, 3),
+                        belief: GraphEngine::similarity_belief(if i == 0 { 0.9 } else { 0.8 }, 3),
                     })
                     .collect();
                 let (slot, polarity, read_back) =
                     GraphEngine::synthesize_history(&mut pool, &mut next_thought, &observations);
-                let slot = slot.expect("the majority always outranks the minority");
+                let slot = slot.expect("the strongest polarity register lands");
                 assert_eq!(polarity, Some(majority));
                 assert_eq!(
                     pool.live(),
@@ -2050,6 +2165,36 @@ mod tests {
     }
 
     #[test]
+    fn kv_observation_cardinality_is_not_dr2_thought_corroboration() {
+        for majority_count in [2_usize, 10_000] {
+            let observations: Vec<CorrectionObservation> = (0..=majority_count)
+                .map(|i| CorrectionObservation {
+                    observation_id: format!("document-1/token-{i}"),
+                    generation: 0,
+                    role: Role::Object,
+                    original: "grasz".into(),
+                    candidate: "grass".into(),
+                    endorsed: i < majority_count,
+                    belief: GraphEngine::similarity_belief(0.8, 3),
+                })
+                .collect();
+            let mut pool = SlotPool::new(Eviction::Fifo);
+            let (slot, polarity, read_back) =
+                GraphEngine::synthesize_history(&mut pool, &mut 0, &observations);
+            assert_eq!(slot, None, "DRⁿ receipt count is not DR² corroboration");
+            assert_eq!(polarity, None, "equal folded registers stay open");
+            assert_eq!(pool.live(), 0, "an open fold branches no thought");
+            assert_eq!(read_back.len(), majority_count + 1);
+            assert!(read_back.iter().all(|r| r.slot.is_none()));
+            assert_eq!(
+                read_back.iter().filter(|r| r.endorsed).count(),
+                majority_count,
+                "knowledge-level multiplicity remains intact as provenance"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires the sibling lance-graph vocabulary and DEEPNSM_V2_CAM96_DIR assets"]
     fn exact_history_has_positive_negative_disable_and_temporal_readback_effects() {
         let (vocab_dir, bible_vocab, codebook, codes) = data_paths().expect(
@@ -2120,6 +2265,9 @@ mod tests {
         assert_eq!(recalled.history[0].observation_id, "document-1/token-3");
         assert_eq!(recalled.history[0].generation, 0);
         assert_eq!(recalled.history[0].belief.w_slot(), 0);
+        let resident = recalled.history_edge.expect("landed history has a register");
+        assert_eq!(resident.w_slot(), recalled.landed.unwrap());
+        assert_eq!(resident.with_w_slot(0), recalled.history[0].belief);
 
         let mut negative = CorrectionHistory::default();
         negative.admit(observation(false));
@@ -2132,11 +2280,16 @@ mod tests {
             recalled.landed,
             recalled.history[0].slot.map(|slot| slot.index)
         );
+        assert_eq!(
+            recalled.history_edge.map(CausalEdge64::w_slot),
+            recalled.landed
+        );
 
         // Disable: the unchanged O0 entry point has no historical offers.
         let (_, disabled) = engine.recover(&page, threshold);
         let disabled = disabled.iter().find(|c| same(c)).unwrap();
         assert_eq!(disabled.history.len(), 0);
+        assert!(disabled.history_edge.is_none());
         assert_eq!(disabled.landed, target.landed);
         assert_eq!(disabled.endorsed, target.endorsed);
 
