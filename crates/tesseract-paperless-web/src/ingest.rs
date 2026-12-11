@@ -309,6 +309,10 @@ pub async fn ingest_into(
         .acquire_owned()
         .await
         .map_err(|_| IngestError::Task("server is shutting down".to_string()))?;
+    // A Word file is read, not recognized: decided from the bytes, with the
+    // file name only telling the two zip-based formats apart when the bytes
+    // alone do not.
+    let word = word_kind(&bytes, filename.as_deref());
     let st = state.clone();
     let (bytes, doc_json, spo_json, triple_count) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -322,6 +326,8 @@ pub async fn ingest_into(
         let reasoner = st.reasoner.as_ref().filter(|_| lang == OcrLang::Eng);
         let recognized = if is_pdf(&bytes) {
             recognize_pdf(executor, reasoner, &bytes)?
+        } else if let Some(kind) = word {
+            read_word(kind, &bytes)?
         } else {
             recognize_image(executor, reasoner, &bytes)?
         };
@@ -336,8 +342,13 @@ pub async fn ingest_into(
     .map_err(|e| IngestError::Task(e.to_string()))??;
 
     let (mean_confidence, low_confidence) = quality_from_doc_json(&doc_json);
-    let ir: DocIr = ogar_from_docv1::from_doc_v1(&doc_json, *hash.as_bytes(), mime)
+    let mime = word.map_or(mime, WordKind::mime);
+    let mut ir: DocIr = ogar_from_docv1::from_doc_v1(&doc_json, *hash.as_bytes(), mime)
         .map_err(IngestError::Convert)?;
+    if word.is_some() {
+        // Read from the file's own text, not recognized from pixels.
+        ir.source = ogar_doc_ir::Provenance::Dom;
+    }
     let page_count = ir.pages.len();
     let spo_extraction_ran = state.reasoner.is_some() && lang == OcrLang::Eng;
 
@@ -699,6 +710,98 @@ fn recognize_pdf(
     })
 }
 
+/// A word-processing file the archive reads with WordCraft instead of
+/// recognizing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordKind {
+    /// Word 2007 and later (`.docx`).
+    Docx,
+    /// OpenDocument text (`.odt`).
+    Odt,
+    /// Rich Text Format (`.rtf`).
+    Rtf,
+}
+
+impl WordKind {
+    /// The MIME type stored for the original.
+    #[must_use]
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Docx => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            Self::Odt => "application/vnd.oasis.opendocument.text",
+            Self::Rtf => "application/rtf",
+        }
+    }
+}
+
+/// Which word-processing format `bytes` are, if any. RTF is recognized by its
+/// `{\rtf` signature. A zip package is a `.docx` when it holds
+/// `word/document.xml` and an `.odt` when its stored `mimetype` entry names
+/// OpenDocument text (both names appear uncompressed in the package); the file
+/// name decides only between the two when neither name is found. Any other zip
+/// (or anything else) is not a word-processing file.
+#[must_use]
+pub fn word_kind(bytes: &[u8], filename: Option<&str>) -> Option<WordKind> {
+    let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    if bytes.starts_with(b"{\\rtf") {
+        return Some(WordKind::Rtf);
+    }
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    if contains(b"word/document.xml") {
+        return Some(WordKind::Docx);
+    }
+    if contains(b"application/vnd.oasis.opendocument.text") {
+        return Some(WordKind::Odt);
+    }
+    let ext = filename?.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "docx" => Some(WordKind::Docx),
+        "odt" => Some(WordKind::Odt),
+        _ => None,
+    }
+}
+
+/// The plain text of a word-processing file, as WordCraft exports it: one line
+/// per paragraph, list numbers included. The readers are written not to panic
+/// on hostile input; a panic is still turned into a refusal, never a crashed
+/// upload.
+fn word_text(kind: WordKind, bytes: &[u8]) -> Result<String, IngestError> {
+    let unreadable = |e: String| IngestError::Decode(format!("could not read the document: {e}"));
+    std::panic::catch_unwind(|| {
+        let doc = match kind {
+            WordKind::Docx => wordcraft_docx::read(bytes).map_err(|e| unreadable(e.to_string()))?,
+            WordKind::Odt | WordKind::Rtf => {
+                let ext = if kind == WordKind::Odt { "odt" } else { "rtf" };
+                match wordcraft_formats::import(ext, bytes) {
+                    Some(Ok(d)) => d,
+                    Some(Err(e)) => return Err(unreadable(e)),
+                    None => return Err(unreadable("unknown format".into())),
+                }
+            }
+        };
+        let text = wordcraft_formats::txt::export(&doc);
+        Ok(String::from_utf8_lossy(&text).replace("\r\n", "\n"))
+    })
+    .map_err(|_| unreadable("the reader stopped".into()))?
+}
+
+/// A word-processing file as one `doc.v1` page of its exact text (confidence
+/// 100, no word positions), the shape a PDF text layer takes
+/// ([`text_layer_page`]). The page is A4. No facts are extracted: the extractor
+/// needs recognized word boxes, as for a PDF text layer.
+fn read_word(kind: WordKind, bytes: &[u8]) -> Result<Recognized, IngestError> {
+    const A4_POINTS: (f64, f64) = (595.0, 842.0);
+    let text = word_text(kind, bytes)?;
+    let page = text_layer_page(1, Some(&text), Some(A4_POINTS));
+    Ok(Recognized {
+        doc_json: combine_pages(None, vec![page]),
+        spo_json: None,
+        triple_count: 0,
+    })
+}
+
 /// One `doc.v1` page for a PDF page that was not recognized from an image.
 ///
 /// With `text`, the page holds one `text` region whose lines are the text's
@@ -961,7 +1064,7 @@ fn quality_from_doc_json(doc_json: &str) -> (u32, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The happy path: both fields present and well-typed.
@@ -1183,5 +1286,78 @@ mod tests {
     #[test]
     fn spo_beliefs_to_json_of_no_beliefs_is_an_empty_array() {
         assert_eq!(spo_beliefs_to_json(&[]), "[]");
+    }
+
+    /// A Word file of the given plain text, written by WordCraft itself.
+    pub(crate) fn docx_of(text: &str) -> Vec<u8> {
+        let doc = wordcraft_formats::txt::import(text.as_bytes());
+        wordcraft_docx::write(&doc).expect("write docx")
+    }
+
+    fn export_as(ext: &str, text: &str) -> Vec<u8> {
+        let doc = wordcraft_formats::txt::import(text.as_bytes());
+        wordcraft_formats::export(ext, &doc)
+            .expect("known format")
+            .expect("export")
+    }
+
+    /// Each word-processing format is recognized from its bytes; a zip that is
+    /// neither, an image and plain text are not.
+    /// Disable: drop the `word/document.xml` check, or accept any zip.
+    #[test]
+    fn word_files_are_recognized_from_their_bytes() {
+        assert_eq!(word_kind(&docx_of("Hallo"), None), Some(WordKind::Docx));
+        assert_eq!(
+            word_kind(&export_as("odt", "Hallo"), None),
+            Some(WordKind::Odt)
+        );
+        assert_eq!(
+            word_kind(&export_as("rtf", "Hallo"), None),
+            Some(WordKind::Rtf)
+        );
+        let other_zip = b"PK\x03\x04\x14\x00\x00\x00\x00\x00readme.txt hello";
+        assert_eq!(word_kind(other_zip, Some("notes.zip")), None);
+        assert_eq!(
+            word_kind(other_zip, Some("contract.docx")),
+            Some(WordKind::Docx),
+            "the name decides only when the package names neither format"
+        );
+        assert_eq!(word_kind(b"\x89PNG\r\n\x1a\n", Some("a.docx")), None);
+        assert_eq!(word_kind(b"plain text", None), None);
+    }
+
+    /// T-A2: a Word file's text becomes the page's text, every paragraph a
+    /// line; an empty document is a page with no text, not a refusal; bytes
+    /// that only claim to be a document are refused as unreadable.
+    /// Disable: return an empty string from `word_text`.
+    #[test]
+    fn a_word_file_reads_as_its_exact_text() {
+        let r = read_word(
+            WordKind::Docx,
+            &docx_of("Wartungsvertrag Musterkunde\nLaufzeit zwei Jahre"),
+        )
+        .expect("read");
+        let v: Value = serde_json::from_str(&r.doc_json).expect("json");
+        assert_eq!(
+            v["pages"][0]["plain_text"],
+            "Wartungsvertrag Musterkunde\nLaufzeit zwei Jahre\n"
+        );
+        assert!(r.spo_json.is_none());
+        let ir = ogar_from_docv1::from_doc_v1(&r.doc_json, [0u8; 32], WordKind::Docx.mime())
+            .expect("converts");
+        assert!(tesseract_paperless::render::plain_text(&ir).contains("Laufzeit"));
+
+        let odt = read_word(WordKind::Odt, &export_as("odt", "Anleitung Drucker")).expect("odt");
+        assert!(odt.doc_json.contains("Drucker"), "{}", odt.doc_json);
+
+        let empty = read_word(WordKind::Docx, &docx_of("")).expect("empty");
+        let v: Value = serde_json::from_str(&empty.doc_json).expect("json");
+        assert!(v["pages"][0]["regions"].as_array().is_none_or(Vec::is_empty));
+
+        let broken = b"PK\x03\x04 word/document.xml but not a package";
+        assert!(matches!(
+            read_word(WordKind::Docx, broken),
+            Err(IngestError::Decode(_))
+        ));
     }
 }
