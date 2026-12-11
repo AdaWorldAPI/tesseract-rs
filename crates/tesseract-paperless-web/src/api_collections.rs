@@ -680,7 +680,21 @@ pub(crate) async fn save_version(
     // answered below without ingesting, so the two locks never coincide.
     let _base_held = state.hash_lock(&base_key).lock_owned().await;
     let Some(customer) = reachable(&state, &scope, collection, &base).await else {
-        return not_found();
+        // A caller who may read the document but not write it is told so; one
+        // who may not even read it learns nothing (the same 404 as an unknown
+        // hash).
+        let reader = match self::scope(&state, caller.as_ref(), collection, Need::Read) {
+            Ok(read) => reachable(&state, &read, collection, &base).await.is_some(),
+            Err(_) => false,
+        };
+        return if reader {
+            error(
+                StatusCode::FORBIDDEN,
+                "you may read this document but not save it",
+            )
+        } else {
+            not_found()
+        };
     };
     let new_hash = format!("{:?}", ContentSha256::of(&bytes));
     if new_hash == base {
