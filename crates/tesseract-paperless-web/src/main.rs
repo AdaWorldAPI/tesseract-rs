@@ -6,6 +6,7 @@
 //! bind `0.0.0.0:$PORT` — read at runtime only, never hardcoded.
 
 mod api;
+mod api_collections;
 mod auth;
 mod branding;
 mod customers;

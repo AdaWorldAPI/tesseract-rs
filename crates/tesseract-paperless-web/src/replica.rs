@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, CustomFieldRow, DefinitionRow, DetailsRow, DocumentPathRow, FieldType,
-    FieldValueRow, HistoryAction, HistoryRow, ImportRejections, MetaKind, MetaSnapshot, NoteRow,
-    ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, StoragePathRow, TrashRow,
-    WorkflowAction, WorkflowRow,
+    AssignmentRow, Collection, CollectionRow, CustomFieldRow, DefinitionRow, DetailsRow,
+    DocumentPathRow, FieldType, FieldValueRow, HistoryAction, HistoryRow, ImportRejections,
+    MetaKind, MetaSnapshot, NoteRow, ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow,
+    Source, StoragePathRow, TrashRow, WorkflowAction, WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -212,6 +212,11 @@ pub struct SnapshotFile {
     /// customers existed, which then restores with none.
     #[serde(default)]
     customers: Vec<CustomerJson>,
+    /// Each document outside the archive collection. Absent in a snapshot
+    /// written before collections existed, which then restores every
+    /// document into the archive collection.
+    #[serde(default)]
+    collections: Vec<CollectionJson>,
     /// Each document's title, created day and ASN. Absent in a snapshot
     /// written before details existed, which then restores with none.
     #[serde(default)]
@@ -369,6 +374,16 @@ struct CustomerJson {
     customer: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CollectionJson {
+    content_sha256_hex: String,
+    collection: String,
+    /// The version this document replaced. Absent in a snapshot written
+    /// before versions existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes: Option<String>,
+}
+
 impl SnapshotFile {
     fn from_snapshot(s: &MetaSnapshot, now_ms: i64) -> Self {
         Self {
@@ -413,6 +428,15 @@ impl SnapshotFile {
                 .map(|(h, c)| CustomerJson {
                     content_sha256_hex: h.clone(),
                     customer: c.clone(),
+                })
+                .collect(),
+            collections: s
+                .collections
+                .iter()
+                .map(|r| CollectionJson {
+                    content_sha256_hex: r.content_sha256_hex.clone(),
+                    collection: r.collection.as_str().to_string(),
+                    supersedes: r.supersedes.clone(),
                 })
                 .collect(),
             details: s
@@ -597,6 +621,24 @@ impl SnapshotFile {
                 .iter()
                 .map(|c| (c.content_sha256_hex.clone(), c.customer.clone()))
                 .collect(),
+            // A collection decides who sees a document, so a spelling this
+            // build does not know fails the restore: read as the archive
+            // default, a contract would land with the archive's readers.
+            collections: self
+                .collections
+                .iter()
+                .map(|c| {
+                    Collection::parse(&c.collection)
+                        .map(|col| CollectionRow {
+                            content_sha256_hex: c.content_sha256_hex.clone(),
+                            collection: col,
+                            supersedes: c.supersedes.clone(),
+                        })
+                        .ok_or_else(|| {
+                            ReplicaError::Invalid(format!("collection {}", c.collection))
+                        })
+                })
+                .collect::<Result<_, ReplicaError>>()?,
             details: self
                 .details
                 .iter()
@@ -2338,6 +2380,47 @@ mod tests {
         old.as_object_mut().expect("object").remove("details");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").details.is_empty());
+    }
+
+    /// Collections travel through the S3 snapshot JSON; a snapshot written
+    /// before collections existed loads with none (every document in the
+    /// archive collection); an unknown spelling fails the restore instead of
+    /// landing in the archive. Disable: drop `collections` from
+    /// `from_snapshot` or `to_snapshot`, the `serde(default)`, or map an
+    /// unknown spelling to `Collection::Archive`.
+    #[test]
+    fn collections_survive_the_snapshot_json_and_unknown_ones_fail_closed() {
+        let snapshot = MetaSnapshot {
+            collections: vec![
+                CollectionRow {
+                    content_sha256_hex: "h1".into(),
+                    collection: Collection::Contract,
+                    supersedes: None,
+                },
+                CollectionRow {
+                    content_sha256_hex: "h2".into(),
+                    collection: Collection::Wiki,
+                    supersedes: Some("h1".into()),
+                },
+            ],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").collections,
+            snapshot.collections
+        );
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("collections");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old.to_snapshot().expect("snapshot").collections.is_empty());
+
+        let unknown = json.replace("\"contract\"", "\"secret-area\"");
+        assert_ne!(unknown, json, "the replacement must apply");
+        let unknown: SnapshotFile = serde_json::from_str(&unknown).expect("parse");
+        assert!(unknown.to_snapshot().is_err());
     }
 
     /// Notes travel through the S3 snapshot JSON, and a snapshot written

@@ -108,11 +108,16 @@ pub(crate) async fn customer_documents(
     let read = async {
         let meta = state.store.meta();
         let customers = meta.customers().await?;
-        // A document in the trash is not listed.
+        // A document in the trash is not listed, nor one of another
+        // collection: this list is the customer's archive (contracts and the
+        // other collections have their own API and grants).
         let trashed = meta.trashed().await?;
+        let elsewhere = meta.collections().await?;
         let mut hashes: Vec<&String> = customers
             .iter()
-            .filter(|(h, c)| **c == code && !trashed.contains_key(*h))
+            .filter(|(h, c)| {
+                **c == code && !trashed.contains_key(*h) && !elsewhere.contains_key(*h)
+            })
             .map(|(h, _)| h)
             .collect();
         hashes.sort();

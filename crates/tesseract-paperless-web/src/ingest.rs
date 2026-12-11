@@ -25,6 +25,7 @@ use tesseract_ocr_pdf::{
 use tesseract_ogar::reasoning::{SentenceBelief, SentenceReasoner};
 use tesseract_ogar::sentences::assemble_sentences;
 use tesseract_ogar::{BinarizeMode, OcrExecError, OcrExecutor, OcrRequest, OcrResponse};
+use tesseract_paperless::archive_meta::Collection;
 use tesseract_paperless::blobs::{BlobError, PutOutcome};
 use tesseract_paperless::kv::{mint_document_root, preflight, MatchedOn, Verdict};
 use tesseract_paperless::search::SearchError;
@@ -192,6 +193,36 @@ pub async fn ingest_for_customer(
     scope: &Scope,
     lang: OcrLang,
 ) -> Result<IngestOutcome, IngestError> {
+    ingest_into(
+        state,
+        bytes,
+        filename,
+        mime,
+        Collection::Archive,
+        customer,
+        scope,
+        lang,
+    )
+    .await
+}
+
+/// [`ingest_for_customer`] into `collection`. `scope` is the caller's scope in
+/// that collection, for the duplicate checks: an upload of bytes the archive
+/// already holds in ANOTHER collection is refused as [`IngestError::Hidden`]
+/// and changes nothing, so a file can never move between collections by being
+/// uploaded again. The collection is written with the customer, under the same
+/// lock and before the document row.
+#[allow(clippy::too_many_arguments)]
+pub async fn ingest_into(
+    state: &Arc<AppState>,
+    bytes: Vec<u8>,
+    filename: Option<String>,
+    mime: &str,
+    collection: Collection,
+    customer: Option<&str>,
+    scope: &Scope,
+    lang: OcrLang,
+) -> Result<IngestOutcome, IngestError> {
     // The recognizer for the document's language; German falls back to
     // English when the German model is not installed.
     let lang = state.executor_for(lang).1;
@@ -216,7 +247,7 @@ pub async fn ingest_for_customer(
             // Checked under the lock refiling also takes, before the original
             // is attached: a document moved to another customer meanwhile is
             // refused here, not after it has been changed.
-            if !may_see(state, scope, &hex).await {
+            if !may_see(state, scope, collection, &hex).await {
                 drop(held);
                 return Err(IngestError::Hidden);
             }
@@ -330,7 +361,7 @@ pub async fn ingest_for_customer(
         .map_err(IngestError::Store)?
         .is_some()
     {
-        let visible = may_see(state, scope, &hex).await;
+        let visible = may_see(state, scope, collection, &hex).await;
         let trashed = visible
             && state
                 .store
@@ -381,6 +412,12 @@ pub async fn ingest_for_customer(
                 tesseract_paperless::archive_meta::MetaError::Store(e) => IngestError::Store(e),
                 other => IngestError::Task(other.to_string()),
             })?;
+        state
+            .store
+            .meta()
+            .set_collection(&hex, collection, ingested_at_unix_ms)
+            .await
+            .map_err(IngestError::Store)?;
     }
 
     let guid = state
@@ -746,9 +783,15 @@ fn combine_pages(first_doc: Option<Value>, pages: Vec<Value>) -> String {
     doc.to_string()
 }
 
-/// Whether `scope` covers the document's current customer. A failed read
-/// answers no: an upload is refused rather than let through unchecked.
-async fn may_see(state: &AppState, scope: &Scope, hex: &str) -> bool {
+/// Whether the document is in `collection` and `scope` covers its current
+/// customer. A failed read answers no: an upload is refused rather than let
+/// through unchecked. A document of another collection is never visible, not
+/// even to [`Scope::All`]: scopes are per collection.
+async fn may_see(state: &AppState, scope: &Scope, collection: Collection, hex: &str) -> bool {
+    match state.store.meta().collection_of(hex).await {
+        Ok(c) if c == collection => {}
+        _ => return false,
+    }
     if *scope == Scope::All {
         return true;
     }

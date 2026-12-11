@@ -206,6 +206,17 @@ impl ArchiveSource {
             .into_iter()
             .filter(|h| !trashed.contains_key(h))
             .collect();
+        // Other collections are never on the archive desktop
+        // (`routes::filter_scoped`).
+        let elsewhere = store
+            .meta()
+            .collections()
+            .await
+            .map_err(|e| e.to_string())?;
+        let hashes: Vec<String> = hashes
+            .into_iter()
+            .filter(|h| !elsewhere.contains_key(h))
+            .collect();
         if *ctx.scope == Scope::All {
             return Ok(hashes);
         }

@@ -14,6 +14,7 @@
 //! | [`SAVED_VIEWS_TABLE`] | saved document-list query | view_id, owner, name, query, created_ms |
 //! | [`HISTORY_TABLE`] | what was done to a document | entry_id, content_sha256_hex, at_ms, actor, action, detail |
 //! | [`TRASH_TABLE`] | document in the trash | content_sha256_hex, trashed_ms, trashed_by |
+//! | [`COLLECTIONS_TABLE`] | document outside the archive collection | content_sha256_hex, collection, assigned_at_unix_ms |
 //!
 //! # Trash
 //!
@@ -135,6 +136,8 @@ pub use fields::{
     PathContext, StoragePathRow, CUSTOM_FIELDS_TABLE, DOCUMENT_PATHS_TABLE, FIELD_VALUES_TABLE,
     MAX_NAME_CHARS, MAX_TEMPLATE_CHARS, PATH_PLACEHOLDERS, STORAGE_PATHS_TABLE,
 };
+mod collections;
+pub use collections::{Collection, CollectionRow, Supersede, COLLECTIONS_TABLE};
 mod history;
 pub use history::{
     HistoryAction, HistoryEvent, HistoryRow, HISTORY_TABLE, MAX_HISTORY_DETAIL_CHARS,
@@ -457,6 +460,10 @@ pub struct MetaSnapshot {
     /// Every document's customer, as `(hash, customer code)`, sorted by hash.
     /// A snapshot taken before customers existed has none.
     pub customers: Vec<(String, String)>,
+    /// Every document outside the archive collection, as `(hash, collection)`,
+    /// sorted by hash. A snapshot taken before collections existed has none,
+    /// so every document restores into the archive collection.
+    pub collections: Vec<CollectionRow>,
     /// Every document's title, created day and ASN, sorted by hash. A
     /// snapshot taken before details existed has none.
     pub details: Vec<DetailsRow>,
@@ -1090,6 +1097,7 @@ pub struct MetaStore {
     assignments: Table,
     reviews: Table,
     customers: Table,
+    collections: Table,
     details: Table,
     notes: Table,
     saved_views: Table,
@@ -1116,6 +1124,8 @@ impl MetaStore {
         let assignments = open_or_create(db, ASSIGNMENTS_TABLE, assignments_schema()).await?;
         let reviews = open_or_create(db, REVIEWS_TABLE, reviews_schema()).await?;
         let customers = open_or_create(db, CUSTOMERS_TABLE, customers_schema()).await?;
+        let collections =
+            open_or_create(db, COLLECTIONS_TABLE, collections::collections_schema()).await?;
         let details = open_or_create(db, DETAILS_TABLE, details_schema()).await?;
         let notes = open_or_create(db, NOTES_TABLE, notes_schema()).await?;
         let saved_views = open_or_create(db, SAVED_VIEWS_TABLE, saved_views_schema()).await?;
@@ -1153,6 +1163,7 @@ impl MetaStore {
             assignments,
             reviews,
             customers,
+            collections,
             details,
             notes,
             saved_views,
@@ -2287,7 +2298,7 @@ impl MetaStore {
         Ok(())
     }
 
-    /// Delete a document's assignments, review row, customer and details. Called by
+    /// Delete a document's assignments, review row, customer, collection and details. Called by
     /// `LanceStore::delete` AFTER the document row is gone (spec R2a), so the
     /// worst case is an orphan, never a document with its metadata missing.
     ///
@@ -2299,6 +2310,7 @@ impl MetaStore {
         self.assignments.delete(&predicate).await?;
         self.reviews.delete(&predicate).await?;
         self.customers.delete(&predicate).await?;
+        self.collections.delete(&predicate).await?;
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
         self.trash.delete(&predicate).await?;
@@ -2406,6 +2418,15 @@ impl MetaStore {
             .filter(|h| !live_hashes.contains(*h))
             .collect();
         self.drop_share_links_locked(&dead_links).await?;
+        // Collection rows of documents that are gone, uncounted like trash: a
+        // re-upload of the same hash must not inherit a contract's collection.
+        let collection_rows = self.all_collections().await?;
+        let dead_collections: HashSet<&str> = collection_rows
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        self.drop_collections_locked(&dead_collections).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
@@ -2429,6 +2450,7 @@ impl MetaStore {
         let reviews = reviews_from_batches(&collect(&self.reviews, None).await?)?;
         let mut customers = customers_from_batches(&collect(&self.customers, None).await?)?;
         customers.sort();
+        let collections = self.all_collections().await?;
         let details = self.all_details().await?;
         let notes = self.all_notes().await?;
         let saved_views = self.all_saved_views().await?;
@@ -2447,6 +2469,7 @@ impl MetaStore {
             assignments,
             reviews,
             customers,
+            collections,
             details,
             notes,
             saved_views,
@@ -2592,6 +2615,8 @@ impl MetaStore {
             .map_err(|_| StoreError::Malformed("customers batch assembly"))?;
             upsert(&self.customers, &[col::HASH], batch, customers_schema()).await?;
         }
+        self.import_collections_locked(&snapshot.collections, live_hashes)
+            .await?;
         self.import_details_locked(&snapshot.details, live_hashes)
             .await?;
         self.import_notes_locked(&snapshot.notes, live_hashes)
