@@ -386,7 +386,10 @@ pub(crate) async fn original(
             eprintln!("api_collections: original read failed: {e}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "original read failed")
         }
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "original read task failed"),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "original read task failed",
+        ),
     }
 }
 

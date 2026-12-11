@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::{col, collect, delete_hashes, sql_quote, typed, upsert, MetaStore};
@@ -235,14 +235,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn absent_is_archive_and_archive_is_stored_as_absent() {
         let (_d, s) = fresh().await;
-        assert_eq!(s.collection_of("h1").await.expect("get"), Collection::Archive);
+        assert_eq!(
+            s.collection_of("h1").await.expect("get"),
+            Collection::Archive
+        );
         s.set_collection("h1", Collection::Contract, 1)
             .await
             .expect("set");
         s.set_collection("h2", Collection::Wiki, 1)
             .await
             .expect("set");
-        assert_eq!(s.collection_of("h1").await.expect("get"), Collection::Contract);
+        assert_eq!(
+            s.collection_of("h1").await.expect("get"),
+            Collection::Contract
+        );
         s.set_collection("h1", Collection::Docs, 2)
             .await
             .expect("replace");
@@ -250,7 +256,10 @@ mod tests {
         s.set_collection("h1", Collection::Archive, 3)
             .await
             .expect("back to archive");
-        assert_eq!(s.collection_of("h1").await.expect("get"), Collection::Archive);
+        assert_eq!(
+            s.collection_of("h1").await.expect("get"),
+            Collection::Archive
+        );
         let all = s.collections().await.expect("all");
         assert_eq!(all.len(), 1, "only h2 keeps a row: {all:?}");
         assert_eq!(all.get("h2"), Some(&Collection::Wiki));
@@ -291,12 +300,18 @@ mod tests {
             .await
             .expect("set");
         s.forget_document("h1").await.expect("forget");
-        assert_eq!(s.collection_of("h1").await.expect("get"), Collection::Archive);
+        assert_eq!(
+            s.collection_of("h1").await.expect("get"),
+            Collection::Archive
+        );
         s.set_collection("h1", Collection::Contract, 2)
             .await
             .expect("re-set");
         s.reconcile(&set(&["h2"])).await.expect("reconcile");
-        assert_eq!(s.collection_of("h1").await.expect("get"), Collection::Archive);
+        assert_eq!(
+            s.collection_of("h1").await.expect("get"),
+            Collection::Archive
+        );
         assert_eq!(s.collection_of("h2").await.expect("get"), Collection::Docs);
     }
 
@@ -322,7 +337,10 @@ mod tests {
         );
         let (_b, dst) = fresh().await;
         dst.import(&snap, &set(&["h1"])).await.expect("import");
-        assert_eq!(dst.collection_of("h1").await.expect("get"), Collection::Contract);
+        assert_eq!(
+            dst.collection_of("h1").await.expect("get"),
+            Collection::Contract
+        );
         assert_eq!(
             dst.collection_of("h2").await.expect("get"),
             Collection::Archive,

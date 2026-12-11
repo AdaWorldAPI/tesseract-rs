@@ -20,9 +20,9 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    render_storage_path, AssignmentRow, Collection, DefinitionRow, DetailsRow, FieldType, HistoryAction,
-    HistoryEvent, HistoryRow, MetaError, MetaKind, NewWorkflow, PathContext, SavedViewRow,
-    ShareFileVersion, ShareLinkRow, Source, WorkflowAction, MAX_TITLE_CHARS,
+    render_storage_path, AssignmentRow, Collection, DefinitionRow, DetailsRow, FieldType,
+    HistoryAction, HistoryEvent, HistoryRow, MetaError, MetaKind, NewWorkflow, PathContext,
+    SavedViewRow, ShareFileVersion, ShareLinkRow, Source, WorkflowAction, MAX_TITLE_CHARS,
     MAX_WORKFLOW_MATCH_ALGORITHM,
 };
 use tesseract_paperless::auto_match::{certification, expectation_percent, Cue};
@@ -12608,7 +12608,9 @@ mod tests {
     ) -> String {
         let hash = seed(h, name).await;
         let meta = h.state.store.meta();
-        meta.set_customer(&hash, customer, 1).await.expect("customer");
+        meta.set_customer(&hash, customer, 1)
+            .await
+            .expect("customer");
         meta.set_collection(&hash, collection, 1)
             .await
             .expect("collection");
@@ -12645,10 +12647,22 @@ mod tests {
         assert!(!body.contains(&c02) && !body.contains(&doc));
 
         for (uri, role) in [
-            (format!("/api/v1/collections/contract/documents/{c02}/original"), "sm.k01"),
-            (format!("/api/v1/collections/contract/documents/{c01}/original"), "paperless.admin"),
-            (format!("/api/v1/collections/contract/documents/{c01}/original"), "reader"),
-            (format!("/api/v1/collections/docs/documents/{c01}/original"), "reader"),
+            (
+                format!("/api/v1/collections/contract/documents/{c02}/original"),
+                "sm.k01",
+            ),
+            (
+                format!("/api/v1/collections/contract/documents/{c01}/original"),
+                "paperless.admin",
+            ),
+            (
+                format!("/api/v1/collections/contract/documents/{c01}/original"),
+                "reader",
+            ),
+            (
+                format!("/api/v1/collections/docs/documents/{c01}/original"),
+                "reader",
+            ),
         ] {
             let (status, _, _) = send(&h, as_role(get_req(&uri), role)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{role} {uri}");
@@ -12656,7 +12670,9 @@ mod tests {
         let (status, _, _) = send(
             &h,
             as_role(
-                get_req(&format!("/api/v1/collections/contract/documents/{c01}/original")),
+                get_req(&format!(
+                    "/api/v1/collections/contract/documents/{c01}/original"
+                )),
                 "sm.k01",
             ),
         )
@@ -12693,17 +12709,29 @@ mod tests {
         let contract = seed_in(&h, b"contract k01", Collection::Contract, Some("K01")).await;
         for role in ["paperless.admin", "paperless.k01"] {
             let (_, _, body) = send(&h, as_role(get_req("/documents"), role)).await;
-            assert!(body.contains(&archived), "{role} lists the archive document");
-            assert!(!body.contains(&contract), "{role} must not list the contract");
-            let (status, _, _) =
-                send(&h, as_role(get_req(&format!("/documents/{contract}")), role)).await;
+            assert!(
+                body.contains(&archived),
+                "{role} lists the archive document"
+            );
+            assert!(
+                !body.contains(&contract),
+                "{role} must not list the contract"
+            );
+            let (status, _, _) = send(
+                &h,
+                as_role(get_req(&format!("/documents/{contract}")), role),
+            )
+            .await;
             assert_ne!(status, StatusCode::OK, "{role} must not open the contract");
             let (_, _, body) = send(
                 &h,
                 as_role(get_req("/api/v1/customers/K01/documents"), role),
             )
             .await;
-            assert!(body.contains(&archived) && !body.contains(&contract), "{body}");
+            assert!(
+                body.contains(&archived) && !body.contains(&contract),
+                "{body}"
+            );
         }
     }
 
@@ -12723,13 +12751,21 @@ mod tests {
             .await;
             h.state
                 .search
-                .index_document(&hash, "c.pdf", "Wartungsvertrag Wartungsvertrag Wartungsvertrag")
+                .index_document(
+                    &hash,
+                    "c.pdf",
+                    "Wartungsvertrag Wartungsvertrag Wartungsvertrag",
+                )
                 .expect("index");
         }
         let mine = seed_in(&h, b"mine", Collection::Contract, Some("K01")).await;
         h.state
             .search
-            .index_document(&mine, "c.pdf", "Wartungsvertrag und viele andere Woerter hier")
+            .index_document(
+                &mine,
+                "c.pdf",
+                "Wartungsvertrag und viele andere Woerter hier",
+            )
             .expect("index");
         let (status, _, body) = send(
             &h,
@@ -12754,11 +12790,36 @@ mod tests {
     async fn uploads_need_a_write_grant_and_never_move_a_file_between_collections() {
         let h = harness_with(Some(POLICY_V2)).await;
         let cases = [
-            ("/api/v1/collections/docs/documents", "reader", None, StatusCode::FORBIDDEN),
-            ("/api/v1/collections/docs/documents", "operator", Some("K01"), StatusCode::BAD_REQUEST),
-            ("/api/v1/collections/contract/documents", "sm.k01", None, StatusCode::BAD_REQUEST),
-            ("/api/v1/collections/contract/documents", "sm.k01", Some("K02"), StatusCode::FORBIDDEN),
-            ("/api/v1/collections/archive/documents", "paperless.admin", None, StatusCode::NOT_FOUND),
+            (
+                "/api/v1/collections/docs/documents",
+                "reader",
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/v1/collections/docs/documents",
+                "operator",
+                Some("K01"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/v1/collections/contract/documents",
+                "sm.k01",
+                None,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/v1/collections/contract/documents",
+                "sm.k01",
+                Some("K02"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/v1/collections/archive/documents",
+                "paperless.admin",
+                None,
+                StatusCode::NOT_FOUND,
+            ),
         ];
         for (uri, role, customer, want) in cases {
             let (status, _, body) =

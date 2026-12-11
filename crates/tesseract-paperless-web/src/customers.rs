@@ -457,14 +457,23 @@ mod tests {
             codes(&[])
         );
         let reader = [g("o1", "report-reader")];
-        assert_eq!(p.scope_in(&reader, Collection::Docs, Need::Read), Scope::All);
+        assert_eq!(
+            p.scope_in(&reader, Collection::Docs, Need::Read),
+            Scope::All
+        );
         assert_eq!(
             p.scope_in(&reader, Collection::Docs, Need::Write),
             codes(&[])
         );
         let operator = [g("o1", "report-operator")];
-        assert_eq!(p.scope_in(&operator, Collection::Docs, Need::Write), Scope::All);
-        assert_eq!(p.scope_in(&operator, Collection::Docs, Need::Read), Scope::All);
+        assert_eq!(
+            p.scope_in(&operator, Collection::Docs, Need::Write),
+            Scope::All
+        );
+        assert_eq!(
+            p.scope_in(&operator, Collection::Docs, Need::Read),
+            Scope::All
+        );
     }
 
     /// A version 1 policy is archive-only: the same grants as before, and no

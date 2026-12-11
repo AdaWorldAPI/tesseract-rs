@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, Collection, CustomFieldRow, DefinitionRow, DetailsRow, DocumentPathRow, FieldType,
-    FieldValueRow, HistoryAction, HistoryRow, ImportRejections, MetaKind, MetaSnapshot, NoteRow,
-    ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, StoragePathRow, TrashRow,
-    WorkflowAction, WorkflowRow,
+    AssignmentRow, Collection, CustomFieldRow, DefinitionRow, DetailsRow, DocumentPathRow,
+    FieldType, FieldValueRow, HistoryAction, HistoryRow, ImportRejections, MetaKind, MetaSnapshot,
+    NoteRow, ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, StoragePathRow,
+    TrashRow, WorkflowAction, WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
