@@ -22,11 +22,30 @@
 //! Without a policy the archive keeps its earlier behaviour (every admitted
 //! user sees every document) and logs that it does. A policy with sign-in off
 //! is refused at start: there would be no grants to read it with.
+//!
+//! # Version 2: collections
+//!
+//! A document also belongs to a [`Collection`] (archive, contract, docs, wiki).
+//! A version 2 policy names the collection of every grant, and a grant on any
+//! collection but the archive says whether it may only read or also write:
+//!
+//! ```json
+//! {"version": 2, "grants": [
+//!   {"org": "300000000000000001", "role_key": "paperless.user", "collection": "archive", "customers": ["K01"]},
+//!   {"org": "300000000000000001", "role_key": "report-servicemanager", "collection": "contract", "access": "write", "customers": ["K01"]},
+//!   {"org": "300000000000000001", "role_key": "report-reader", "collection": "docs", "access": "read", "customers": "*"}
+//! ]}
+//! ```
+//!
+//! An archive grant keeps the version 1 meaning (see and file), so it takes no
+//! `access`. A version 1 policy is read as archive grants only, so it gives no
+//! one a contract, a doc or a wiki page. Docs and wiki pages have no customer,
+//! so only a `"*"` grant reaches them, as for an unfiled archive document.
 
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
-use tesseract_paperless::archive_meta::valid_customer_code;
+use tesseract_paperless::archive_meta::{valid_customer_code, Collection};
 
 /// What a caller may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +89,20 @@ enum Customers {
 struct Grant {
     org: String,
     role_key: String,
+    collection: Collection,
+    /// May file and change documents, not only see them. Always `true` for an
+    /// archive grant.
+    write: bool,
     customers: Customers,
+}
+
+/// What a caller wants to do in a collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// See and read documents.
+    Read,
+    /// File, save or change documents.
+    Write,
 }
 
 /// The parsed policy.
@@ -92,6 +124,10 @@ struct RawGrant {
     org: String,
     role_key: String,
     customers: serde_json::Value,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    access: Option<String>,
 }
 
 impl CustomerPolicy {
@@ -103,9 +139,9 @@ impl CustomerPolicy {
     pub fn from_json(json: &str) -> Result<Self, String> {
         let raw: RawPolicy = serde_json::from_str(json)
             .map_err(|e| format!("customer policy is not valid JSON of the expected shape: {e}"))?;
-        if raw.version != 1 {
+        if raw.version != 1 && raw.version != 2 {
             return Err(format!(
-                "customer policy version {} is not supported (expected 1)",
+                "customer policy version {} is not supported (expected 1 or 2)",
                 raw.version
             ));
         }
@@ -148,9 +184,12 @@ impl CustomerPolicy {
                     ))
                 }
             };
+            let (collection, write) = grant_collection(raw.version, i, &g.collection, &g.access)?;
             grants.push(Grant {
                 org: org.to_string(),
                 role_key: role_key.to_string(),
+                collection,
+                write,
                 customers,
             });
         }
@@ -197,11 +236,28 @@ impl CustomerPolicy {
         Self::from_vars(|k| std::env::var(k).ok())
     }
 
-    /// The scope of a caller holding `grants` (`(org, role_key)` pairs).
+    /// The archive scope of a caller holding `grants` (`(org, role_key)`
+    /// pairs): what the archive pages show and let it file. Grants on other
+    /// collections never count here.
     #[must_use]
     pub fn scope_for(&self, grants: &[(String, String)]) -> Scope {
+        self.scope_in(grants, Collection::Archive, Need::Write)
+    }
+
+    /// The customers a caller holding `grants` may reach in `collection` for
+    /// `need`. A write grant also reads; an archive grant reads and writes.
+    #[must_use]
+    pub fn scope_in(
+        &self,
+        grants: &[(String, String)],
+        collection: Collection,
+        need: Need,
+    ) -> Scope {
         let mut set = BTreeSet::new();
         for g in &self.grants {
+            if g.collection != collection || (need == Need::Write && !g.write) {
+                continue;
+            }
             if !grants.iter().any(|(o, r)| *o == g.org && *r == g.role_key) {
                 continue;
             }
@@ -217,6 +273,46 @@ impl CustomerPolicy {
     #[must_use]
     pub fn summary(&self) -> String {
         format!("customer policy with {} grant(s)", self.grants.len())
+    }
+}
+
+/// A grant's collection and whether it writes. Version 1 knows only the
+/// archive, so it takes neither field. In version 2 the collection is
+/// required; an archive grant takes no `access` (it always sees and files), any
+/// other grant must say `read` or `write`.
+fn grant_collection(
+    version: u32,
+    i: usize,
+    collection: &Option<String>,
+    access: &Option<String>,
+) -> Result<(Collection, bool), String> {
+    if version == 1 {
+        if collection.is_some() || access.is_some() {
+            return Err(format!(
+                "customer policy grant {i}: collection and access need version 2"
+            ));
+        }
+        return Ok((Collection::Archive, true));
+    }
+    let name = collection
+        .as_deref()
+        .ok_or_else(|| format!("customer policy grant {i}: collection is required in version 2"))?;
+    let collection = Collection::parse(name.trim())
+        .ok_or_else(|| format!("customer policy grant {i}: {name:?} is not a collection"))?;
+    match (collection, access.as_deref().map(str::trim)) {
+        (Collection::Archive, None) => Ok((Collection::Archive, true)),
+        (Collection::Archive, Some(_)) => Err(format!(
+            "customer policy grant {i}: an archive grant always sees and files; remove access"
+        )),
+        (c, Some("read")) => Ok((c, false)),
+        (c, Some("write")) => Ok((c, true)),
+        (_, Some(other)) => Err(format!(
+            "customer policy grant {i}: access must be \"read\" or \"write\", not {other:?}"
+        )),
+        (c, None) => Err(format!(
+            "customer policy grant {i}: a {} grant needs access \"read\" or \"write\"",
+            c.as_str()
+        )),
     }
 }
 
@@ -314,6 +410,96 @@ mod tests {
         .expect("inline");
         assert!(inline.is_some());
         assert!(CustomerPolicy::from_vars(|_| Some(POLICY.to_string())).is_err());
+    }
+
+    const POLICY_V2: &str = r#"{"version": 2, "grants": [
+        {"org": "o1", "role_key": "paperless.user", "collection": "archive", "customers": ["K01"]},
+        {"org": "o1", "role_key": "report-servicemanager", "collection": "contract", "access": "write", "customers": ["K01"]},
+        {"org": "o1", "role_key": "contract-viewer", "collection": "contract", "access": "read", "customers": ["K02"]},
+        {"org": "o1", "role_key": "report-reader", "collection": "docs", "access": "read", "customers": "*"},
+        {"org": "o1", "role_key": "report-operator", "collection": "docs", "access": "write", "customers": "*"}
+    ]}"#;
+
+    /// A grant reaches only its own collection: a contract grant gives no
+    /// archive scope and no docs, an archive grant gives no contracts.
+    /// Disable: drop the `g.collection != collection` check in `scope_in`.
+    #[test]
+    fn a_grant_reaches_only_its_own_collection() {
+        let p = CustomerPolicy::from_json(POLICY_V2).expect("parse");
+        let sm = [g("o1", "report-servicemanager")];
+        assert_eq!(
+            p.scope_in(&sm, Collection::Contract, Need::Read),
+            codes(&["K01"])
+        );
+        assert_eq!(p.scope_for(&sm), codes(&[]), "no archive scope");
+        assert_eq!(p.scope_in(&sm, Collection::Docs, Need::Read), codes(&[]));
+        let archive_user = [g("o1", "paperless.user")];
+        assert_eq!(p.scope_for(&archive_user), codes(&["K01"]));
+        assert_eq!(
+            p.scope_in(&archive_user, Collection::Contract, Need::Read),
+            codes(&[]),
+            "an archive grant on K01 must not reach K01's contracts"
+        );
+    }
+
+    /// A read grant reads and does not write; a write grant does both.
+    /// Disable: ignore `need` in `scope_in`.
+    #[test]
+    fn read_grants_do_not_write() {
+        let p = CustomerPolicy::from_json(POLICY_V2).expect("parse");
+        let viewer = [g("o1", "contract-viewer")];
+        assert_eq!(
+            p.scope_in(&viewer, Collection::Contract, Need::Read),
+            codes(&["K02"])
+        );
+        assert_eq!(
+            p.scope_in(&viewer, Collection::Contract, Need::Write),
+            codes(&[])
+        );
+        let reader = [g("o1", "report-reader")];
+        assert_eq!(p.scope_in(&reader, Collection::Docs, Need::Read), Scope::All);
+        assert_eq!(
+            p.scope_in(&reader, Collection::Docs, Need::Write),
+            codes(&[])
+        );
+        let operator = [g("o1", "report-operator")];
+        assert_eq!(p.scope_in(&operator, Collection::Docs, Need::Write), Scope::All);
+        assert_eq!(p.scope_in(&operator, Collection::Docs, Need::Read), Scope::All);
+    }
+
+    /// A version 1 policy is archive-only: the same grants as before, and no
+    /// one reaches another collection.
+    /// Disable: give version 1 grants any collection but the archive.
+    #[test]
+    fn a_version_1_policy_reaches_only_the_archive() {
+        let p = CustomerPolicy::from_json(POLICY).expect("parse");
+        let admin = [g("o1", "paperless.admin")];
+        assert_eq!(p.scope_for(&admin), Scope::All);
+        for c in [Collection::Contract, Collection::Docs, Collection::Wiki] {
+            assert_eq!(p.scope_in(&admin, c, Need::Read), codes(&[]), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_version_2_grants_are_refused() {
+        for bad in [
+            // version 1 cannot name a collection or an access
+            r#"{"version": 1, "grants": [{"org":"o","role_key":"r","collection":"docs","customers":"*"}]}"#,
+            r#"{"version": 1, "grants": [{"org":"o","role_key":"r","access":"read","customers":"*"}]}"#,
+            // version 2 needs a known collection
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"r","customers":"*"}]}"#,
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"r","collection":"secret","access":"read","customers":"*"}]}"#,
+            // archive grants take no access, others need read or write
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"r","collection":"archive","access":"read","customers":"*"}]}"#,
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"r","collection":"contract","customers":["K01"]}]}"#,
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"r","collection":"contract","access":"admin","customers":["K01"]}]}"#,
+            r#"{"version": 3, "grants": [{"org":"o","role_key":"r","collection":"docs","access":"read","customers":"*"}]}"#,
+        ] {
+            assert!(
+                CustomerPolicy::from_json(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
     }
 
     #[test]

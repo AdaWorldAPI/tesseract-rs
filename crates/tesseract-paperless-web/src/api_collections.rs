@@ -1,0 +1,532 @@
+//! The collection API: contracts, docs and wiki pages, for a service calling
+//! on a user's behalf (report-rs `RPT-DOCSTORE-1`, with that user's token).
+//!
+//! # Who may do what
+//!
+//! A collection's readers and writers come from the customer policy's
+//! version 2 grants ([`CustomerPolicy::scope_in`]): a grant names one
+//! collection and says `read` or `write`. Nothing else opens a collection: an
+//! archive grant on a customer gives none of that customer's contracts, and
+//! without a policy this API answers 403, as the per-customer archive API does.
+//!
+//! A contract belongs to one customer. Docs and wiki pages belong to none, so
+//! only a `"*"` grant reaches them.
+//!
+//! Out of scope looks exactly like absent: a document of another collection,
+//! of a customer outside the caller's grants, or in the trash, answers the same
+//! 404 as an unknown hash. The archive pages never show these documents
+//! (`routes::filter_scoped`), and this API never shows archive documents.
+//!
+//! # Search filters after ranking, over every match
+//!
+//! The search index holds no access facts (no collection, no customer): a
+//! stale index entry must never decide who sees a document. A query therefore
+//! takes every match ([`tesseract_paperless::search::SearchIndex::search_every_match`]),
+//! keeps those the caller may read by the metadata tables, and cuts the page
+//! afterwards, so a permitted hit is never pushed out by forbidden ones.
+//!
+//! Responses carry metadata and paths; the text stays out, as in `api.rs`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Extension;
+use serde::{Deserialize, Serialize};
+use tesseract_paperless::archive_meta::{valid_customer_code, Collection};
+use tesseract_paperless::kv::ContentSha256;
+use tesseract_paperless::store::{DocumentRow, StoreError};
+
+use crate::auth::Caller;
+use crate::customers::{Need, Scope};
+use crate::ingest::{ingest_into, IngestError, IngestOutcome};
+use crate::state::{AppState, OcrLang};
+
+/// Most documents one response lists.
+pub const MAX_LIMIT: usize = 500;
+const DEFAULT_LIMIT: usize = 50;
+
+#[derive(Serialize)]
+struct ErrorJson<'a> {
+    error: &'a str,
+}
+
+fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
+    match serde_json::to_vec(body) {
+        Ok(bytes) => (
+            status,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "serialization failed").into_response(),
+    }
+}
+
+fn error(status: StatusCode, msg: &str) -> Response {
+    json(status, &ErrorJson { error: msg })
+}
+
+fn not_found() -> Response {
+    error(StatusCode::NOT_FOUND, "no document with this hash")
+}
+
+fn read_failed(e: &StoreError) -> Response {
+    eprintln!("api_collections: archive read failed: {e}");
+    error(StatusCode::INTERNAL_SERVER_ERROR, "archive read failed")
+}
+
+/// The collection named in the path. The archive has its own pages and API;
+/// this one serves the other collections only.
+fn collection_of_path(name: &str) -> Result<Collection, Response> {
+    match Collection::parse(name) {
+        Some(Collection::Archive) | None => Err(error(
+            StatusCode::NOT_FOUND,
+            "not a collection (contract, docs or wiki)",
+        )),
+        Some(c) => Ok(c),
+    }
+}
+
+/// The caller's scope in `collection` for `need`. Without a policy there is
+/// no separation to enforce, so the API refuses (403), as `api.rs` does.
+fn scope(
+    state: &AppState,
+    caller: Option<&Extension<Caller>>,
+    collection: Collection,
+    need: Need,
+) -> Result<Scope, Response> {
+    let Some(policy) = &state.policy else {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "the archive has no customer policy, so it serves no collections",
+        ));
+    };
+    Ok(match caller {
+        Some(Extension(c)) => policy.scope_in(&c.grants, collection, need),
+        None => Scope::Customers(Default::default()),
+    })
+}
+
+/// Whether a document of `collection` is filed under a customer: contracts
+/// always, docs and wiki pages never.
+fn takes_customer(collection: Collection) -> bool {
+    collection == Collection::Contract
+}
+
+#[derive(Serialize)]
+struct DocumentJson {
+    hash: String,
+    collection: &'static str,
+    customer: Option<String>,
+    filename: Option<String>,
+    mime: String,
+    page_count: u16,
+    ingested_at_unix_ms: i64,
+    /// Path of the original file, relative to the archive's origin.
+    original: String,
+}
+
+impl DocumentJson {
+    fn new(row: DocumentRow, collection: Collection, customer: Option<String>) -> Self {
+        Self {
+            original: format!(
+                "/api/v1/collections/{}/documents/{}/original",
+                collection.as_str(),
+                row.content_sha256_hex
+            ),
+            hash: row.content_sha256_hex,
+            collection: collection.as_str(),
+            customer,
+            filename: row.filename,
+            mime: row.mime,
+            page_count: row.page_count,
+            ingested_at_unix_ms: row.ingested_at_unix_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ListJson {
+    collection: &'static str,
+    /// Every document the caller may read here (after `customer`), not only
+    /// those in `documents`.
+    total: usize,
+    documents: Vec<DocumentJson>,
+}
+
+/// The hashes of `collection` the caller may read, with their customer, not in
+/// the trash. One read per metadata table.
+async fn readable(
+    state: &AppState,
+    scope: &Scope,
+    collection: Collection,
+    customer: Option<&str>,
+) -> Result<HashMap<String, Option<String>>, StoreError> {
+    let meta = state.store.meta();
+    let collections = meta.collections().await?;
+    let customers = meta.customers().await?;
+    let trashed = meta.trashed().await?;
+    Ok(collections
+        .into_iter()
+        .filter(|(h, c)| *c == collection && !trashed.contains_key(h))
+        .map(|(h, _)| {
+            let c = customers.get(&h).cloned();
+            (h, c)
+        })
+        .filter(|(_, c)| scope.covers(c.as_deref()))
+        .filter(|(_, c)| customer.is_none_or(|want| c.as_deref() == Some(want)))
+        .collect())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListQuery {
+    limit: Option<usize>,
+    customer: Option<String>,
+}
+
+fn customer_filter(q: Option<&str>) -> Result<Option<&str>, Response> {
+    match q.map(str::trim).filter(|c| !c.is_empty()) {
+        None => Ok(None),
+        Some(c) if valid_customer_code(c) => Ok(Some(c)),
+        Some(_) => Err(error(StatusCode::BAD_REQUEST, "not a customer code")),
+    }
+}
+
+/// `GET /api/v1/collections/:collection/documents?customer=K01&limit=N`:
+/// the documents the caller may read, newest first.
+pub(crate) async fn list(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Read) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let customer = match customer_filter(q.customer.as_deref()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let read = async {
+        let hashes = readable(&state, &scope, collection, customer).await?;
+        let mut rows = Vec::with_capacity(hashes.len());
+        for (h, c) in hashes {
+            // A metadata row without its document is an orphan the next start
+            // sweeps; it is not listed.
+            if let Some(row) = state.store.get(&h).await? {
+                rows.push((row, c));
+            }
+        }
+        Ok::<_, StoreError>(rows)
+    };
+    let mut rows = match read.await {
+        Ok(r) => r,
+        Err(e) => return read_failed(&e),
+    };
+    rows.sort_by(|(a, _), (b, _)| {
+        b.ingested_at_unix_ms
+            .cmp(&a.ingested_at_unix_ms)
+            .then_with(|| a.content_sha256_hex.cmp(&b.content_sha256_hex))
+    });
+    let total = rows.len();
+    let documents = rows
+        .into_iter()
+        .take(limit)
+        .map(|(row, c)| DocumentJson::new(row, collection, c))
+        .collect();
+    json(
+        StatusCode::OK,
+        &ListJson {
+            collection: collection.as_str(),
+            total,
+            documents,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SearchQuery {
+    q: String,
+    limit: Option<usize>,
+    customer: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SearchJson {
+    collection: &'static str,
+    /// Matches the caller may read, not only those in `documents`.
+    total: usize,
+    /// Best match first.
+    documents: Vec<DocumentJson>,
+}
+
+/// `GET /api/v1/collections/:collection/search?q=...&customer=K01&limit=N`:
+/// full-text search over the documents the caller may read, best match first.
+pub(crate) async fn search(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Read) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let customer = match customer_filter(q.customer.as_deref()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let query = q.q.trim().to_string();
+    if query.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "an empty query matches nothing");
+    }
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let mut allowed = match readable(&state, &scope, collection, customer).await {
+        Ok(a) => a,
+        Err(e) => return read_failed(&e),
+    };
+    // Every match, then the filter: a top-N cut before it could drop a hit the
+    // caller may read in favour of hits it may not.
+    let st = state.clone();
+    let results =
+        match tokio::task::spawn_blocking(move || st.search.search_every_match(&query)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, &format!("search: {e}")),
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "search task failed"),
+        };
+    let mut found = Vec::new();
+    for hit in &results.hits {
+        let Some(c) = allowed.remove(&hit.hash_hex) else {
+            continue;
+        };
+        match state.store.get(&hit.hash_hex).await {
+            Ok(Some(row)) => found.push(DocumentJson::new(row, collection, c)),
+            Ok(None) => {}
+            Err(e) => return read_failed(&e),
+        }
+    }
+    let total = found.len();
+    found.truncate(limit);
+    json(
+        StatusCode::OK,
+        &SearchJson {
+            collection: collection.as_str(),
+            total,
+            documents: found,
+        },
+    )
+}
+
+/// `GET /api/v1/collections/:collection/documents/:hash/original`: the
+/// uploaded file, to a caller who may read it.
+pub(crate) async fn original(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((name, hash)): Path<(String, String)>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Read) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(key) = ContentSha256::from_hex(&hash) else {
+        return not_found();
+    };
+    // Under the hash lock, so the file served belongs to the document whose
+    // collection and customer were checked (as `routes::load_original_in`).
+    let held = state.hash_lock(&key).lock_owned().await;
+    let visible = async {
+        let meta = state.store.meta();
+        if meta.collection_of(&hash).await? != collection || meta.is_trashed(&hash).await? {
+            return Ok(None);
+        }
+        let customer = meta.customer_of(&hash).await?;
+        if !scope.covers(customer.as_deref()) {
+            return Ok(None);
+        }
+        state.store.get(&hash).await
+    };
+    // A failed read answers 404 too, so it never tells a document the caller
+    // may not see from an unknown one.
+    let Ok(Some(row)) = visible.await else {
+        return not_found();
+    };
+    let st = state.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        st.blobs.get(&key)
+    })
+    .await;
+    match read {
+        Ok(Ok(Some(bytes))) => crate::routes::original_response(&row, bytes, &hash),
+        Ok(Ok(None)) => error(
+            StatusCode::NOT_FOUND,
+            "the original of this document is not available",
+        ),
+        Ok(Err(e)) => {
+            eprintln!("api_collections: original read failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "original read failed")
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "original read task failed"),
+    }
+}
+
+#[derive(Serialize)]
+struct UploadJson {
+    hash: String,
+    collection: &'static str,
+    customer: Option<String>,
+    /// `"stored"` for a new document, `"duplicate"` when the collection
+    /// already held these bytes.
+    outcome: &'static str,
+    original: String,
+}
+
+/// `POST /api/v1/collections/:collection/documents` (multipart: `file`, and
+/// `customer` for a contract, optional `ocr_lang` `deu`/`eng`): file a document.
+/// Recognition runs before the answer, so a large PDF takes its time.
+pub(crate) async fn upload(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+    mut multipart: Multipart,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let mut file: Option<(Vec<u8>, Option<String>)> = None;
+    let mut customer: Option<String> = None;
+    let mut lang = OcrLang::default();
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => match field.name().unwrap_or_default() {
+                "file" => {
+                    let filename = field.file_name().map(str::to_string);
+                    match field.bytes().await {
+                        Ok(b) if !b.is_empty() => file = Some((b.to_vec(), filename)),
+                        Ok(_) => {}
+                        Err(_) => return error(StatusCode::BAD_REQUEST, "upload read error"),
+                    }
+                }
+                "customer" => {
+                    if let Ok(t) = field.text().await {
+                        let t = t.trim();
+                        if !t.is_empty() {
+                            customer = Some(t.to_string());
+                        }
+                    }
+                }
+                "ocr_lang" => {
+                    let Some(l) = field.text().await.ok().and_then(|t| OcrLang::parse(&t)) else {
+                        return error(StatusCode::BAD_REQUEST, "ocr_lang must be deu or eng");
+                    };
+                    lang = l;
+                }
+                _ => {}
+            },
+            Ok(None) => break,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "malformed upload"),
+        }
+    }
+    let Some((bytes, filename)) = file else {
+        return error(StatusCode::BAD_REQUEST, "a file is required");
+    };
+    match (takes_customer(collection), customer.as_deref()) {
+        (true, None) => {
+            return error(StatusCode::BAD_REQUEST, "a contract needs its customer");
+        }
+        (true, Some(c)) if !valid_customer_code(c) => {
+            return error(StatusCode::BAD_REQUEST, "not a customer code");
+        }
+        (false, Some(_)) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "docs and wiki pages belong to no customer",
+            );
+        }
+        _ => {}
+    }
+    if !scope.covers(customer.as_deref()) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "you cannot file documents here for this customer",
+        );
+    }
+    let mime = if crate::ingest::is_pdf(&bytes) {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    };
+    let outcome = ingest_into(
+        &state,
+        bytes,
+        filename,
+        mime,
+        collection,
+        customer.as_deref(),
+        &scope,
+        lang,
+    )
+    .await;
+    let (hash, outcome) = match outcome {
+        Ok(IngestOutcome::Stored { hash_hex, .. }) => (hash_hex, "stored"),
+        Ok(IngestOutcome::Duplicate { hash_hex, .. }) => (hash_hex, "duplicate"),
+        // Bytes already held elsewhere (another collection or a customer the
+        // caller cannot see) or in the trash: nothing changed.
+        Err(IngestError::Hidden | IngestError::Trashed) => {
+            return error(
+                StatusCode::CONFLICT,
+                "the archive already holds this file where you cannot file it",
+            );
+        }
+        Err(
+            e @ (IngestError::Decode(_)
+            | IngestError::TooManyPages { .. }
+            | IngestError::Recognize(_)
+            | IngestError::Convert(_)),
+        ) => {
+            return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string());
+        }
+        Err(e) => {
+            eprintln!("api_collections: upload failed: {e}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "upload failed");
+        }
+    };
+    json(
+        StatusCode::OK,
+        &UploadJson {
+            original: format!(
+                "/api/v1/collections/{}/documents/{hash}/original",
+                collection.as_str()
+            ),
+            hash,
+            collection: collection.as_str(),
+            customer,
+            outcome,
+        },
+    )
+}

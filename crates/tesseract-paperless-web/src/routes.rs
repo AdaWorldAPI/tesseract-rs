@@ -20,7 +20,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use ogar_doc_ir::{DocIr, RegionKind};
 use tesseract_paperless::archive_meta::{
-    render_storage_path, AssignmentRow, DefinitionRow, DetailsRow, FieldType, HistoryAction,
+    render_storage_path, AssignmentRow, Collection, DefinitionRow, DetailsRow, FieldType, HistoryAction,
     HistoryEvent, HistoryRow, MetaError, MetaKind, NewWorkflow, PathContext, SavedViewRow,
     ShareFileVersion, ShareLinkRow, Source, WorkflowAction, MAX_TITLE_CHARS,
     MAX_WORKFLOW_MATCH_ALGORITHM,
@@ -229,6 +229,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/customers/:code/documents",
             get(crate::api::customer_documents),
         )
+        .route(
+            "/api/v1/collections/:collection/documents",
+            get(crate::api_collections::list).post(crate::api_collections::upload),
+        )
+        .route(
+            "/api/v1/collections/:collection/search",
+            get(crate::api_collections::search),
+        )
+        .route(
+            "/api/v1/collections/:collection/documents/:hash/original",
+            get(crate::api_collections::original),
+        )
         .route("/workflows", get(workflows_page).post(workflow_create))
         .route("/workflows/:id/enabled", post(workflow_enabled))
         .route("/workflows/:id/delete", post(workflow_delete))
@@ -300,6 +312,11 @@ impl Lifecycle {
 
 /// Keep the rows `scope` may see that are on the `life` side of the trash. One
 /// read of the customers table and one of the trash table, not one per row.
+///
+/// The archive pages show only the archive collection: a contract, a doc or a
+/// wiki page is reached through the collection API (`api_collections.rs`) and
+/// its own grants, never here, not even for [`Scope::All`]. An archive grant
+/// on a customer must not open that customer's contracts.
 async fn filter_scoped(
     state: &AppState,
     scope: &Scope,
@@ -307,9 +324,11 @@ async fn filter_scoped(
     life: Lifecycle,
 ) -> Result<Vec<DocumentRow>, tesseract_paperless::store::StoreError> {
     let trashed = state.store.meta().trashed().await?;
+    let elsewhere = state.store.meta().collections().await?;
     let rows: Vec<DocumentRow> = rows
         .into_iter()
         .filter(|r| life.admits(trashed.contains_key(&r.content_sha256_hex)))
+        .filter(|r| !elsewhere.contains_key(&r.content_sha256_hex))
         .collect();
     if *scope == Scope::All {
         return Ok(rows);
@@ -360,6 +379,14 @@ async fn require_visible(
         Ok(Some(_)) => {}
         Ok(None) => return Err(not_found()),
         Err(e) => return Err(read_failed(e)),
+    }
+    // A document of another collection is absent from the archive pages, for
+    // every scope; a failed read answers the same 404 (see `filter_scoped`).
+    if !matches!(
+        state.store.meta().collection_of(hash).await,
+        Ok(Collection::Archive)
+    ) {
+        return Err(not_found());
     }
     if *scope != Scope::All {
         // A failed customer read answers 404 too: a 500 here, for a hash whose
@@ -2618,7 +2645,7 @@ async fn document_original(
 
 /// The original as a download, under its own name and a MIME type a browser
 /// will not execute.
-fn original_response(row: &DocumentRow, bytes: Vec<u8>, hash: &str) -> Response {
+pub(crate) fn original_response(row: &DocumentRow, bytes: Vec<u8>, hash: &str) -> Response {
     let name = download_name(row.filename.as_deref(), hash);
     (
         [
@@ -4866,12 +4893,16 @@ async fn share_links_page(
             .collect();
         let trashed = meta.trashed().await?;
         let customers = meta.customers().await?;
+        let elsewhere = meta.collections().await?;
         let details = meta.all_details().await?;
         let now = now_unix_ms();
         let mut items = Vec::new();
         for l in links.into_iter().rev() {
             let h = &l.content_sha256_hex;
-            if trashed.contains_key(h) || !scope.covers(customers.get(h).map(String::as_str)) {
+            if trashed.contains_key(h)
+                || elsewhere.contains_key(h)
+                || !scope.covers(customers.get(h).map(String::as_str))
+            {
                 continue;
             }
             let Some(row) = state.store.get(h).await? else {
@@ -5553,6 +5584,7 @@ async fn dashboard(
         let total = {
             let all = state.store.hashes().await?;
             let trashed = state.store.meta().trashed().await?;
+            let elsewhere = state.store.meta().collections().await?;
             let customers = if scope == Scope::All {
                 HashMap::new()
             } else {
@@ -5560,6 +5592,7 @@ async fn dashboard(
             };
             all.iter()
                 .filter(|h| !trashed.contains_key(*h))
+                .filter(|h| !elsewhere.contains_key(*h))
                 .filter(|h| {
                     scope == Scope::All || scope.covers(customers.get(*h).map(String::as_str))
                 })
@@ -12553,6 +12586,209 @@ mod tests {
         assert!(
             !inbox.contains("/documents/bulk"),
             "the inbox has no bulk edit"
+        );
+    }
+
+    // ---- the collection API (RPT-DOCSTORE A1) ---------------------------------
+
+    const POLICY_V2: &str = r#"{"version": 2, "grants": [
+        {"org": "o1", "role_key": "paperless.k01", "collection": "archive", "customers": ["K01"]},
+        {"org": "o1", "role_key": "paperless.admin", "collection": "archive", "customers": "*"},
+        {"org": "o1", "role_key": "sm.k01", "collection": "contract", "access": "write", "customers": ["K01"]},
+        {"org": "o1", "role_key": "reader", "collection": "docs", "access": "read", "customers": "*"},
+        {"org": "o1", "role_key": "operator", "collection": "docs", "access": "write", "customers": "*"}
+    ]}"#;
+
+    /// Seed a document into `collection` under `customer`; returns its hash.
+    async fn seed_in(
+        h: &Harness,
+        name: &[u8],
+        collection: Collection,
+        customer: Option<&str>,
+    ) -> String {
+        let hash = seed(h, name).await;
+        let meta = h.state.store.meta();
+        meta.set_customer(&hash, customer, 1).await.expect("customer");
+        meta.set_collection(&hash, collection, 1)
+            .await
+            .expect("collection");
+        hash
+    }
+
+    fn collection_upload(uri: &str, bytes: &[u8], customer: Option<&str>) -> Request<Body> {
+        let mut req = upload_req(bytes, customer);
+        *req.uri_mut() = uri.parse().expect("uri");
+        req
+    }
+
+    /// T-A1a: a contract is read only by a grant on that collection AND that
+    /// customer. An archive grant on the same customer, even `*`, reaches no
+    /// contract; a docs reader reaches docs only.
+    /// Disable: drop the `*c == collection` filter in `api_collections::readable`,
+    /// or answer `original` without the collection check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_contract_is_read_only_by_its_collection_grant_and_customer() {
+        let h = harness_with(Some(POLICY_V2)).await;
+        let c01 = seed_in(&h, b"contract k01", Collection::Contract, Some("K01")).await;
+        let c02 = seed_in(&h, b"contract k02", Collection::Contract, Some("K02")).await;
+        let doc = seed_in(&h, b"how-to", Collection::Docs, None).await;
+
+        let (status, _, body) = send(
+            &h,
+            as_role(get_req("/api/v1/collections/contract/documents"), "sm.k01"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["documents"][0]["hash"], c01.as_str());
+        assert!(!body.contains(&c02) && !body.contains(&doc));
+
+        for (uri, role) in [
+            (format!("/api/v1/collections/contract/documents/{c02}/original"), "sm.k01"),
+            (format!("/api/v1/collections/contract/documents/{c01}/original"), "paperless.admin"),
+            (format!("/api/v1/collections/contract/documents/{c01}/original"), "reader"),
+            (format!("/api/v1/collections/docs/documents/{c01}/original"), "reader"),
+        ] {
+            let (status, _, _) = send(&h, as_role(get_req(&uri), role)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{role} {uri}");
+        }
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                get_req(&format!("/api/v1/collections/contract/documents/{c01}/original")),
+                "sm.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "seeded without an original");
+
+        for role in ["paperless.admin", "reader", "paperless.k01"] {
+            let (_, _, body) = send(
+                &h,
+                as_role(get_req("/api/v1/collections/contract/documents"), role),
+            )
+            .await;
+            let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(v["total"], 0, "{role} sees no contract: {body}");
+        }
+        let (_, _, body) = send(
+            &h,
+            as_role(get_req("/api/v1/collections/docs/documents"), "reader"),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["documents"][0]["hash"], doc.as_str());
+    }
+
+    /// The archive pages and the per-customer archive API never show another
+    /// collection's document, not even to `*`.
+    /// Disable: drop the `elsewhere` filter in `filter_scoped`, or the
+    /// collection check in `require_visible`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_archive_pages_never_show_another_collection() {
+        let h = harness_with(Some(POLICY_V2)).await;
+        let archived = seed_in(&h, b"archive k01", Collection::Archive, Some("K01")).await;
+        let contract = seed_in(&h, b"contract k01", Collection::Contract, Some("K01")).await;
+        for role in ["paperless.admin", "paperless.k01"] {
+            let (_, _, body) = send(&h, as_role(get_req("/documents"), role)).await;
+            assert!(body.contains(&archived), "{role} lists the archive document");
+            assert!(!body.contains(&contract), "{role} must not list the contract");
+            let (status, _, _) =
+                send(&h, as_role(get_req(&format!("/documents/{contract}")), role)).await;
+            assert_ne!(status, StatusCode::OK, "{role} must not open the contract");
+            let (_, _, body) = send(
+                &h,
+                as_role(get_req("/api/v1/customers/K01/documents"), role),
+            )
+            .await;
+            assert!(body.contains(&archived) && !body.contains(&contract), "{body}");
+        }
+    }
+
+    /// T-A1b: twenty matching documents the caller may not read never push the
+    /// one it may read out of a five-hit page.
+    /// Disable: cut `results.hits` to `limit` before the `allowed` filter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forbidden_matches_never_push_a_permitted_one_out_of_the_page() {
+        let h = harness_with(Some(POLICY_V2)).await;
+        for i in 0..20 {
+            let hash = seed_in(
+                &h,
+                format!("other {i}").as_bytes(),
+                Collection::Contract,
+                Some("K02"),
+            )
+            .await;
+            h.state
+                .search
+                .index_document(&hash, "c.pdf", "Wartungsvertrag Wartungsvertrag Wartungsvertrag")
+                .expect("index");
+        }
+        let mine = seed_in(&h, b"mine", Collection::Contract, Some("K01")).await;
+        h.state
+            .search
+            .index_document(&mine, "c.pdf", "Wartungsvertrag und viele andere Woerter hier")
+            .expect("index");
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                get_req("/api/v1/collections/contract/search?q=Wartungsvertrag&limit=5"),
+                "sm.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["total"], 1, "{body}");
+        assert_eq!(v["documents"][0]["hash"], mine.as_str());
+    }
+
+    /// Writing needs a write grant and the right customer shape; bytes the
+    /// archive holds in another collection are refused and stay where they are.
+    /// None of these cases reaches recognition.
+    /// Disable: use `Need::Read` in `upload`, or drop the collection check in
+    /// `ingest::may_see`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uploads_need_a_write_grant_and_never_move_a_file_between_collections() {
+        let h = harness_with(Some(POLICY_V2)).await;
+        let cases = [
+            ("/api/v1/collections/docs/documents", "reader", None, StatusCode::FORBIDDEN),
+            ("/api/v1/collections/docs/documents", "operator", Some("K01"), StatusCode::BAD_REQUEST),
+            ("/api/v1/collections/contract/documents", "sm.k01", None, StatusCode::BAD_REQUEST),
+            ("/api/v1/collections/contract/documents", "sm.k01", Some("K02"), StatusCode::FORBIDDEN),
+            ("/api/v1/collections/archive/documents", "paperless.admin", None, StatusCode::NOT_FOUND),
+        ];
+        for (uri, role, customer, want) in cases {
+            let (status, _, body) =
+                send(&h, as_role(collection_upload(uri, b"x", customer), role)).await;
+            assert_eq!(status, want, "{role} {uri} {customer:?}: {body}");
+        }
+
+        let archived = seed_in(&h, b"same bytes", Collection::Archive, Some("K01")).await;
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                collection_upload(
+                    "/api/v1/collections/contract/documents",
+                    b"same bytes",
+                    Some("K01"),
+                ),
+                "sm.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            h.state
+                .store
+                .meta()
+                .collection_of(&archived)
+                .await
+                .expect("collection"),
+            Collection::Archive,
+            "the file stays in the archive"
         );
     }
 }
