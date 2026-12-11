@@ -14,6 +14,17 @@
 //! A stored spelling this build does not know is an error, never `Archive`:
 //! reading an unknown collection as the default would hand a document to the
 //! archive's readers, which is the wrong direction for an access fact to fail.
+//!
+//! # Versions
+//!
+//! The archive is content-addressed, so a saved edit is a new document with a
+//! new hash. A row's `supersedes` names the document it replaced; the documents
+//! linked this way are one document's versions, and the one nothing supersedes
+//! is its **head**. [`MetaStore::supersede`] adds a version only on top of the
+//! head it was based on, under the write lock, so two saves from the same
+//! version never both land: the second is told which head it missed. Versions
+//! exist only outside the archive collection (the archive's paperwork is not
+//! edited), so they need no row of their own.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -28,6 +39,33 @@ use crate::store::StoreError;
 pub const COLLECTIONS_TABLE: &str = "collections";
 
 const COLLECTION: &str = "collection";
+const SUPERSEDES: &str = "supersedes";
+
+/// One collection row: a document outside the archive collection.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CollectionRow {
+    /// The document.
+    pub content_sha256_hex: String,
+    /// Its collection; never [`Collection::Archive`].
+    pub collection: Collection,
+    /// The version this document replaced, if it is a saved edit.
+    pub supersedes: Option<String>,
+}
+
+/// What [`MetaStore::supersede`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Supersede {
+    /// The new version is the head.
+    Done,
+    /// The base is no longer the head: `head` superseded it first. Nothing
+    /// was written.
+    NotHead {
+        /// The current head of the base's versions.
+        head: String,
+    },
+    /// The base is not a document of this collection. Nothing was written.
+    BaseOutside,
+}
 
 /// The part of the archive a document belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -75,32 +113,42 @@ pub(super) fn collections_schema() -> SchemaRef {
         Field::new(col::HASH, DataType::Utf8, false),
         Field::new(COLLECTION, DataType::Utf8, false),
         Field::new(col::ASSIGNED_AT, DataType::Int64, false),
+        Field::new(SUPERSEDES, DataType::Utf8, true),
     ]))
 }
 
-fn collections_from_batches(
-    batches: &[RecordBatch],
-) -> Result<Vec<(String, Collection)>, StoreError> {
+fn collections_from_batches(batches: &[RecordBatch]) -> Result<Vec<CollectionRow>, StoreError> {
     let mut out = Vec::new();
     for batch in batches {
         let hash = typed::<StringArray>(batch, col::HASH)?;
         let collection = typed::<StringArray>(batch, COLLECTION)?;
+        let supersedes = typed::<StringArray>(batch, SUPERSEDES)?;
         for i in 0..batch.num_rows() {
             let c = Collection::parse(collection.value(i))
                 .ok_or(StoreError::Malformed("unknown collection"))?;
-            out.push((hash.value(i).to_string(), c));
+            out.push(CollectionRow {
+                content_sha256_hex: hash.value(i).to_string(),
+                collection: c,
+                supersedes: (!supersedes.is_null(i)).then(|| supersedes.value(i).to_string()),
+            });
         }
     }
     Ok(out)
 }
 
-fn collection_batch(hash: &str, c: Collection, now_ms: i64) -> Result<RecordBatch, StoreError> {
+fn collection_batch(
+    hash: &str,
+    c: Collection,
+    supersedes: Option<&str>,
+    now_ms: i64,
+) -> Result<RecordBatch, StoreError> {
     RecordBatch::try_new(
         collections_schema(),
         vec![
             Arc::new(StringArray::from(vec![hash])),
             Arc::new(StringArray::from(vec![c.as_str()])),
             Arc::new(Int64Array::from(vec![now_ms])),
+            Arc::new(StringArray::from(vec![supersedes])),
         ],
     )
     .map_err(|_| StoreError::Malformed("collections batch assembly"))
@@ -109,7 +157,7 @@ fn collection_batch(hash: &str, c: Collection, now_ms: i64) -> Result<RecordBatc
 impl MetaStore {
     /// Put a document in a collection. [`Collection::Archive`] removes the
     /// row (the default is stored as no row); any other replaces the previous
-    /// collection.
+    /// collection, and the document supersedes nothing.
     ///
     /// # Errors
     /// [`StoreError::Db`] on a store failure.
@@ -128,11 +176,93 @@ impl MetaStore {
         upsert(
             &self.collections,
             &[col::HASH],
-            collection_batch(hash, collection, now_ms)?,
+            collection_batch(hash, collection, None, now_ms)?,
             collections_schema(),
         )
         .await?;
         Ok(())
+    }
+
+    /// Record `new` as the next version of `base` in `collection`, only if
+    /// `base` is a document of that collection and nothing supersedes it yet.
+    /// Checked and written under the write lock, so of two saves from the same
+    /// base exactly one lands.
+    ///
+    /// # Errors
+    /// As [`Self::collection_of`].
+    pub async fn supersede(
+        &self,
+        base: &str,
+        new: &str,
+        collection: Collection,
+        now_ms: i64,
+    ) -> Result<Supersede, StoreError> {
+        if collection == Collection::Archive || base == new {
+            return Ok(Supersede::BaseOutside);
+        }
+        let _write = self.writes.lock().await;
+        let rows = collections_from_batches(&collect(&self.collections, None).await?)?;
+        if !rows
+            .iter()
+            .any(|r| r.content_sha256_hex == base && r.collection == collection)
+        {
+            return Ok(Supersede::BaseOutside);
+        }
+        if rows.iter().any(|r| r.supersedes.as_deref() == Some(base)) {
+            return Ok(Supersede::NotHead {
+                head: head_in(&rows, base),
+            });
+        }
+        upsert(
+            &self.collections,
+            &[col::HASH],
+            collection_batch(new, collection, Some(base), now_ms)?,
+            collections_schema(),
+        )
+        .await?;
+        Ok(Supersede::Done)
+    }
+
+    /// Every document some later version supersedes (the documents that are
+    /// not heads).
+    ///
+    /// # Errors
+    /// As [`Self::collection_of`].
+    pub async fn superseded(&self) -> Result<HashSet<String>, StoreError> {
+        let rows = collections_from_batches(&collect(&self.collections, None).await?)?;
+        Ok(rows.into_iter().filter_map(|r| r.supersedes).collect())
+    }
+
+    /// The head of `hash`'s versions: `hash` itself when nothing supersedes it.
+    ///
+    /// # Errors
+    /// As [`Self::collection_of`].
+    pub async fn head_of(&self, hash: &str) -> Result<String, StoreError> {
+        let rows = collections_from_batches(&collect(&self.collections, None).await?)?;
+        Ok(head_in(&rows, hash))
+    }
+
+    /// `hash`'s versions, newest first, starting at the head: the chain of
+    /// `supersedes` links walked back from it.
+    ///
+    /// # Errors
+    /// As [`Self::collection_of`].
+    pub async fn versions_of(&self, hash: &str) -> Result<Vec<String>, StoreError> {
+        let rows = collections_from_batches(&collect(&self.collections, None).await?)?;
+        let mut out = vec![head_in(&rows, hash)];
+        while let Some(prev) = rows
+            .iter()
+            .find(|r| Some(&r.content_sha256_hex) == out.last())
+            .and_then(|r| r.supersedes.clone())
+        {
+            // A cycle cannot be written through `supersede`; stop rather than
+            // loop if one was imported.
+            if out.contains(&prev) {
+                break;
+            }
+            out.push(prev);
+        }
+        Ok(out)
     }
 
     /// A document's collection; [`Collection::Archive`] when it has no row.
@@ -146,7 +276,7 @@ impl MetaStore {
         Ok(collections_from_batches(&batches)?
             .into_iter()
             .next()
-            .map_or(Collection::Archive, |(_, c)| c))
+            .map_or(Collection::Archive, |r| r.collection))
     }
 
     /// Every document outside the archive collection, by hash. A document
@@ -156,11 +286,14 @@ impl MetaStore {
     /// As [`Self::collection_of`].
     pub async fn collections(&self) -> Result<HashMap<String, Collection>, StoreError> {
         let batches = collect(&self.collections, None).await?;
-        Ok(collections_from_batches(&batches)?.into_iter().collect())
+        Ok(collections_from_batches(&batches)?
+            .into_iter()
+            .map(|r| (r.content_sha256_hex, r.collection))
+            .collect())
     }
 
     /// Every collection row, sorted by hash (for [`Self::export`]).
-    pub(super) async fn all_collections(&self) -> Result<Vec<(String, Collection)>, StoreError> {
+    pub(super) async fn all_collections(&self) -> Result<Vec<CollectionRow>, StoreError> {
         let batches = collect(&self.collections, None).await?;
         let mut rows = collections_from_batches(&batches)?;
         rows.sort();
@@ -182,23 +315,43 @@ impl MetaStore {
     /// as are `Archive` rows (the default is no row).
     pub(super) async fn import_collections_locked(
         &self,
-        rows: &[(String, Collection)],
+        rows: &[CollectionRow],
         live_hashes: &HashSet<String>,
     ) -> Result<(), StoreError> {
-        for (hash, c) in rows
-            .iter()
-            .filter(|(h, c)| live_hashes.contains(h) && *c != Collection::Archive)
-        {
+        for r in rows.iter().filter(|r| {
+            live_hashes.contains(&r.content_sha256_hex) && r.collection != Collection::Archive
+        }) {
             upsert(
                 &self.collections,
                 &[col::HASH],
-                collection_batch(hash, *c, 0)?,
+                collection_batch(
+                    &r.content_sha256_hex,
+                    r.collection,
+                    r.supersedes.as_deref(),
+                    0,
+                )?,
                 collections_schema(),
             )
             .await?;
         }
         Ok(())
     }
+}
+
+/// The head of `hash`'s versions in `rows`: follow "who supersedes me" until
+/// nothing does. Bounded by the row count, so an imported cycle cannot loop.
+fn head_in(rows: &[CollectionRow], hash: &str) -> String {
+    let mut head = hash.to_string();
+    for _ in 0..=rows.len() {
+        match rows
+            .iter()
+            .find(|r| r.supersedes.as_deref() == Some(head.as_str()))
+        {
+            Some(next) => head.clone_from(&next.content_sha256_hex),
+            None => break,
+        }
+    }
+    head
 }
 
 #[cfg(test)]
@@ -277,6 +430,7 @@ mod tests {
                 Arc::new(StringArray::from(vec!["h1"])),
                 Arc::new(StringArray::from(vec!["secret-area"])),
                 Arc::new(Int64Array::from(vec![0_i64])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
             ],
         )
         .expect("batch");
@@ -328,12 +482,14 @@ mod tests {
             .await
             .expect("set");
         let snap = src.export().await.expect("export");
+        let row = |h: &str, c| CollectionRow {
+            content_sha256_hex: h.to_string(),
+            collection: c,
+            supersedes: None,
+        };
         assert_eq!(
             snap.collections,
-            vec![
-                ("h1".to_string(), Collection::Contract),
-                ("h2".to_string(), Collection::Wiki)
-            ]
+            vec![row("h1", Collection::Contract), row("h2", Collection::Wiki)]
         );
         let (_b, dst) = fresh().await;
         dst.import(&snap, &set(&["h1"])).await.expect("import");
@@ -345,6 +501,88 @@ mod tests {
             dst.collection_of("h2").await.expect("get"),
             Collection::Archive,
             "a row of a document that is not live is not restored"
+        );
+    }
+
+    /// T-A1d: of two saves from the same base exactly one lands; the second is
+    /// told the head it missed and writes nothing. A save on top of the new
+    /// head lands. Exports keep the links.
+    /// Disable: drop the `supersedes == base` check in `supersede`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_saves_from_one_base_land_once() {
+        let (_d, s) = fresh().await;
+        s.set_collection("v1", Collection::Docs, 1)
+            .await
+            .expect("v1");
+        assert_eq!(
+            s.supersede("v1", "v2", Collection::Docs, 2)
+                .await
+                .expect("v2"),
+            Supersede::Done
+        );
+        assert_eq!(
+            s.supersede("v1", "v2b", Collection::Docs, 3)
+                .await
+                .expect("v2b"),
+            Supersede::NotHead { head: "v2".into() }
+        );
+        assert_eq!(
+            s.collection_of("v2b").await.expect("get"),
+            Collection::Archive
+        );
+        assert_eq!(
+            s.supersede("v2", "v3", Collection::Docs, 4)
+                .await
+                .expect("v3"),
+            Supersede::Done
+        );
+        assert_eq!(
+            s.supersede("v1", "v3b", Collection::Docs, 5)
+                .await
+                .expect("v3b"),
+            Supersede::NotHead { head: "v3".into() },
+            "the head is followed through every version"
+        );
+        assert_eq!(s.head_of("v1").await.expect("head"), "v3");
+        assert_eq!(
+            s.versions_of("v2").await.expect("versions"),
+            vec!["v3".to_string(), "v2".to_string(), "v1".to_string()]
+        );
+        let superseded = s.superseded().await.expect("superseded");
+        assert!(superseded.contains("v1") && superseded.contains("v2"));
+        assert!(!superseded.contains("v3"));
+
+        let snap = s.export().await.expect("export");
+        let (_e, dst) = fresh().await;
+        dst.import(&snap, &set(&["v1", "v2", "v3"]))
+            .await
+            .expect("import");
+        assert_eq!(dst.head_of("v1").await.expect("head"), "v3");
+    }
+
+    /// A version is only added to a document of the same collection: not to
+    /// another collection's, not to the archive's, not to an unknown one.
+    /// Disable: drop the `BaseOutside` check in `supersede`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_needs_a_base_in_its_own_collection() {
+        let (_d, s) = fresh().await;
+        s.set_collection("c1", Collection::Contract, 1)
+            .await
+            .expect("c1");
+        for (base, c) in [
+            ("c1", Collection::Docs),
+            ("unknown", Collection::Contract),
+            ("c1", Collection::Archive),
+        ] {
+            assert_eq!(
+                s.supersede(base, "new", c, 2).await.expect("supersede"),
+                Supersede::BaseOutside,
+                "{base} into {c:?}"
+            );
+        }
+        assert_eq!(
+            s.collection_of("new").await.expect("get"),
+            Collection::Archive
         );
     }
 }

@@ -137,7 +137,7 @@ pub use fields::{
     MAX_NAME_CHARS, MAX_TEMPLATE_CHARS, PATH_PLACEHOLDERS, STORAGE_PATHS_TABLE,
 };
 mod collections;
-pub use collections::{Collection, COLLECTIONS_TABLE};
+pub use collections::{Collection, CollectionRow, Supersede, COLLECTIONS_TABLE};
 mod history;
 pub use history::{
     HistoryAction, HistoryEvent, HistoryRow, HISTORY_TABLE, MAX_HISTORY_DETAIL_CHARS,
@@ -463,7 +463,7 @@ pub struct MetaSnapshot {
     /// Every document outside the archive collection, as `(hash, collection)`,
     /// sorted by hash. A snapshot taken before collections existed has none,
     /// so every document restores into the archive collection.
-    pub collections: Vec<(String, Collection)>,
+    pub collections: Vec<CollectionRow>,
     /// Every document's title, created day and ASN, sorted by hash. A
     /// snapshot taken before details existed has none.
     pub details: Vec<DetailsRow>,
@@ -2423,7 +2423,7 @@ impl MetaStore {
         let collection_rows = self.all_collections().await?;
         let dead_collections: HashSet<&str> = collection_rows
             .iter()
-            .map(|(h, _)| h.as_str())
+            .map(|r| r.content_sha256_hex.as_str())
             .filter(|h| !live_hashes.contains(*h))
             .collect();
         self.drop_collections_locked(&dead_collections).await?;

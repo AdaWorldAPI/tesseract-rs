@@ -26,6 +26,15 @@
 //! afterwards, so a permitted hit is never pushed out by forbidden ones.
 //!
 //! Responses carry metadata and paths; the text stays out, as in `api.rs`.
+//!
+//! # Versions
+//!
+//! A saved edit is a new document (the archive is content-addressed) linked to
+//! the one it replaced (`archive_meta::collections`). Lists and searches show
+//! each document's newest version only; every version stays readable by its
+//! hash. A save names the version it was based on in its path; if another save
+//! landed on that version first, the answer is 409 with the current head, so
+//! two people editing the same document never overwrite each other silently.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,7 +44,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use serde::{Deserialize, Serialize};
-use tesseract_paperless::archive_meta::{valid_customer_code, Collection};
+use tesseract_paperless::archive_meta::{valid_customer_code, Collection, Supersede};
 use tesseract_paperless::kv::ContentSha256;
 use tesseract_paperless::store::{DocumentRow, StoreError};
 
@@ -160,8 +169,8 @@ struct ListJson {
     documents: Vec<DocumentJson>,
 }
 
-/// The hashes of `collection` the caller may read, with their customer, not in
-/// the trash. One read per metadata table.
+/// The heads of `collection` the caller may read (older versions are left
+/// out), with their customer, not in the trash. One read per metadata table.
 async fn readable(
     state: &AppState,
     scope: &Scope,
@@ -172,9 +181,10 @@ async fn readable(
     let collections = meta.collections().await?;
     let customers = meta.customers().await?;
     let trashed = meta.trashed().await?;
+    let superseded = meta.superseded().await?;
     Ok(collections
         .into_iter()
-        .filter(|(h, c)| *c == collection && !trashed.contains_key(h))
+        .filter(|(h, c)| *c == collection && !trashed.contains_key(h) && !superseded.contains(h))
         .map(|(h, _)| {
             let c = customers.get(&h).cloned();
             (h, c)
@@ -532,4 +542,239 @@ pub(crate) async fn upload(
             outcome,
         },
     )
+}
+
+/// Whether the caller's `scope` may reach `hash` in `collection`: the
+/// document is there, not in the trash, and its customer is covered. Returns
+/// its customer. A failed read answers `None`, as an unknown hash does.
+async fn reachable(
+    state: &AppState,
+    scope: &Scope,
+    collection: Collection,
+    hash: &str,
+) -> Option<Option<String>> {
+    let meta = state.store.meta();
+    if meta.collection_of(hash).await.ok()? != collection || meta.is_trashed(hash).await.ok()? {
+        return None;
+    }
+    let customer = meta.customer_of(hash).await.ok()?;
+    scope.covers(customer.as_deref()).then_some(customer)
+}
+
+#[derive(Serialize)]
+struct VersionsJson {
+    collection: &'static str,
+    /// Newest first; the first is the head.
+    versions: Vec<String>,
+}
+
+/// `GET /api/v1/collections/:collection/documents/:hash/versions`: every
+/// version of the document `hash` belongs to, newest first.
+pub(crate) async fn versions(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((name, hash)): Path<(String, String)>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Read) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if ContentSha256::from_hex(&hash).is_none()
+        || reachable(&state, &scope, collection, &hash).await.is_none()
+    {
+        return not_found();
+    }
+    match state.store.meta().versions_of(&hash).await {
+        Ok(versions) => json(
+            StatusCode::OK,
+            &VersionsJson {
+                collection: collection.as_str(),
+                versions,
+            },
+        ),
+        Err(e) => read_failed(&e),
+    }
+}
+
+#[derive(Serialize)]
+struct SaveJson {
+    /// The head after the save.
+    hash: String,
+    /// The version the save was based on.
+    supersedes: String,
+    /// `"saved"`, or `"unchanged"` when the bytes are the base's own.
+    outcome: &'static str,
+    original: String,
+}
+
+#[derive(Serialize)]
+struct StaleJson<'a> {
+    error: &'a str,
+    /// The current newest version: load it, then save again.
+    head: String,
+}
+
+/// `POST /api/v1/collections/:collection/documents/:hash/versions` (multipart
+/// `file`, optional `ocr_lang`): save a new version of the document `hash`,
+/// which must be its newest version. The new version keeps the base's
+/// collection and customer. 409 with the current head when another save
+/// landed first; 409 when the bytes are already another document.
+pub(crate) async fn save_version(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((name, base)): Path<(String, String)>,
+    mut multipart: Multipart,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(base_key) = ContentSha256::from_hex(&base) else {
+        return not_found();
+    };
+    let mut file: Option<(Vec<u8>, Option<String>)> = None;
+    let mut lang = OcrLang::default();
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => match field.name().unwrap_or_default() {
+                "file" => {
+                    let filename = field.file_name().map(str::to_string);
+                    match field.bytes().await {
+                        Ok(b) if !b.is_empty() => file = Some((b.to_vec(), filename)),
+                        Ok(_) => {}
+                        Err(_) => return error(StatusCode::BAD_REQUEST, "upload read error"),
+                    }
+                }
+                "ocr_lang" => {
+                    let Some(l) = field.text().await.ok().and_then(|t| OcrLang::parse(&t)) else {
+                        return error(StatusCode::BAD_REQUEST, "ocr_lang must be deu or eng");
+                    };
+                    lang = l;
+                }
+                _ => {}
+            },
+            Ok(None) => break,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "malformed upload"),
+        }
+    }
+    let Some((bytes, filename)) = file else {
+        return error(StatusCode::BAD_REQUEST, "a file is required");
+    };
+    let original = |h: &str| {
+        format!(
+            "/api/v1/collections/{}/documents/{h}/original",
+            collection.as_str()
+        )
+    };
+    // Held from the head check to the link, so two saves from the same base
+    // are serialized here and the second sees the first's head. Taken before
+    // ingest, which locks only the NEW hash; the same bytes as the base are
+    // answered below without ingesting, so the two locks never coincide.
+    let _base_held = state.hash_lock(&base_key).lock_owned().await;
+    let Some(customer) = reachable(&state, &scope, collection, &base).await else {
+        return not_found();
+    };
+    let new_hash = format!("{:?}", ContentSha256::of(&bytes));
+    if new_hash == base {
+        return json(
+            StatusCode::OK,
+            &SaveJson {
+                original: original(&base),
+                hash: base.clone(),
+                supersedes: base,
+                outcome: "unchanged",
+            },
+        );
+    }
+    match state.store.meta().head_of(&base).await {
+        Ok(head) if head != base => {
+            return json(
+                StatusCode::CONFLICT,
+                &StaleJson {
+                    error: "another version was saved on top of this one; load the newest and save again",
+                    head,
+                },
+            );
+        }
+        Ok(_) => {}
+        Err(e) => return read_failed(&e),
+    }
+    let mime = if crate::ingest::is_pdf(&bytes) {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    };
+    match ingest_into(
+        &state,
+        bytes,
+        filename,
+        mime,
+        collection,
+        customer.as_deref(),
+        &scope,
+        lang,
+    )
+    .await
+    {
+        Ok(IngestOutcome::Stored { .. }) => {}
+        // The bytes are already a document: linking it as this one's next
+        // version would join two unrelated documents.
+        Ok(IngestOutcome::Duplicate { .. }) | Err(IngestError::Hidden | IngestError::Trashed) => {
+            return error(
+                StatusCode::CONFLICT,
+                "the archive already holds this file as another document",
+            );
+        }
+        Err(
+            e @ (IngestError::Decode(_)
+            | IngestError::TooManyPages { .. }
+            | IngestError::Recognize(_)
+            | IngestError::Convert(_)),
+        ) => return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
+        Err(e) => {
+            eprintln!("api_collections: save failed: {e}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "save failed");
+        }
+    }
+    let now = crate::ingest::now_unix_ms();
+    match state
+        .store
+        .meta()
+        .supersede(&base, &new_hash, collection, now)
+        .await
+    {
+        Ok(Supersede::Done) => {
+            state.replicate_metadata();
+            json(
+                StatusCode::OK,
+                &SaveJson {
+                    original: original(&new_hash),
+                    hash: new_hash,
+                    supersedes: base,
+                    outcome: "saved",
+                },
+            )
+        }
+        // Unreachable while every save holds the base lock; reported, not
+        // hidden, if a writer outside this API ever races it. The new bytes
+        // stay archived as a document of their own.
+        Ok(Supersede::NotHead { head }) => json(
+            StatusCode::CONFLICT,
+            &StaleJson {
+                error:
+                    "another version was saved on top of this one; load the newest and save again",
+                head,
+            },
+        ),
+        Ok(Supersede::BaseOutside) => not_found(),
+        Err(e) => read_failed(&e),
+    }
 }

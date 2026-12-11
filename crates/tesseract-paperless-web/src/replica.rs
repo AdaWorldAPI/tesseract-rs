@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, Collection, CustomFieldRow, DefinitionRow, DetailsRow, DocumentPathRow,
-    FieldType, FieldValueRow, HistoryAction, HistoryRow, ImportRejections, MetaKind, MetaSnapshot,
-    NoteRow, ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow, Source, StoragePathRow,
-    TrashRow, WorkflowAction, WorkflowRow,
+    AssignmentRow, Collection, CollectionRow, CustomFieldRow, DefinitionRow, DetailsRow,
+    DocumentPathRow, FieldType, FieldValueRow, HistoryAction, HistoryRow, ImportRejections,
+    MetaKind, MetaSnapshot, NoteRow, ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow,
+    Source, StoragePathRow, TrashRow, WorkflowAction, WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -378,6 +378,10 @@ struct CustomerJson {
 struct CollectionJson {
     content_sha256_hex: String,
     collection: String,
+    /// The version this document replaced. Absent in a snapshot written
+    /// before versions existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes: Option<String>,
 }
 
 impl SnapshotFile {
@@ -429,9 +433,10 @@ impl SnapshotFile {
             collections: s
                 .collections
                 .iter()
-                .map(|(h, c)| CollectionJson {
-                    content_sha256_hex: h.clone(),
-                    collection: c.as_str().to_string(),
+                .map(|r| CollectionJson {
+                    content_sha256_hex: r.content_sha256_hex.clone(),
+                    collection: r.collection.as_str().to_string(),
+                    supersedes: r.supersedes.clone(),
                 })
                 .collect(),
             details: s
@@ -624,7 +629,11 @@ impl SnapshotFile {
                 .iter()
                 .map(|c| {
                     Collection::parse(&c.collection)
-                        .map(|col| (c.content_sha256_hex.clone(), col))
+                        .map(|col| CollectionRow {
+                            content_sha256_hex: c.content_sha256_hex.clone(),
+                            collection: col,
+                            supersedes: c.supersedes.clone(),
+                        })
                         .ok_or_else(|| {
                             ReplicaError::Invalid(format!("collection {}", c.collection))
                         })
@@ -2383,8 +2392,16 @@ mod tests {
     fn collections_survive_the_snapshot_json_and_unknown_ones_fail_closed() {
         let snapshot = MetaSnapshot {
             collections: vec![
-                ("h1".into(), Collection::Contract),
-                ("h2".into(), Collection::Wiki),
+                CollectionRow {
+                    content_sha256_hex: "h1".into(),
+                    collection: Collection::Contract,
+                    supersedes: None,
+                },
+                CollectionRow {
+                    content_sha256_hex: "h2".into(),
+                    collection: Collection::Wiki,
+                    supersedes: Some("h1".into()),
+                },
             ],
             ..MetaSnapshot::default()
         };

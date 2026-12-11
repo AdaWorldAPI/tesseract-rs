@@ -241,6 +241,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/collections/:collection/documents/:hash/original",
             get(crate::api_collections::original),
         )
+        .route(
+            "/api/v1/collections/:collection/documents/:hash/versions",
+            get(crate::api_collections::versions).post(crate::api_collections::save_version),
+        )
         .route("/workflows", get(workflows_page).post(workflow_create))
         .route("/workflows/:id/enabled", post(workflow_enabled))
         .route("/workflows/:id/delete", post(workflow_delete))
@@ -12850,6 +12854,137 @@ mod tests {
                 .expect("collection"),
             Collection::Archive,
             "the file stays in the archive"
+        );
+    }
+
+    fn version_save(uri: &str, bytes: &[u8]) -> Request<Body> {
+        collection_upload(uri, bytes, None)
+    }
+
+    /// T-A1d at the API: a save on a version that is no longer the head is
+    /// refused with 409 and the current head, before anything is recognized;
+    /// the same bytes as the base are "unchanged"; lists show heads only; the
+    /// versions endpoint walks the chain; a reader cannot save.
+    /// Disable: drop the `head_of` check in `save_version`, or the
+    /// `superseded` filter in `readable`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_on_a_stale_version_is_refused_with_the_current_head() {
+        let h = harness_with(Some(POLICY_V2)).await;
+        let v1 = seed_in(&h, b"how-to v1", Collection::Docs, None).await;
+        let v2 = seed(&h, b"how-to v2").await;
+        h.state
+            .store
+            .meta()
+            .supersede(&v1, &v2, Collection::Docs, 2)
+            .await
+            .expect("supersede");
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                version_save(
+                    &format!("/api/v1/collections/docs/documents/{v1}/versions"),
+                    b"an edit made on the old version",
+                ),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["head"], v2.as_str());
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                version_save(
+                    &format!("/api/v1/collections/docs/documents/{v2}/versions"),
+                    b"how-to v2",
+                ),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["outcome"], "unchanged");
+
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                version_save(
+                    &format!("/api/v1/collections/docs/documents/{v2}/versions"),
+                    b"x",
+                ),
+                "reader",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a reader cannot save");
+
+        let (_, _, body) = send(
+            &h,
+            as_role(get_req("/api/v1/collections/docs/documents"), "reader"),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["total"], 1, "heads only: {body}");
+        assert_eq!(v["documents"][0]["hash"], v2.as_str());
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                get_req(&format!("/api/v1/collections/docs/documents/{v1}/versions")),
+                "reader",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["versions"], serde_json::json!([v2, v1]));
+    }
+
+    /// A save never links bytes that are already another document, and never
+    /// saves onto another collection's document.
+    /// Disable: treat `IngestOutcome::Duplicate` as a stored version in
+    /// `save_version`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_never_links_an_existing_document_or_crosses_collections() {
+        let h = harness_with(Some(POLICY_V2)).await;
+        let base = seed_in(&h, b"page one", Collection::Docs, None).await;
+        let other = seed_in(&h, b"page two", Collection::Docs, None).await;
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                version_save(
+                    &format!("/api/v1/collections/docs/documents/{base}/versions"),
+                    b"page two",
+                ),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let meta = h.state.store.meta();
+        assert_eq!(meta.head_of(&base).await.expect("head"), base);
+        assert_eq!(meta.head_of(&other).await.expect("head"), other);
+
+        let contract = seed_in(&h, b"contract", Collection::Contract, Some("K01")).await;
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                version_save(
+                    &format!("/api/v1/collections/docs/documents/{contract}/versions"),
+                    b"y",
+                ),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another collection's document"
         );
     }
 }
