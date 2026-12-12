@@ -45,6 +45,12 @@ tesseract-ocr-pdf = { path = "../tesseract-ocr-pdf" }
 tesseract-paperless = { path = "../tesseract-paperless", features = ["ocr", "store", "search", "matching", "auto-match"] }
 ogar-doc-ir = { path = "../../../OGAR/crates/ogar-doc-ir" }
 ogar-from-docv1 = { path = "../../../OGAR/crates/ogar-from-docv1" }
+# Word intake (.docx, .odt, .rtf): WordCraft's own readers and its plain-text
+# export, from the AdaWorldAPI fork of storytold/wordcraft, floating on main as
+# report-rs does. Only these two crates (the document model and the codecs),
+# no editor engine or UI.
+wordcraft-docx = { git = "https://github.com/AdaWorldAPI/wordcraft", branch = "main" }
+wordcraft-formats = { git = "https://github.com/AdaWorldAPI/wordcraft", branch = "main" }
 
 # Sign-in (OIDC authorization code + PKCE) against an existing identity
 # provider such as ZITADEL. ogar-oidc verifies the ID token (ES256 / EdDSA),

@@ -12987,4 +12987,37 @@ mod tests {
             "another collection's document"
         );
     }
+
+    /// T-A2 end to end: a Word file uploaded into a collection is read (not
+    /// recognized), stored with its Word MIME type and `dom` source, and found
+    /// by a search for one of its words.
+    /// Disable: drop the `word` branch in `ingest_into`'s dispatch (the file is
+    /// then decoded as an image and refused).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_word_file_uploaded_to_a_collection_is_found_by_its_words() {
+        let h = harness_with(Some(POLICY_V2)).await;
+        let docx = crate::ingest::tests::docx_of("Anleitung Druckerwarteschlange leeren");
+        // `upload_req` names the file f.png; the bytes decide, not the name.
+        let req = collection_upload("/api/v1/collections/docs/documents", &docx, None);
+        let (status, _, body) = send(&h, as_role(req, "operator")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let hash = v["hash"].as_str().expect("hash").to_string();
+        let row = h.state.store.get(&hash).await.expect("get").expect("row");
+        assert_eq!(row.mime, crate::ingest::WordKind::Docx.mime());
+        assert_eq!(row.source, "dom");
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                get_req("/api/v1/collections/docs/search?q=Druckerwarteschlange"),
+                "reader",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["total"], 1, "{body}");
+        assert_eq!(v["documents"][0]["hash"], hash.as_str());
+    }
 }
