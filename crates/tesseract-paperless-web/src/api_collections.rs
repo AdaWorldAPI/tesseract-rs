@@ -994,3 +994,49 @@ pub(crate) async fn choose_cold(
         Err(e) => read_failed(&e),
     }
 }
+
+/// `POST /api/v1/collections/:collection/documents/:hash/free-space`
+/// (Speicherplatz freigeben, T-A3e): drop the document's local original once a
+/// copy on the `SharePoint` or `OneDrive` drive is confirmed to hold the same
+/// bytes ([`crate::cold::free_local`]). Needs write access to the document.
+/// The document stays, and opening it reads the copy back. Answers `freed`,
+/// `already_free`, or 409 when no copy on the drive could be confirmed (the
+/// local original is kept).
+pub(crate) async fn free_space(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((name, hash)): Path<(String, String)>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(key) = ContentSha256::from_hex(&hash) else {
+        return not_found();
+    };
+    if reachable(&state, &scope, collection, &hash).await.is_none() {
+        return not_found();
+    }
+    match crate::cold::free_local(&state, &key).await {
+        Ok(crate::cold::FreeOutcome::Freed) => json(
+            StatusCode::OK,
+            &serde_json::json!({"hash": hash, "outcome": "freed"}),
+        ),
+        Ok(crate::cold::FreeOutcome::AlreadyFree) => json(
+            StatusCode::OK,
+            &serde_json::json!({"hash": hash, "outcome": "already_free"}),
+        ),
+        Ok(crate::cold::FreeOutcome::NoPersistingCopy) => error(
+            StatusCode::CONFLICT,
+            "no copy in SharePoint or OneDrive could be confirmed; the local original is kept",
+        ),
+        Err(e) => {
+            eprintln!("api_collections: free space for {hash} failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "freeing space failed")
+        }
+    }
+}

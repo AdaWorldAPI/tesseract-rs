@@ -250,6 +250,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(crate::api_collections::original),
         )
         .route(
+            "/api/v1/collections/:collection/documents/:hash/free-space",
+            post(crate::api_collections::free_space),
+        )
+        .route(
             "/api/v1/collections/:collection/documents/:hash/versions",
             get(crate::api_collections::versions).post(crate::api_collections::save_version),
         )
@@ -1680,6 +1684,13 @@ async fn documents(
     let list_query = list_query_of(&view.filter_query, more_like.as_deref());
     if let Some(p) = view.preview.as_mut() {
         p.detail_href = detail_href_in_list(&p.hash_hex, &list_query);
+        // A freed original (Speicherplatz freigeben) is still there, on the
+        // drive: `cold::has_original` counts a readable placement too.
+        if !p.has_original {
+            if let Some(k) = ContentSha256::from_hex(&p.hash_hex) {
+                p.has_original = crate::cold::has_original(&state, &k).await;
+            }
+        }
     }
     let base = documents_page_base(&list_query);
     let pager = Pager::sized(
@@ -2581,10 +2592,15 @@ async fn document_detail_page(
         },
     };
     let (suggestions, suggestions_note) = suggestions_for(state, &row, &assigns);
-    let has_original =
-        ContentSha256::from_hex(&row.content_sha256_hex).is_some_and(|k| state.blobs.contains(&k));
+    // Local, or freed and readable from its placement (`cold::has_original`).
+    let has_original = match ContentSha256::from_hex(&row.content_sha256_hex) {
+        Some(k) => crate::cold::has_original(state, &k).await,
+        None => false,
+    };
     // A PDF is previewed from its first page's image, which a born-digital
-    // PDF does not have; every other original previews as before.
+    // PDF does not have; every other original previews as before. The probe
+    // reads the local copy only, so a freed PDF shows no preview here rather
+    // than being downloaded for the detail page; opening it brings it back.
     let preview_available = if has_original && row.mime == "application/pdf" {
         pdf_first_page_has_image(state, &row.content_sha256_hex).await
     } else {
@@ -13518,6 +13534,123 @@ mod tests {
 
     /// The access answer is the caller's own read and write scope per
     /// collection: what decides the other routes, never more.
+    /// T-A3e Speicherplatz freigeben: a writer frees the local original of a
+    /// document whose copy on the drive is confirmed; the document stays, its
+    /// original is still reported and is read back from the drive when opened.
+    /// A document without such a copy, or whose copy on the drive does not
+    /// match, keeps its local original (409). A reader cannot free (404, as
+    /// out of scope looks absent).
+    /// Disable: skip the hash check of the downloaded copy in
+    /// `cold::free_local`, or free without a placement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speicherplatz_freigeben_drops_only_a_confirmed_local_original() {
+        let archive = tempfile::tempdir().expect("archive tempdir");
+        let index = tempfile::tempdir().expect("index tempdir");
+        let blobs = tempfile::tempdir().expect("blob tempdir");
+        let drive = Arc::new(crate::s3::memory::MemoryStore::default());
+        let mut state = AppState::load(
+            FsPath::new(MODEL_DIR),
+            &archive.path().to_string_lossy(),
+            index.path(),
+            blobs.path(),
+            FsPath::new("/nonexistent/deepnsm/word_frequency"),
+            None,
+        )
+        .await
+        .expect("AppState::load");
+        state.cold_graph = Some(crate::cold::GraphCold {
+            cfg: crate::graph::GraphConfig::for_tests(
+                tesseract_paperless::archive_meta::Tier::SharePoint,
+            ),
+            store: drive.clone(),
+        });
+        state.policy =
+            Some(crate::customers::CustomerPolicy::from_json(POLICY_COLD).expect("policy"));
+        let state = Arc::new(state);
+        let h = Harness {
+            app: router(state.clone()),
+            state,
+            _dirs: (archive, index, blobs),
+        };
+        let stored = |bytes: &'static [u8]| {
+            let h = &h;
+            async move {
+                let hash = seed_in(h, bytes, Collection::Contract, Some("K01")).await;
+                let key = ContentSha256::from_hex(&hash).expect("hex");
+                h.state.blobs.put(&key, bytes).expect("put");
+                (hash, key)
+            }
+        };
+        let (placed, placed_key) = stored(b"contract copied to the drive").await;
+        let (tampered, tampered_key) = stored(b"contract whose drive copy is wrong").await;
+        let meta = h.state.store.meta();
+        meta.set_cold_choice(
+            Collection::Contract,
+            Some(tesseract_paperless::archive_meta::Tier::SharePoint),
+            "op",
+            1,
+        )
+        .await
+        .expect("choose");
+        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        assert_eq!(r.copied, 2);
+        let (unplaced, unplaced_key) = stored(b"contract not copied yet").await;
+        let tampered_at = &meta.placements_of(&tampered).await.expect("read")[0].locator;
+        crate::s3::ObjectStore::put(
+            &*drive,
+            tampered_at,
+            b"other bytes",
+            "application/octet-stream",
+        )
+        .expect("tamper");
+
+        let free = |hash: &str, role: &'static str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/collections/contract/documents/{hash}/free-space"
+                ))
+                .body(Body::empty())
+                .expect("request");
+            send(&h, as_role(req, role))
+        };
+        let (status, _, _) = free(&placed, "reader").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a reader cannot free");
+        assert!(h.state.blobs.contains(&placed_key));
+        let (status, _, body) = free(&unplaced, "sm.k01").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(h.state.blobs.contains(&unplaced_key), "no copy, kept");
+        let (status, _, body) = free(&tampered, "sm.k01").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(h.state.blobs.contains(&tampered_key), "wrong copy, kept");
+
+        let (status, _, body) = free(&placed, "sm.k01").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("freed"), "{body}");
+        assert!(
+            !h.state.blobs.contains(&placed_key),
+            "local original dropped"
+        );
+        assert!(h.state.store.get(&placed).await.expect("read").is_some());
+        assert!(crate::cold::has_original(&h.state, &placed_key).await);
+        let (_, _, body) = free(&placed, "sm.k01").await;
+        assert!(body.contains("already_free"), "{body}");
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                get_req(&format!(
+                    "/api/v1/collections/contract/documents/{placed}/original"
+                )),
+                "sm.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "contract copied to the drive");
+        assert!(h.state.blobs.contains(&placed_key), "opened, kept again");
+    }
+
     const POLICY_COLD: &str = r#"{"version": 2,
         "cold_stores": {"contract": ["sharepoint", "s3"], "docs": ["onedrive"]},
         "grants": [

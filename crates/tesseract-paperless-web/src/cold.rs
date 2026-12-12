@@ -23,6 +23,19 @@
 //! is what lets the archive free its own space (Speicherplatz freigeben, as in
 //! `OneDrive`, O-4): drop its local original and read it back from the drive,
 //! through [`original_bytes`], when the document is opened.
+//!
+//! # Speicherplatz freigeben
+//!
+//! [`free_local`] drops a document's local original once a copy persists on
+//! the Graph drive (O-4, T-A3e). "Persists" is checked, not taken from the
+//! placement row: the copy is downloaded and hashed first, and only a copy
+//! that matches frees the local one. The document, its metadata and its search
+//! entry stay; it is not a deletion, so retention does not apply. Opening the
+//! document later reads it back and keeps it locally again, as `OneDrive` does
+//! with a file whose space was freed; free it again to drop it once more.
+//!
+//! Only a `SharePoint` or `OneDrive` copy frees space. The archive's S3 copy is
+//! its backup, not a cold store a user chose, so it never does.
 
 use std::sync::Arc;
 
@@ -253,4 +266,120 @@ pub async fn original_bytes(
         ));
     }
     Ok(None)
+}
+
+/// Whether `hash` has a placement this build can read: an S3 one when the S3
+/// copy is configured, a Graph one in the configured drive's tier. Reads only
+/// metadata, never the object.
+///
+/// # Errors
+/// A metadata read failure.
+pub async fn has_readable_placement(state: &AppState, hash: &str) -> Result<bool, String> {
+    let placements = state
+        .store
+        .meta()
+        .placements_of(hash)
+        .await
+        .map_err(|e| format!("placements read: {e}"))?;
+    Ok(placements.iter().any(|p| match Tier::parse(&p.tier) {
+        Some(Tier::S3) => state.replica.is_some(),
+        Some(tier) => state
+            .cold_graph
+            .as_ref()
+            .is_some_and(|g| g.cfg.tier == tier),
+        None => false,
+    }))
+}
+
+/// Whether the original of `key` can be served: kept locally, or readable
+/// from a placement ([`has_readable_placement`]). A failed metadata read
+/// answers by the local copy alone.
+pub async fn has_original(state: &AppState, key: &ContentSha256) -> bool {
+    if state.blobs.contains(key) {
+        return true;
+    }
+    has_readable_placement(state, &format!("{key:?}"))
+        .await
+        .unwrap_or(false)
+}
+
+/// What [`free_local`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreeOutcome {
+    /// The local original was dropped; a checked copy persists on the drive.
+    Freed,
+    /// There was no local original to drop (already freed, or never kept).
+    AlreadyFree,
+    /// No copy on the drive could be confirmed: none placed, the drive is not
+    /// configured, it could not be read, or its bytes do not match. The local
+    /// original is kept.
+    NoPersistingCopy,
+}
+
+/// Drop the local original of `key` if a copy on the Graph drive is confirmed
+/// to hold the same bytes (downloaded and hashed now). The download runs
+/// without the hash lock; the document is checked again under it before the
+/// local file is removed, so a document deleted meanwhile is left alone.
+///
+/// # Errors
+/// A metadata read failure, or a local file that cannot be removed.
+pub async fn free_local(state: &AppState, key: &ContentSha256) -> Result<FreeOutcome, String> {
+    if !state.blobs.contains(key) {
+        return Ok(FreeOutcome::AlreadyFree);
+    }
+    let Some(g) = &state.cold_graph else {
+        return Ok(FreeOutcome::NoPersistingCopy);
+    };
+    let hash = format!("{key:?}");
+    let placements = state
+        .store
+        .meta()
+        .placements_of(&hash)
+        .await
+        .map_err(|e| format!("placements read: {e}"))?;
+    let Some(placement) = placements
+        .into_iter()
+        .find(|p| Tier::parse(&p.tier) == Some(g.cfg.tier) && g.cfg.tier != Tier::S3)
+    else {
+        return Ok(FreeOutcome::NoPersistingCopy);
+    };
+    let store = g.store.clone();
+    let locator = placement.locator.clone();
+    let read = tokio::task::spawn_blocking(move || store.get(&locator))
+        .await
+        .map_err(|e| format!("read task: {e}"))?;
+    match read {
+        Ok(bytes) if ContentSha256::of(&bytes) == *key => {}
+        Ok(_) => {
+            eprintln!(
+                "cold: {hash}: the copy in {} does not match its hash; local original kept",
+                g.cfg.tier.as_str()
+            );
+            return Ok(FreeOutcome::NoPersistingCopy);
+        }
+        Err(e) => {
+            eprintln!(
+                "cold: {hash}: the copy in {} could not be read ({e}); local original kept",
+                g.cfg.tier.as_str()
+            );
+            return Ok(FreeOutcome::NoPersistingCopy);
+        }
+    }
+    let _held = state.hash_lock(key).lock_owned().await;
+    if state
+        .store
+        .get(&hash)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Ok(FreeOutcome::AlreadyFree);
+    }
+    let blobs = state.blobs.clone();
+    let k = *key;
+    tokio::task::spawn_blocking(move || blobs.delete(&k))
+        .await
+        .map_err(|e| format!("delete task: {e}"))?
+        .map_err(|e| format!("local original not removed: {e}"))?;
+    Ok(FreeOutcome::Freed)
 }

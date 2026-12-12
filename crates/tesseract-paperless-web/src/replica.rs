@@ -1095,7 +1095,18 @@ impl Replica {
                 .await
                 .map_err(|e| ReplicaError::Local(format!("task: {e}")))?
                 .map_err(local)?;
-            let has_original = original.is_some();
+            // A freed original (Speicherplatz freigeben, `cold::free_local`) is
+            // not kept locally, but its S3 copy, written before it was freed,
+            // still is: the record keeps saying so, or a restore would lose it.
+            let s3_placed = original.is_none()
+                && store
+                    .meta()
+                    .placements_of(hash)
+                    .await
+                    .map_err(local)?
+                    .iter()
+                    .any(|p| p.tier == Tier::S3.as_str());
+            let has_original = original.is_some() || s3_placed;
             if let Some(bytes) = original {
                 let s = self.store.clone();
                 let k = self.original_key(hash);
@@ -2452,6 +2463,36 @@ mod tests {
         let dst = local().await;
         let report = restore(&r, &dst.store, &dst.blobs).await.expect("restore");
         assert_eq!(report.without_original, 0);
+        assert_eq!(dst.blobs.get(&key).expect("get").as_deref(), Some(bytes));
+    }
+
+    /// Speicherplatz freigeben: once the local original is freed, copying the
+    /// document again (its record is rewritten) keeps `has_original: true`,
+    /// because the S3 copy of the original is still there; a restore then
+    /// brings the original back.
+    /// Disable: drop `s3_placed` from `has_original` in `upload_document`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_freed_original_keeps_its_record_saying_it_has_one() {
+        let bucket = Arc::new(MemoryStore::default());
+        let r = replica(&bucket);
+        let src = local().await;
+        let bytes: &[u8] = b"original freed after its copy";
+        let a = add(&src, bytes, "a.png", 1, true).await;
+        r.replicate(&src.store, &src.blobs, &no_lock)
+            .await
+            .expect("replicate");
+        let key = ContentSha256::of(bytes);
+        src.blobs.delete(&key).expect("free the local copy");
+        assert!(r
+            .upload_document(&src.store, &src.blobs, &a, lock())
+            .await
+            .expect("copy again"));
+        let record: DocumentRecord =
+            serde_json::from_slice(&bucket.get(&r.record_key(&a)).expect("record")).expect("json");
+        assert!(record.has_original, "the S3 original is still there");
+
+        let dst = local().await;
+        restore(&r, &dst.store, &dst.blobs).await.expect("restore");
         assert_eq!(dst.blobs.get(&key).expect("get").as_deref(), Some(bytes));
     }
 
