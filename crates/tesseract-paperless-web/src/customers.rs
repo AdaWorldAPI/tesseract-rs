@@ -931,12 +931,12 @@ mod tests {
         );
         assert_eq!(
             scope(
-                &[("o2", "report-servicemanager"), ("o2", "customer-k01")],
+                &[sm, ("o2", "customer-k01")],
                 Collection::Contract,
                 Need::Read
             ),
             codes(&[]),
-            "another organization's keys"
+            "a customer key held in another organization"
         );
         assert_eq!(
             scope(
