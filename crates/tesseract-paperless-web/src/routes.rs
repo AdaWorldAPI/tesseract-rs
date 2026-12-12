@@ -6809,6 +6809,101 @@ mod tests {
         );
     }
 
+    /// A3 Graph tier: the pass copies the originals of the configured
+    /// collections only, records each placement after the upload was
+    /// confirmed (a failed upload records none and is retried by the next
+    /// pass), skips what is placed already, and a lost local original is read
+    /// back from the drive.
+    /// Disable: record the placement before the upload, drop the collection
+    /// filter, or leave the Graph tier out of the read-through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_graph_pass_places_the_chosen_collections_after_the_upload() {
+        use std::sync::atomic::Ordering;
+        let archive = tempfile::tempdir().expect("archive tempdir");
+        let index = tempfile::tempdir().expect("index tempdir");
+        let blobs = tempfile::tempdir().expect("blob tempdir");
+        let drive = Arc::new(crate::s3::memory::MemoryStore::default());
+        let mut state = AppState::load(
+            FsPath::new(MODEL_DIR),
+            &archive.path().to_string_lossy(),
+            index.path(),
+            blobs.path(),
+            FsPath::new("/nonexistent/deepnsm/word_frequency"),
+            None,
+        )
+        .await
+        .expect("AppState::load");
+        state.cold_graph = Some(crate::cold::GraphCold {
+            cfg: crate::graph::GraphConfig::for_tests(
+                tesseract_paperless::archive_meta::Tier::SharePoint,
+                vec![Collection::Contract],
+            ),
+            store: drive.clone(),
+        });
+        let state = Arc::new(state);
+        let h = Harness {
+            app: router(state.clone()),
+            state,
+            _dirs: (archive, index, blobs),
+        };
+        let stored = |bytes: &'static [u8], c: Collection, with_original: bool| {
+            let h = &h;
+            async move {
+                let hash = seed_in(h, bytes, c, None).await;
+                if with_original {
+                    let key = ContentSha256::from_hex(&hash).expect("hex");
+                    h.state.blobs.put(&key, bytes).expect("put");
+                }
+                hash
+            }
+        };
+        let contract = stored(b"contract original", Collection::Contract, true).await;
+        let howto = stored(b"how-to original", Collection::Docs, true).await;
+        let bare = stored(b"contract without original", Collection::Contract, false).await;
+        let meta = h.state.store.meta();
+
+        drive.down.store(true, Ordering::SeqCst);
+        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        assert_eq!((r.copied, r.failed), (0, 1));
+        assert!(
+            meta.placements_of(&contract)
+                .await
+                .expect("read")
+                .is_empty(),
+            "no row without the bytes"
+        );
+
+        drive.down.store(false, Ordering::SeqCst);
+        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        assert_eq!((r.copied, r.failed), (1, 0));
+        let placed = meta.placements_of(&contract).await.expect("read");
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].tier, "sharepoint");
+        assert_eq!(placed[0].locator, format!("paperless/originals/{contract}"));
+        assert!(drive.keys().contains(&placed[0].locator));
+        assert!(
+            meta.placements_of(&howto).await.expect("read").is_empty(),
+            "docs are not configured"
+        );
+        assert!(meta.placements_of(&bare).await.expect("read").is_empty());
+        assert_eq!(
+            crate::cold::graph_pass(&h.state)
+                .await
+                .expect("pass")
+                .copied,
+            0,
+            "placed once"
+        );
+
+        let key = ContentSha256::from_hex(&contract).expect("hex");
+        h.state.blobs.delete(&key).expect("lose the local copy");
+        let back = crate::cold::original_bytes(&h.state, &key)
+            .await
+            .expect("read");
+        assert_eq!(back.as_deref(), Some(&b"contract original"[..]));
+        assert!(h.state.blobs.contains(&key));
+    }
+
     /// Slice B: deleting a document removes its original; a malformed or
     /// unknown hash is 404 without touching the filesystem by that name.
     ///
