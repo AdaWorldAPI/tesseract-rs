@@ -142,6 +142,10 @@ mod placements;
 pub use placements::{PlacementRow, Tier, PLACEMENTS_TABLE};
 mod cold_choices;
 pub use cold_choices::{ColdChoiceRow, COLD_CHOICES_TABLE};
+mod deletion_decisions;
+pub use deletion_decisions::{
+    DecisionKind, DeletionDecisionRow, DELETION_DECISIONS_TABLE, MAX_DECISION_REASON_CHARS,
+};
 mod wiki_places;
 pub use wiki_places::{
     normalize_wiki_path, WikiPlaceRow, MAX_WIKI_DEPTH, MAX_WIKI_SEGMENT_CHARS, WIKI_PLACES_TABLE,
@@ -515,6 +519,9 @@ pub struct MetaSnapshot {
     /// cold choices existed has none. Restored only by a full restore, with
     /// the saved views: a choice belongs to no document.
     pub cold_choices: Vec<ColdChoiceRow>,
+    /// Every recorded deletion decision, sorted, its document live or gone. A
+    /// snapshot taken before decisions existed has none.
+    pub deletion_decisions: Vec<DeletionDecisionRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -1130,6 +1137,7 @@ pub struct MetaStore {
     wiki_places: Table,
     placements: Table,
     cold_choices: Table,
+    deletion_decisions: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -1185,6 +1193,12 @@ impl MetaStore {
             open_or_create(db, PLACEMENTS_TABLE, placements::placements_schema()).await?;
         let cold_choices =
             open_or_create(db, COLD_CHOICES_TABLE, cold_choices::cold_choices_schema()).await?;
+        let deletion_decisions = open_or_create(
+            db,
+            DELETION_DECISIONS_TABLE,
+            deletion_decisions::deletion_decisions_schema(),
+        )
+        .await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -1205,6 +1219,7 @@ impl MetaStore {
             wiki_places,
             placements,
             cold_choices,
+            deletion_decisions,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -2524,6 +2539,7 @@ impl MetaStore {
         let wiki_places = self.all_wiki_places().await?;
         let placements = self.all_placements().await?;
         let cold_choices = self.all_cold_choices().await?;
+        let deletion_decisions = self.all_deletion_decisions().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
@@ -2545,6 +2561,7 @@ impl MetaStore {
             wiki_places,
             placements,
             cold_choices,
+            deletion_decisions,
         })
     }
 
@@ -2697,6 +2714,11 @@ impl MetaStore {
                 .await?;
         }
         self.import_history_locked(&snapshot.history, live_hashes)
+            .await?;
+        // A decision is a record, not document metadata: every row comes
+        // back, its document live or gone, on a full restore and a held retry
+        // alike (rows are never changed, so writing one again is harmless).
+        self.import_deletion_decisions_locked(&snapshot.deletion_decisions)
             .await?;
         self.import_share_links_locked(&snapshot.share_links, live_hashes)
             .await?;

@@ -44,6 +44,18 @@
 //! collection (an operator or admin, never a per-customer service manager) pick
 //! one or clear it. The choice is recorded with who made it and when. A store
 //! the policy no longer allows stops being used even while still recorded.
+//!
+//! # Retention and deletion decisions
+//!
+//! Inside its retention period (`crate::retention`) a document is deleted for
+//! good only with a decision on record. `…/deletion-decision` records one: an
+//! early deletion by a caller who may change the document (a contract's
+//! customer service manager), or a migration override by a caller who may
+//! change the whole collection (an admin). It records who (subject and role
+//! grants), when, the kind and the reason, and the record stays after the
+//! document is gone; `…/deletion-decisions` lists them. Recording a decision
+//! deletes nothing; `…/documents/:hash/delete` then deletes the document for
+//! good, and refuses (409) while its retention period holds it without one.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -53,7 +65,9 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use serde::{Deserialize, Serialize};
-use tesseract_paperless::archive_meta::{valid_customer_code, Collection, Supersede, Tier};
+use tesseract_paperless::archive_meta::{
+    valid_customer_code, Collection, DecisionKind, DeletionDecisionRow, Supersede, Tier,
+};
 use tesseract_paperless::kv::ContentSha256;
 use tesseract_paperless::store::{DocumentRow, StoreError};
 
@@ -602,6 +616,23 @@ async fn reachable(
     scope.covers(customer.as_deref()).then_some(customer)
 }
 
+/// As [`reachable`], but a document in the trash counts too: retention and
+/// deletion decisions are about the permanent delete, which happens from the
+/// trash.
+async fn reachable_or_trashed(
+    state: &AppState,
+    scope: &Scope,
+    collection: Collection,
+    hash: &str,
+) -> Option<Option<String>> {
+    let meta = state.store.meta();
+    if meta.collection_of(hash).await.ok()? != collection {
+        return None;
+    }
+    let customer = meta.customer_of(hash).await.ok()?;
+    scope.covers(customer.as_deref()).then_some(customer)
+}
+
 #[derive(Serialize)]
 struct VersionsJson {
     collection: &'static str,
@@ -992,5 +1023,275 @@ pub(crate) async fn choose_cold(
             &cold_json(collection, allowed, choices.get(&collection)),
         ),
         Err(e) => read_failed(&e),
+    }
+}
+
+/// `POST /api/v1/collections/:collection/documents/:hash/free-space`
+/// (Speicherplatz freigeben, T-A3e): drop the document's local original once a
+/// copy on the `SharePoint` or `OneDrive` drive is confirmed to hold the same
+/// bytes ([`crate::cold::free_local`]). Needs write access to the document.
+/// The document stays, and opening it reads the copy back. Answers `freed`,
+/// `already_free`, or 409 when no copy on the drive could be confirmed (the
+/// local original is kept).
+pub(crate) async fn free_space(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((name, hash)): Path<(String, String)>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(key) = ContentSha256::from_hex(&hash) else {
+        return not_found();
+    };
+    if reachable(&state, &scope, collection, &hash).await.is_none() {
+        return not_found();
+    }
+    match crate::cold::free_local(&state, &key).await {
+        Ok(crate::cold::FreeOutcome::Freed) => json(
+            StatusCode::OK,
+            &serde_json::json!({"hash": hash, "outcome": "freed"}),
+        ),
+        Ok(crate::cold::FreeOutcome::AlreadyFree) => json(
+            StatusCode::OK,
+            &serde_json::json!({"hash": hash, "outcome": "already_free"}),
+        ),
+        Ok(crate::cold::FreeOutcome::NoPersistingCopy) => error(
+            StatusCode::CONFLICT,
+            "no copy in SharePoint or OneDrive could be confirmed; the local original is kept",
+        ),
+        Err(e) => {
+            eprintln!("api_collections: free space for {hash} failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "freeing space failed")
+        }
+    }
+}
+
+fn decision_json(d: &DeletionDecisionRow) -> serde_json::Value {
+    serde_json::json!({
+        "hash": d.content_sha256_hex,
+        "kind": d.kind,
+        "collection": d.collection,
+        "customer": d.customer,
+        "filename": d.filename,
+        "actor": d.actor,
+        "roles": d.roles,
+        "reason": d.reason,
+        "decided_at_unix_ms": d.decided_at_unix_ms,
+    })
+}
+
+/// `GET /api/v1/collections/:collection/documents/:hash/retention`: until when
+/// the document is kept (`null` without a period), whether it may be deleted
+/// for good now, and its decisions. Needs read access to the document.
+pub(crate) async fn retention(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((name, hash)): Path<(String, String)>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let scope = match scope(&state, caller.as_ref(), collection, Need::Read) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if ContentSha256::from_hex(&hash).is_none()
+        || reachable_or_trashed(&state, &scope, collection, &hash)
+            .await
+            .is_none()
+    {
+        return not_found();
+    }
+    let read = async {
+        let Some(row) = state.store.get(&hash).await? else {
+            return Ok(None);
+        };
+        let hold = crate::retention::hold(&state, &hash, crate::ingest::now_unix_ms()).await?;
+        let decisions = state.store.meta().deletion_decisions_of(&hash).await?;
+        Ok::<_, StoreError>(Some((row, hold, decisions)))
+    };
+    match read.await {
+        Ok(Some((row, hold, decisions))) => json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "hash": hash,
+                "collection": collection.as_str(),
+                "mode": state.mode.as_str(),
+                "retained_until_unix_ms":
+                    crate::retention::retained_until(&state, collection, row.ingested_at_unix_ms),
+                "deletable": !matches!(hold, crate::retention::Hold::Until(_)),
+                "decisions": decisions.iter().map(decision_json).collect::<Vec<_>>(),
+            }),
+        ),
+        Ok(None) => not_found(),
+        Err(e) => read_failed(&e),
+    }
+}
+
+/// The body of `POST …/deletion-decision`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecisionBody {
+    kind: String,
+    reason: String,
+}
+
+/// `POST /api/v1/collections/:collection/documents/:hash/deletion-decision`
+/// (JSON `{"kind": "early_deletion" | "migration_override", "reason": "…"}`):
+/// record a decision that allows deleting the document inside its retention
+/// period. An early deletion needs write access to the document, a migration
+/// override write access to the whole collection (403 otherwise); a reason is
+/// required (422). Deletes nothing.
+pub(crate) async fn record_decision(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((name, hash)): Path<(String, String)>,
+    Json(body): Json<DecisionBody>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Some(kind) = DecisionKind::parse(body.kind.trim()) else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "kind is early_deletion or migration_override",
+        );
+    };
+    let write = match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if ContentSha256::from_hex(&hash).is_none() {
+        return not_found();
+    }
+    let Some(customer) = reachable_or_trashed(&state, &write, collection, &hash).await else {
+        return not_found();
+    };
+    if kind == DecisionKind::MigrationOverride && write != Scope::All {
+        return error(
+            StatusCode::FORBIDDEN,
+            "a migration override needs write access to the whole collection",
+        );
+    }
+    let Some(Extension(who)) = caller.as_ref() else {
+        return error(StatusCode::FORBIDDEN, "sign in to record a decision");
+    };
+    let roles = who
+        .grants
+        .iter()
+        .map(|(org, role)| format!("{org}:{role}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let meta = state.store.meta();
+    let filename = match state.store.get(&hash).await {
+        Ok(Some(row)) => row.filename,
+        Ok(None) => return not_found(),
+        Err(e) => return read_failed(&e),
+    };
+    match meta
+        .record_deletion_decision(
+            &hash,
+            kind,
+            collection,
+            customer.as_deref(),
+            filename.as_deref(),
+            &who.subject,
+            &roles,
+            &body.reason,
+            crate::ingest::now_unix_ms(),
+        )
+        .await
+    {
+        Ok(row) => {
+            state.replicate_metadata();
+            json(StatusCode::OK, &decision_json(&row))
+        }
+        Err(StoreError::Malformed(m)) => error(StatusCode::UNPROCESSABLE_ENTITY, m),
+        Err(e) => read_failed(&e),
+    }
+}
+
+/// `GET /api/v1/collections/:collection/deletion-decisions`: every decision
+/// recorded in this collection for a customer the caller may write (or with
+/// none, for a `"*"` writer), its document live or gone, oldest first.
+pub(crate) async fn decisions(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let write = match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if write == Scope::Customers(Default::default()) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "only a writer of this collection sees its decisions",
+        );
+    }
+    match state.store.meta().all_deletion_decisions().await {
+        Ok(mut rows) => {
+            rows.retain(|d| {
+                d.collection == collection.as_str() && write.covers(d.customer.as_deref())
+            });
+            rows.sort_by_key(|d| d.decided_at_unix_ms);
+            json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "collection": collection.as_str(),
+                    "decisions": rows.iter().map(decision_json).collect::<Vec<_>>(),
+                }),
+            )
+        }
+        Err(e) => read_failed(&e),
+    }
+}
+
+/// `POST /api/v1/collections/:collection/documents/:hash/delete`: delete the
+/// document for good (row, search entry, original, S3 copy), in the trash or
+/// not. Needs write access to the document. Inside its retention period it is
+/// refused (409) unless a deletion decision is on record. The sequence runs in
+/// its own task, so a cancelled request still finishes the delete it started.
+pub(crate) async fn delete(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path((name, hash)): Path<(String, String)>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let write = match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let task = tokio::spawn(crate::routes::delete_in_collection(
+        state,
+        hash.clone(),
+        collection,
+        write,
+    ));
+    match task.await {
+        Ok(Ok(())) => json(
+            StatusCode::OK,
+            &serde_json::json!({"hash": hash, "outcome": "deleted"}),
+        ),
+        Ok(Err(refused)) => refused,
+        Err(e) => {
+            eprintln!("api_collections: delete task for {hash} failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "delete failed")
+        }
     }
 }

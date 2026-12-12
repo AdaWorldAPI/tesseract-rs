@@ -21,6 +21,7 @@ mod headers;
 mod i18n;
 mod ingest;
 mod replica;
+mod retention;
 mod routes;
 mod s3;
 mod sidebar;
@@ -120,6 +121,15 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    let mode = match customers::Mode::from_var(std::env::var("PAPERLESS_MODE").ok().as_deref()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("tesseract-paperless-web: mode {}", mode.as_str());
 
     let model_dir =
         PathBuf::from(std::env::var("MODEL_DIR").unwrap_or_else(|_| "corpus/model".to_string()));
@@ -251,6 +261,7 @@ async fn main() {
         Ok(mut s) => {
             s.policy = policy;
             s.empty_trash_days = empty_trash_days;
+            s.mode = mode;
             s.cold_graph = cold_graph;
             Arc::new(s)
         }

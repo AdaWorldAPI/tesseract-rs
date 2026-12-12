@@ -250,6 +250,26 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(crate::api_collections::original),
         )
         .route(
+            "/api/v1/collections/:collection/deletion-decisions",
+            get(crate::api_collections::decisions),
+        )
+        .route(
+            "/api/v1/collections/:collection/documents/:hash/retention",
+            get(crate::api_collections::retention),
+        )
+        .route(
+            "/api/v1/collections/:collection/documents/:hash/delete",
+            post(crate::api_collections::delete),
+        )
+        .route(
+            "/api/v1/collections/:collection/documents/:hash/deletion-decision",
+            post(crate::api_collections::record_decision),
+        )
+        .route(
+            "/api/v1/collections/:collection/documents/:hash/free-space",
+            post(crate::api_collections::free_space),
+        )
+        .route(
             "/api/v1/collections/:collection/documents/:hash/versions",
             get(crate::api_collections::versions).post(crate::api_collections::save_version),
         )
@@ -1680,6 +1700,13 @@ async fn documents(
     let list_query = list_query_of(&view.filter_query, more_like.as_deref());
     if let Some(p) = view.preview.as_mut() {
         p.detail_href = detail_href_in_list(&p.hash_hex, &list_query);
+        // A freed original (Speicherplatz freigeben) is still there, on the
+        // drive: `cold::has_original` counts a readable placement too.
+        if !p.has_original {
+            if let Some(k) = ContentSha256::from_hex(&p.hash_hex) {
+                p.has_original = crate::cold::has_original(&state, &k).await;
+            }
+        }
     }
     let base = documents_page_base(&list_query);
     let pager = Pager::sized(
@@ -2581,10 +2608,15 @@ async fn document_detail_page(
         },
     };
     let (suggestions, suggestions_note) = suggestions_for(state, &row, &assigns);
-    let has_original =
-        ContentSha256::from_hex(&row.content_sha256_hex).is_some_and(|k| state.blobs.contains(&k));
+    // Local, or freed and readable from its placement (`cold::has_original`).
+    let has_original = match ContentSha256::from_hex(&row.content_sha256_hex) {
+        Some(k) => crate::cold::has_original(state, &k).await,
+        None => false,
+    };
     // A PDF is previewed from its first page's image, which a born-digital
-    // PDF does not have; every other original previews as before.
+    // PDF does not have; every other original previews as before. The probe
+    // reads the local copy only, so a freed PDF shows no preview here rather
+    // than being downloaded for the detail page; opening it brings it back.
     let preview_available = if has_original && row.mime == "application/pdf" {
         pdf_first_page_has_image(state, &row.content_sha256_hex).await
     } else {
@@ -3477,6 +3509,9 @@ async fn trash_page(
 /// search entry, then original, under the document's hash lock, after checking
 /// under that lock that `scope` covers the document and that it is on the
 /// `life` side of the trash.
+/// A document inside its retention period with no deletion decision on record
+/// is refused (409) and stays in the trash (`retention.rs`); the purge and
+/// "empty trash" skip it.
 async fn delete_document_and_original(
     state: Arc<AppState>,
     hash: String,
@@ -3484,6 +3519,64 @@ async fn delete_document_and_original(
     life: Lifecycle,
 ) -> Result<(), Response> {
     let _held = lock_visible(&state, &scope, &hash, life).await?;
+    delete_held(&state, &hash).await
+}
+
+/// The permanent delete of a contract, doc or wiki page (the collection API's
+/// delete): under the hash lock, the document must still be in `collection`
+/// and covered by `scope`, in the trash or not; then the same sequence as the
+/// archive's ([`delete_held`]), its retention check included.
+pub(crate) async fn delete_in_collection(
+    state: Arc<AppState>,
+    hash: String,
+    collection: Collection,
+    scope: Scope,
+) -> Result<(), Response> {
+    let Some(key) = ContentSha256::from_hex(&hash) else {
+        return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
+    };
+    let _held = state.hash_lock(&key).lock_owned().await;
+    let meta = state.store.meta();
+    let visible = async {
+        if state.store.get(&hash).await?.is_none() || meta.collection_of(&hash).await? != collection
+        {
+            return Ok(false);
+        }
+        let customer = meta.customer_of(&hash).await?;
+        Ok::<_, tesseract_paperless::store::StoreError>(scope.covers(customer.as_deref()))
+    };
+    if !matches!(visible.await, Ok(true)) {
+        return Err(fail(StatusCode::NOT_FOUND, "no document with this hash"));
+    }
+    delete_held(&state, &hash).await
+}
+
+/// Row, search entry, original and S3 copy of `hash`, after the retention
+/// check. The caller holds the document's hash lock and has checked who may
+/// delete it.
+async fn delete_held(state: &Arc<AppState>, hash: &str) -> Result<(), Response> {
+    let hash = hash.to_string();
+    // Retention (O-4): inside its period a document is deleted only with a
+    // decision on record. A failed check deletes nothing.
+    match crate::retention::hold(state, &hash, now_unix_ms()).await {
+        Ok(crate::retention::Hold::Until(until)) => {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                format!(
+                    "This document is kept until {} (retention period). It is deleted before \
+                     then only once a deletion decision for it is recorded.",
+                    crate::retention::day_of(until)
+                ),
+            ))
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("retention check failed, nothing deleted: {e}"),
+            ))
+        }
+    }
     let key = ContentSha256::from_hex(&hash);
     match state.store.delete(&hash).await {
         Ok(()) => {
@@ -13518,6 +13611,332 @@ mod tests {
 
     /// The access answer is the caller's own read and write scope per
     /// collection: what decides the other routes, never more.
+    /// T-A3e Speicherplatz freigeben: a writer frees the local original of a
+    /// document whose copy on the drive is confirmed; the document stays, its
+    /// original is still reported and is read back from the drive when opened.
+    /// A document without such a copy, or whose copy on the drive does not
+    /// match, keeps its local original (409). A reader cannot free (404, as
+    /// out of scope looks absent).
+    /// Disable: skip the hash check of the downloaded copy in
+    /// `cold::free_local`, or free without a placement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speicherplatz_freigeben_drops_only_a_confirmed_local_original() {
+        let archive = tempfile::tempdir().expect("archive tempdir");
+        let index = tempfile::tempdir().expect("index tempdir");
+        let blobs = tempfile::tempdir().expect("blob tempdir");
+        let drive = Arc::new(crate::s3::memory::MemoryStore::default());
+        let mut state = AppState::load(
+            FsPath::new(MODEL_DIR),
+            &archive.path().to_string_lossy(),
+            index.path(),
+            blobs.path(),
+            FsPath::new("/nonexistent/deepnsm/word_frequency"),
+            None,
+        )
+        .await
+        .expect("AppState::load");
+        state.cold_graph = Some(crate::cold::GraphCold {
+            cfg: crate::graph::GraphConfig::for_tests(
+                tesseract_paperless::archive_meta::Tier::SharePoint,
+            ),
+            store: drive.clone(),
+        });
+        state.policy =
+            Some(crate::customers::CustomerPolicy::from_json(POLICY_COLD).expect("policy"));
+        let state = Arc::new(state);
+        let h = Harness {
+            app: router(state.clone()),
+            state,
+            _dirs: (archive, index, blobs),
+        };
+        let stored = |bytes: &'static [u8]| {
+            let h = &h;
+            async move {
+                let hash = seed_in(h, bytes, Collection::Contract, Some("K01")).await;
+                let key = ContentSha256::from_hex(&hash).expect("hex");
+                h.state.blobs.put(&key, bytes).expect("put");
+                (hash, key)
+            }
+        };
+        let (placed, placed_key) = stored(b"contract copied to the drive").await;
+        let (tampered, tampered_key) = stored(b"contract whose drive copy is wrong").await;
+        let meta = h.state.store.meta();
+        meta.set_cold_choice(
+            Collection::Contract,
+            Some(tesseract_paperless::archive_meta::Tier::SharePoint),
+            "op",
+            1,
+        )
+        .await
+        .expect("choose");
+        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        assert_eq!(r.copied, 2);
+        let (unplaced, unplaced_key) = stored(b"contract not copied yet").await;
+        let tampered_at = &meta.placements_of(&tampered).await.expect("read")[0].locator;
+        crate::s3::ObjectStore::put(
+            &*drive,
+            tampered_at,
+            b"other bytes",
+            "application/octet-stream",
+        )
+        .expect("tamper");
+
+        let free = |hash: &str, role: &'static str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/collections/contract/documents/{hash}/free-space"
+                ))
+                .body(Body::empty())
+                .expect("request");
+            send(&h, as_role(req, role))
+        };
+        let (status, _, _) = free(&placed, "reader").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a reader cannot free");
+        assert!(h.state.blobs.contains(&placed_key));
+        let (status, _, body) = free(&unplaced, "sm.k01").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(h.state.blobs.contains(&unplaced_key), "no copy, kept");
+        let (status, _, body) = free(&tampered, "sm.k01").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(h.state.blobs.contains(&tampered_key), "wrong copy, kept");
+
+        let (status, _, body) = free(&placed, "sm.k01").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("freed"), "{body}");
+        assert!(
+            !h.state.blobs.contains(&placed_key),
+            "local original dropped"
+        );
+        assert!(h.state.store.get(&placed).await.expect("read").is_some());
+        assert!(crate::cold::has_original(&h.state, &placed_key).await);
+        let (_, _, body) = free(&placed, "sm.k01").await;
+        assert!(body.contains("already_free"), "{body}");
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                get_req(&format!(
+                    "/api/v1/collections/contract/documents/{placed}/original"
+                )),
+                "sm.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "contract copied to the drive");
+        assert!(h.state.blobs.contains(&placed_key), "opened, kept again");
+    }
+
+    const POLICY_RETENTION: &str = r#"{"version": 2,
+        "retention": {"archive": {"production_days": 3650}, "contract": {"production_days": 3650, "kiosk_days": 1}},
+        "grants": [
+        {"org": "o1", "role_key": "paperless.admin", "collection": "archive", "customers": "*"},
+        {"org": "o1", "role_key": "sm.k01", "collection": "contract", "access": "write", "customers": ["K01"]},
+        {"org": "o1", "role_key": "admin", "collection": "contract", "access": "write", "customers": "*"},
+        {"org": "o1", "role_key": "reader", "collection": "docs", "access": "read", "customers": "*"}
+    ]}"#;
+
+    /// T-A3d retention: inside its retention period a document is not
+    /// deleted for good (the trash's and the collection API's delete answer
+    /// 409, the purge skips it) until a deletion decision is on record. An early deletion is recorded
+    /// by a writer of the document with a reason; a migration override only by
+    /// a writer of the whole collection. The record names who, which roles,
+    /// when and why, and stays after the document is gone. A decision recorded
+    /// before the document's current upload allows nothing.
+    /// Disable: skip `retention::hold` in `delete_document_and_original`, drop
+    /// the `decided_at >= ingested_at` condition in `retention::hold`, or
+    /// accept a migration override from any writer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_document_inside_its_retention_period_needs_a_recorded_decision() {
+        let h = harness_with(Some(POLICY_RETENTION)).await;
+        let now = now_unix_ms();
+        let seed_now = |bytes: &'static [u8], c: Collection, customer: Option<&'static str>| {
+            let h = &h;
+            async move {
+                let hash = ContentSha256::of(bytes);
+                h.state
+                    .store
+                    .put(
+                        &hash,
+                        Some("vertrag.pdf"),
+                        90,
+                        false,
+                        &sample_ir(),
+                        now,
+                        None,
+                    )
+                    .await
+                    .expect("put");
+                let hex = format!("{hash:?}");
+                let meta = h.state.store.meta();
+                meta.set_customer(&hex, customer, 1)
+                    .await
+                    .expect("customer");
+                meta.set_collection(&hex, c, 1).await.expect("collection");
+                hex
+            }
+        };
+        let archived = seed_now(b"archived letter", Collection::Archive, None).await;
+        let contract = seed_now(b"k01 contract", Collection::Contract, Some("K01")).await;
+        let migrated = seed_now(b"k01 old contract", Collection::Contract, Some("K01")).await;
+        let meta = h.state.store.meta();
+        for hash in [&archived, &contract, &migrated] {
+            meta.trash(hash, now, None).await.expect("trash");
+        }
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                post_form(&format!("/trash/{archived}/delete"), ""),
+                "paperless.admin",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(h.state.store.get(&archived).await.expect("read").is_some());
+        let later = now + 31 * 24 * 60 * 60 * 1000;
+        assert_eq!(purge_trash(h.state.clone(), later, 30).await, 0, "all held");
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                get_req(&format!(
+                    "/api/v1/collections/contract/documents/{contract}/retention"
+                )),
+                "sm.k01",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["deletable"], false);
+        assert!(v["retained_until_unix_ms"].as_i64().expect("until") > later);
+
+        let decide = |hash: &str, kind: &str, reason: &str, role: &'static str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/collections/contract/documents/{hash}/deletion-decision"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({"kind": kind, "reason": reason}).to_string(),
+                ))
+                .expect("request");
+            send(&h, as_role(req, role))
+        };
+        let (status, _, _) = decide(&contract, "early_deletion", "ended", "reader").await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "a reader of docs has no contract"
+        );
+        let (status, _, _) = decide(&contract, "early_deletion", "  ", "sm.k01").await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a reason is required"
+        );
+        let (status, _, _) = decide(&migrated, "migration_override", "move", "sm.k01").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an override is an admin's");
+        let delete = |hash: &str, role: &'static str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/collections/contract/documents/{hash}/delete"
+                ))
+                .body(Body::empty())
+                .expect("request");
+            send(&h, as_role(req, role))
+        };
+        let (status, _, _) = delete(&contract, "reader").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a reader cannot delete");
+        let (status, _, body) = delete(&contract, "sm.k01").await;
+        assert_eq!(status, StatusCode::CONFLICT, "no decision yet: {body}");
+        assert!(h.state.store.get(&contract).await.expect("read").is_some());
+        let (status, _, body) =
+            decide(&contract, "early_deletion", "ended by agreement", "sm.k01").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _, body) = decide(
+            &migrated,
+            "migration_override",
+            "moved to the new system",
+            "admin",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, _, body) = delete(&contract, "sm.k01").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _, body) = delete(&migrated, "admin").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            purge_trash(h.state.clone(), later, 30).await,
+            0,
+            "archive still held"
+        );
+        assert!(h.state.store.get(&contract).await.expect("read").is_none());
+        assert!(h.state.store.get(&migrated).await.expect("read").is_none());
+        assert!(
+            h.state.store.get(&archived).await.expect("read").is_some(),
+            "still held"
+        );
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                get_req("/api/v1/collections/contract/deletion-decisions"),
+                "admin",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let list = v["decisions"].as_array().expect("decisions");
+        assert_eq!(list.len(), 2, "kept after the documents are gone");
+        let early = list
+            .iter()
+            .find(|d| d["hash"] == contract.as_str())
+            .expect("early deletion");
+        assert_eq!(early["kind"], "early_deletion");
+        assert_eq!(early["actor"], "oidc:t");
+        assert_eq!(early["roles"], "o1:sm.k01");
+        assert_eq!(early["reason"], "ended by agreement");
+        assert_eq!(early["customer"], "K01");
+        assert_eq!(early["filename"], "vertrag.pdf");
+        let (status, _, _) = send(
+            &h,
+            as_role(
+                get_req("/api/v1/collections/contract/deletion-decisions"),
+                "reader",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // A decision older than the document's current upload allows nothing.
+        meta.record_deletion_decision(
+            &archived,
+            tesseract_paperless::archive_meta::DecisionKind::EarlyDeletion,
+            Collection::Archive,
+            None,
+            None,
+            "oidc:old",
+            "o1:paperless.admin",
+            "about an earlier upload",
+            now - 1,
+        )
+        .await
+        .expect("record");
+        assert!(matches!(
+            crate::retention::hold(&h.state, &archived, later)
+                .await
+                .expect("hold"),
+            crate::retention::Hold::Until(_)
+        ));
+    }
+
     const POLICY_COLD: &str = r#"{"version": 2,
         "cold_stores": {"contract": ["sharepoint", "s3"], "docs": ["onedrive"]},
         "grants": [

@@ -19,10 +19,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
     AssignmentRow, ColdChoiceRow, Collection, CollectionRow, CustomFieldRow, DefinitionRow,
-    DetailsRow, DocumentPathRow, FieldType, FieldValueRow, HistoryAction, HistoryRow,
-    ImportRejections, MetaKind, MetaSnapshot, NoteRow, PlacementRow, ReviewRow, SavedViewRow,
-    ShareFileVersion, ShareLinkRow, Source, StoragePathRow, Tier, TrashRow, WikiPlaceRow,
-    WorkflowAction, WorkflowRow,
+    DeletionDecisionRow, DetailsRow, DocumentPathRow, FieldType, FieldValueRow, HistoryAction,
+    HistoryRow, ImportRejections, MetaKind, MetaSnapshot, NoteRow, PlacementRow, ReviewRow,
+    SavedViewRow, ShareFileVersion, ShareLinkRow, Source, StoragePathRow, Tier, TrashRow,
+    WikiPlaceRow, WorkflowAction, WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -272,6 +272,24 @@ pub struct SnapshotFile {
     /// before cold choices existed, which then restores with none.
     #[serde(default)]
     cold_choices: Vec<ColdChoiceJson>,
+    /// Every recorded deletion decision, its document live or gone. Absent in
+    /// a snapshot written before decisions existed, which then restores with
+    /// none.
+    #[serde(default)]
+    deletion_decisions: Vec<DeletionDecisionJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DeletionDecisionJson {
+    content_sha256_hex: String,
+    kind: String,
+    collection: String,
+    customer: Option<String>,
+    filename: Option<String>,
+    actor: String,
+    roles: String,
+    reason: String,
+    decided_at_unix_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -630,6 +648,21 @@ impl SnapshotFile {
                     chosen_at_unix_ms: r.chosen_at_unix_ms,
                 })
                 .collect(),
+            deletion_decisions: s
+                .deletion_decisions
+                .iter()
+                .map(|r| DeletionDecisionJson {
+                    content_sha256_hex: r.content_sha256_hex.clone(),
+                    kind: r.kind.clone(),
+                    collection: r.collection.clone(),
+                    customer: r.customer.clone(),
+                    filename: r.filename.clone(),
+                    actor: r.actor.clone(),
+                    roles: r.roles.clone(),
+                    reason: r.reason.clone(),
+                    decided_at_unix_ms: r.decided_at_unix_ms,
+                })
+                .collect(),
         }
     }
 
@@ -889,6 +922,23 @@ impl SnapshotFile {
                     })
                 })
                 .collect(),
+            // Every decision is kept as it was, an unknown kind included: it
+            // allows nothing, but it is still a record.
+            deletion_decisions: self
+                .deletion_decisions
+                .iter()
+                .map(|d| DeletionDecisionRow {
+                    content_sha256_hex: d.content_sha256_hex.clone(),
+                    kind: d.kind.clone(),
+                    collection: d.collection.clone(),
+                    customer: d.customer.clone(),
+                    filename: d.filename.clone(),
+                    actor: d.actor.clone(),
+                    roles: d.roles.clone(),
+                    reason: d.reason.clone(),
+                    decided_at_unix_ms: d.decided_at_unix_ms,
+                })
+                .collect(),
         })
     }
 }
@@ -1095,7 +1145,18 @@ impl Replica {
                 .await
                 .map_err(|e| ReplicaError::Local(format!("task: {e}")))?
                 .map_err(local)?;
-            let has_original = original.is_some();
+            // A freed original (Speicherplatz freigeben, `cold::free_local`) is
+            // not kept locally, but its S3 copy, written before it was freed,
+            // still is: the record keeps saying so, or a restore would lose it.
+            let s3_placed = original.is_none()
+                && store
+                    .meta()
+                    .placements_of(hash)
+                    .await
+                    .map_err(local)?
+                    .iter()
+                    .any(|p| p.tier == Tier::S3.as_str());
+            let has_original = original.is_some() || s3_placed;
             if let Some(bytes) = original {
                 let s = self.store.clone();
                 let k = self.original_key(hash);
@@ -2455,6 +2516,36 @@ mod tests {
         assert_eq!(dst.blobs.get(&key).expect("get").as_deref(), Some(bytes));
     }
 
+    /// Speicherplatz freigeben: once the local original is freed, copying the
+    /// document again (its record is rewritten) keeps `has_original: true`,
+    /// because the S3 copy of the original is still there; a restore then
+    /// brings the original back.
+    /// Disable: drop `s3_placed` from `has_original` in `upload_document`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_freed_original_keeps_its_record_saying_it_has_one() {
+        let bucket = Arc::new(MemoryStore::default());
+        let r = replica(&bucket);
+        let src = local().await;
+        let bytes: &[u8] = b"original freed after its copy";
+        let a = add(&src, bytes, "a.png", 1, true).await;
+        r.replicate(&src.store, &src.blobs, &no_lock)
+            .await
+            .expect("replicate");
+        let key = ContentSha256::of(bytes);
+        src.blobs.delete(&key).expect("free the local copy");
+        assert!(r
+            .upload_document(&src.store, &src.blobs, &a, lock())
+            .await
+            .expect("copy again"));
+        let record: DocumentRecord =
+            serde_json::from_slice(&bucket.get(&r.record_key(&a)).expect("record")).expect("json");
+        assert!(record.has_original, "the S3 original is still there");
+
+        let dst = local().await;
+        restore(&r, &dst.store, &dst.blobs).await.expect("restore");
+        assert_eq!(dst.blobs.get(&key).expect("get").as_deref(), Some(bytes));
+    }
+
     /// A copy waits for a delete holding the document's lock, and then finds
     /// the document gone and writes nothing.
     #[tokio::test(flavor = "multi_thread")]
@@ -2573,6 +2664,44 @@ mod tests {
         old.as_object_mut().expect("object").remove("placements");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").placements.is_empty());
+    }
+
+    /// Deletion decisions round-trip through the snapshot JSON; a snapshot
+    /// written before them loads with none.
+    /// Disable: drop `deletion_decisions` from `from_snapshot` or
+    /// `to_snapshot`, or the `serde(default)`.
+    #[test]
+    fn deletion_decisions_survive_the_snapshot_json() {
+        let snapshot = MetaSnapshot {
+            deletion_decisions: vec![DeletionDecisionRow {
+                content_sha256_hex: "h1".into(),
+                kind: "early_deletion".into(),
+                collection: "contract".into(),
+                customer: Some("K01".into()),
+                filename: Some("c.pdf".into()),
+                actor: "oidc:sm".into(),
+                roles: "o1:sm.k01".into(),
+                reason: "ended".into(),
+                decided_at_unix_ms: 9,
+            }],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").deletion_decisions,
+            snapshot.deletion_decisions
+        );
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut()
+            .expect("object")
+            .remove("deletion_decisions");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old
+            .to_snapshot()
+            .expect("snapshot")
+            .deletion_decisions
+            .is_empty());
     }
 
     /// Cold choices round-trip through the snapshot JSON; a snapshot written
