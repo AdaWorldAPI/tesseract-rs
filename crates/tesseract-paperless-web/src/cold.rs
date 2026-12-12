@@ -8,14 +8,137 @@
 //! untrusted input. A good copy is written back to the blob directory, so the
 //! next read is local again.
 //!
-//! Readers exist for the S3 copy today; a placement in a tier this build has no
-//! reader for is passed over.
+//! Readers exist for the S3 copy and for the configured Graph drive (a
+//! `SharePoint` library or a `OneDrive`, `crate::graph`); a placement in a tier
+//! this build has no reader for is passed over.
+//!
+//! # The Graph copy
+//!
+//! [`graph_pass`] copies the originals of the configured collections to the
+//! Graph drive and records each placement once the upload was confirmed (bytes
+//! before address). It never deletes from the drive: a copy that persists there
+//! is what lets the archive free its own space (Speicherplatz freigeben, as in
+//! `OneDrive`, O-4): drop its local original and read it back from the drive,
+//! through [`original_bytes`], when the document is opened.
 
-use tesseract_paperless::archive_meta::Tier;
+use std::sync::Arc;
+
+use tesseract_paperless::archive_meta::{Collection, Tier};
 use tesseract_paperless::blobs::BlobError;
 use tesseract_paperless::kv::ContentSha256;
 
+use crate::graph::GraphConfig;
+use crate::s3::ObjectStore;
 use crate::state::AppState;
+
+/// The Graph drive of the cold tier: its configuration and the store that
+/// reaches it.
+pub struct GraphCold {
+    pub cfg: GraphConfig,
+    pub store: Arc<dyn ObjectStore>,
+}
+
+/// What one [`graph_pass`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GraphPassReport {
+    pub copied: usize,
+    pub failed: usize,
+}
+
+/// Copy the originals of the configured collections that have no placement on
+/// the Graph drive yet. A failure is counted and retried by the next pass.
+///
+/// # Errors
+/// A metadata read failure before any copy.
+pub async fn graph_pass(state: &AppState) -> Result<GraphPassReport, String> {
+    let mut report = GraphPassReport::default();
+    let Some(g) = &state.cold_graph else {
+        return Ok(report);
+    };
+    if g.cfg.collections.is_empty() {
+        return Ok(report);
+    }
+    let meta = state.store.meta();
+    let collections = meta.collections().await.map_err(|e| e.to_string())?;
+    let trashed = meta.trashed().await.map_err(|e| e.to_string())?;
+    let hashes = state.store.hashes().await.map_err(|e| e.to_string())?;
+    for hash in hashes {
+        let c = collections
+            .get(&hash)
+            .copied()
+            .unwrap_or(Collection::Archive);
+        if !g.cfg.collections.contains(&c) || trashed.contains_key(&hash) {
+            continue;
+        }
+        let placed = meta
+            .placements_of(&hash)
+            .await
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|p| p.tier == g.cfg.tier.as_str());
+        if placed {
+            continue;
+        }
+        match copy_to_graph(state, g, &hash).await {
+            Ok(true) => report.copied += 1,
+            Ok(false) => {}
+            Err(e) => {
+                report.failed += 1;
+                eprintln!("cold: {hash} not copied to {}: {e}", g.cfg.tier.as_str());
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Copy one original to the Graph drive and record its placement. The hash
+/// lock is held for the local checks only, never across the upload, so a slow
+/// drive never holds up an upload or delete; the document is checked again
+/// after the upload, and a document deleted meanwhile gets no placement (its
+/// copy stays on the drive). `Ok(false)` when there was nothing to copy.
+async fn copy_to_graph(state: &AppState, g: &GraphCold, hash: &str) -> Result<bool, String> {
+    let key = ContentSha256::from_hex(hash).ok_or("not a hash")?;
+    let bytes = {
+        let _held = state.hash_lock(&key).lock_owned().await;
+        if state
+            .store
+            .get(hash)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        match original_bytes(state, &key).await? {
+            Some(b) => b,
+            None => return Ok(false),
+        }
+    };
+    let path = g.cfg.original_path(hash);
+    let store = g.store.clone();
+    let put_path = path.clone();
+    tokio::task::spawn_blocking(move || store.put(&put_path, &bytes, "application/octet-stream"))
+        .await
+        .map_err(|e| format!("upload task: {e}"))?
+        .map_err(|e| e.to_string())?;
+    let _held = state.hash_lock(&key).lock_owned().await;
+    if state
+        .store
+        .get(hash)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    state
+        .store
+        .meta()
+        .set_placement(hash, g.cfg.tier, &path, crate::ingest::now_unix_ms())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
 
 /// The original of `key`: local when it is there and intact, else from the
 /// first placement that holds bytes with this hash. `None` when there is no
@@ -52,15 +175,33 @@ pub async fn original_bytes(
         .await
         .map_err(|e| format!("placements read: {e}"))?;
     for p in placements {
-        let bytes = match (Tier::parse(&p.tier), &state.replica) {
-            (Some(Tier::S3), Some(replica)) => match replica.get_object(&p.locator).await {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("cold: {hash} not read from {}: {e}", p.tier);
-                    continue;
-                }
+        let read = match Tier::parse(&p.tier) {
+            Some(Tier::S3) => match &state.replica {
+                Some(replica) => replica
+                    .get_object(&p.locator)
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => continue,
             },
-            _ => continue,
+            Some(tier) => match &state.cold_graph {
+                Some(g) if g.cfg.tier == tier => {
+                    let store = g.store.clone();
+                    let locator = p.locator.clone();
+                    tokio::task::spawn_blocking(move || store.get(&locator))
+                        .await
+                        .map_err(|e| format!("read task: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                }
+                _ => continue,
+            },
+            None => continue,
+        };
+        let bytes = match read {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("cold: {hash} not read from {}: {e}", p.tier);
+                continue;
+            }
         };
         if ContentSha256::of(&bytes) != *key {
             eprintln!(

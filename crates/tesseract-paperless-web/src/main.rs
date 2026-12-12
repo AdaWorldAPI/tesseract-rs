@@ -16,6 +16,7 @@ mod decode;
 mod desktop;
 mod fetch;
 mod glass;
+mod graph;
 mod headers;
 mod i18n;
 mod ingest;
@@ -198,6 +199,50 @@ async fn main() {
         }
     };
 
+    let graph_cfg = match graph::GraphConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    let cold_graph = match graph_cfg {
+        Some(cfg) => {
+            println!(
+                "tesseract-paperless-web: Graph cold tier: on ({}, drive {}, folder {}, collections {})",
+                cfg.tier.as_str(),
+                cfg.drive_id,
+                cfg.folder,
+                cfg.collections
+                    .iter()
+                    .map(|c| c.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            // reqwest's blocking client must not be built on an async worker thread.
+            match tokio::task::spawn_blocking(graph::ReqwestGraphHttp::new)
+                .await
+                .map_err(|e| s3::ObjectError::new(&format!("task: {e}")))
+                .and_then(|r| r)
+            {
+                Ok(http) => Some(cold::GraphCold {
+                    store: Arc::new(graph::GraphStore::new(cfg.clone(), Box::new(http))),
+                    cfg,
+                }),
+                Err(e) => {
+                    eprintln!("fatal: Graph client: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => {
+            println!(
+                "tesseract-paperless-web: Graph cold tier: off (no PAPERLESS_GRAPH_* configured)"
+            );
+            None
+        }
+    };
+
     let state = match AppState::load(
         &model_dir,
         &archive_uri,
@@ -211,6 +256,7 @@ async fn main() {
         Ok(mut s) => {
             s.policy = policy;
             s.empty_trash_days = empty_trash_days;
+            s.cold_graph = cold_graph;
             Arc::new(s)
         }
         Err(e) => {
@@ -241,6 +287,26 @@ async fn main() {
             loop {
                 every.tick().await;
                 st.replicate_now().await;
+            }
+        });
+    }
+
+    // The Graph cold tier: once at start, then every 15 minutes. It only ever
+    // adds to the drive.
+    if state.cold_graph.is_some() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
+            loop {
+                every.tick().await;
+                match cold::graph_pass(&st).await {
+                    Ok(r) if r.copied + r.failed > 0 => eprintln!(
+                        "cold: {} copied to the Graph drive, {} failed",
+                        r.copied, r.failed
+                    ),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("cold: Graph pass failed: {e}"),
+                }
             }
         });
     }
