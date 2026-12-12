@@ -47,11 +47,25 @@
 //! `access`. A version 1 policy is read as archive grants only, so it gives no
 //! one a contract, a doc or a wiki page. Docs and wiki pages have no customer,
 //! so only a `"*"` grant reaches them, as for an unfiled archive document.
+//!
+//! # Cold stores
+//!
+//! A version 2 policy may also name, per collection, the cold stores its
+//! originals may be copied to (report-rs `RPT-DOCSTORE-1`, O-2):
+//!
+//! ```json
+//! {"version": 2, "cold_stores": {"contract": ["sharepoint", "s3"], "docs": ["onedrive"]},
+//!  "grants": [...]}
+//! ```
+//!
+//! An operator or admin then picks one of them per collection. A collection the
+//! policy names no store for keeps its originals local (plus the archive's S3
+//! copy, which copies everything).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
-use tesseract_paperless::archive_meta::{valid_customer_code, Collection};
+use tesseract_paperless::archive_meta::{valid_customer_code, Collection, Tier};
 
 /// What a caller may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +131,8 @@ pub enum Need {
 #[derive(Debug, Clone)]
 pub struct CustomerPolicy {
     grants: Vec<Grant>,
+    /// The cold stores each collection may use, in the policy's order.
+    cold_stores: BTreeMap<Collection, Vec<Tier>>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +140,8 @@ pub struct CustomerPolicy {
 struct RawPolicy {
     version: u32,
     grants: Vec<RawGrant>,
+    #[serde(default)]
+    cold_stores: Option<BTreeMap<String, Vec<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +176,7 @@ impl CustomerPolicy {
         if raw.grants.is_empty() {
             return Err("customer policy lists no grants".into());
         }
+        let cold_stores = parse_cold_stores(raw.version, raw.cold_stores.as_ref())?;
         let mut grants = Vec::with_capacity(raw.grants.len());
         for (i, g) in raw.grants.into_iter().enumerate() {
             let org = g.org.trim();
@@ -223,7 +242,10 @@ impl CustomerPolicy {
                 customers,
             });
         }
-        Ok(Self { grants })
+        Ok(Self {
+            grants,
+            cold_stores,
+        })
     }
 
     /// Read `PAPERLESS_CUSTOMER_POLICY` / `PAPERLESS_CUSTOMER_POLICY_FILE`.
@@ -300,11 +322,69 @@ impl CustomerPolicy {
         Scope::Customers(set)
     }
 
+    /// The cold stores `collection` may use, in the policy's order; empty
+    /// when the policy names none.
+    #[must_use]
+    pub fn cold_stores(&self, collection: Collection) -> &[Tier] {
+        self.cold_stores.get(&collection).map_or(&[], Vec::as_slice)
+    }
+
     /// One log line, naming counts only.
     #[must_use]
     pub fn summary(&self) -> String {
         format!("customer policy with {} grant(s)", self.grants.len())
     }
+}
+
+/// The `cold_stores` map: version 2 only; every collection and store name
+/// must be known, none repeated, no list empty.
+fn parse_cold_stores(
+    version: u32,
+    raw: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<BTreeMap<Collection, Vec<Tier>>, String> {
+    let Some(raw) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    if version == 1 {
+        return Err("customer policy: cold_stores needs version 2".into());
+    }
+    let mut out = BTreeMap::new();
+    for (name, tiers) in raw {
+        let collection = match Collection::parse(name) {
+            Some(Collection::Archive) => {
+                return Err(
+                    "customer policy cold_stores: the archive collection is copied by the \
+                     archive's own S3 copy; name contract, docs or wiki"
+                        .into(),
+                )
+            }
+            Some(c) => c,
+            None => {
+                return Err(format!(
+                    "customer policy cold_stores: unknown collection {name:?}"
+                ))
+            }
+        };
+        if tiers.is_empty() {
+            return Err(format!(
+                "customer policy cold_stores: {name} lists no store; remove it instead"
+            ));
+        }
+        let mut list = Vec::with_capacity(tiers.len());
+        for t in tiers {
+            let tier = Tier::parse(t).ok_or_else(|| {
+                format!("customer policy cold_stores: {name}: unknown store {t:?}")
+            })?;
+            if list.contains(&tier) {
+                return Err(format!(
+                    "customer policy cold_stores: {name}: {t} is listed twice"
+                ));
+            }
+            list.push(tier);
+        }
+        out.insert(collection, list);
+    }
+    Ok(out)
 }
 
 /// A grant's collection and whether it writes. Version 1 knows only the
@@ -538,6 +618,44 @@ mod tests {
             assert!(
                 CustomerPolicy::from_json(bad).is_err(),
                 "{bad} must be refused"
+            );
+        }
+    }
+
+    /// `cold_stores` reads per collection in the policy's order; a collection
+    /// it does not name has none. Every mistake in it is refused.
+    /// Disable: drop the `cold_stores` field from `RawPolicy` (version 2 then
+    /// refuses it as an unknown field), or skip the duplicate check.
+    #[test]
+    fn cold_stores_are_read_per_collection_and_checked() {
+        let p = CustomerPolicy::from_json(
+            r#"{"version": 2, "cold_stores": {"contract": ["sharepoint", "s3"], "docs": ["onedrive"]},
+                "grants": [{"org":"o","role_key":"r","collection":"docs","access":"read","customers":"*"}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            p.cold_stores(Collection::Contract),
+            &[Tier::SharePoint, Tier::S3]
+        );
+        assert_eq!(p.cold_stores(Collection::Docs), &[Tier::OneDrive]);
+        assert!(p.cold_stores(Collection::Wiki).is_empty());
+        let grants = r#""grants": [{"org":"o","role_key":"r","collection":"docs","access":"read","customers":"*"}]"#;
+        for bad in [
+            r#""version": 1, "cold_stores": {"contract": ["s3"]}"#,
+            r#""version": 2, "cold_stores": {"secret": ["s3"]}"#,
+            r#""version": 2, "cold_stores": {"archive": ["s3"]}"#,
+            r#""version": 2, "cold_stores": {"contract": ["glacier"]}"#,
+            r#""version": 2, "cold_stores": {"contract": []}"#,
+            r#""version": 2, "cold_stores": {"contract": ["s3", "s3"]}"#,
+        ] {
+            let json = if bad.starts_with(r#""version": 1"#) {
+                format!(r#"{{{bad}, "grants": [{{"org":"o","role_key":"r","customers":"*"}}]}}"#)
+            } else {
+                format!("{{{bad}, {grants}}}")
+            };
+            assert!(
+                CustomerPolicy::from_json(&json).is_err(),
+                "{json} must be refused"
             );
         }
     }

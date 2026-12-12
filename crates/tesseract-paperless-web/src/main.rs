@@ -209,15 +209,10 @@ async fn main() {
     let cold_graph = match graph_cfg {
         Some(cfg) => {
             println!(
-                "tesseract-paperless-web: Graph cold tier: on ({}, drive {}, folder {}, collections {})",
+                "tesseract-paperless-web: Graph cold tier: on ({}, drive {}, folder {}; collections as chosen within the policy)",
                 cfg.tier.as_str(),
                 cfg.drive_id,
                 cfg.folder,
-                cfg.collections
-                    .iter()
-                    .map(|c| c.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
             );
             // reqwest's blocking client must not be built on an async worker thread.
             match tokio::task::spawn_blocking(graph::ReqwestGraphHttp::new)

@@ -35,16 +35,25 @@
 //! hash. A save names the version it was based on in its path; if another save
 //! landed on that version first, the answer is 409 with the current head, so
 //! two people editing the same document never overwrite each other silently.
+//!
+//! # Cold store choice
+//!
+//! The customer policy names the cold stores a collection may use
+//! ([`crate::customers::CustomerPolicy::cold_stores`]); `…/cold` shows them and
+//! the current choice, and lets a caller who may write EVERY document of the
+//! collection (an operator or admin, never a per-customer service manager) pick
+//! one or clear it. The choice is recorded with who made it and when. A store
+//! the policy no longer allows stops being used even while still recorded.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Json, Multipart, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use serde::{Deserialize, Serialize};
-use tesseract_paperless::archive_meta::{valid_customer_code, Collection, Supersede};
+use tesseract_paperless::archive_meta::{valid_customer_code, Collection, Supersede, Tier};
 use tesseract_paperless::kv::ContentSha256;
 use tesseract_paperless::store::{DocumentRow, StoreError};
 
@@ -868,4 +877,120 @@ pub(crate) async fn access(
             "write": scope_json(&write),
         }),
     )
+}
+
+/// The cold store answer: what the policy allows, what is chosen, by whom.
+fn cold_json(
+    collection: Collection,
+    allowed: &[Tier],
+    chosen: Option<&tesseract_paperless::archive_meta::ColdChoiceRow>,
+) -> serde_json::Value {
+    let in_force = chosen.filter(|c| allowed.contains(&c.tier));
+    serde_json::json!({
+        "collection": collection.as_str(),
+        "allowed": allowed.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+        "chosen": in_force.map(|c| c.tier.as_str()),
+        "chosen_by": in_force.map(|c| c.chosen_by.as_str()),
+        "chosen_at_unix_ms": in_force.map(|c| c.chosen_at_unix_ms),
+    })
+}
+
+/// `GET /api/v1/collections/:collection/cold`: the cold stores the policy
+/// allows this collection and the one chosen, if any. Needs read access to
+/// some of the collection.
+pub(crate) async fn cold(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match scope(&state, caller.as_ref(), collection, Need::Read) {
+        Ok(Scope::Customers(set)) if set.is_empty() => {
+            return error(StatusCode::FORBIDDEN, "you may not read this collection")
+        }
+        Ok(_) => {}
+        Err(r) => return r,
+    }
+    let allowed = state
+        .policy
+        .as_ref()
+        .map_or(&[][..], |p| p.cold_stores(collection));
+    match state.store.meta().cold_choices().await {
+        Ok(choices) => json(
+            StatusCode::OK,
+            &cold_json(collection, allowed, choices.get(&collection)),
+        ),
+        Err(e) => read_failed(&e),
+    }
+}
+
+/// The body of `POST …/cold`: a store's name, or `null` to clear the choice.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ColdBody {
+    tier: Option<String>,
+}
+
+/// `POST /api/v1/collections/:collection/cold` (JSON `{"tier": "sharepoint"}`
+/// or `{"tier": null}`): choose the collection's cold store among those the
+/// policy allows, or clear it. Only a caller who may write every document of
+/// the collection may choose (403 otherwise); a store the policy does not allow
+/// is refused (422).
+pub(crate) async fn choose_cold(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+    Json(body): Json<ColdBody>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(Scope::All) => {}
+        Ok(Scope::Customers(_)) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                "only a caller who may write the whole collection chooses its cold store",
+            )
+        }
+        Err(r) => return r,
+    }
+    let Some(Extension(who)) = caller.as_ref() else {
+        return error(StatusCode::FORBIDDEN, "sign in to choose a cold store");
+    };
+    let allowed = state
+        .policy
+        .as_ref()
+        .map_or(&[][..], |p| p.cold_stores(collection));
+    let tier = match body.tier.as_deref() {
+        None => None,
+        Some(t) => match Tier::parse(t).filter(|t| allowed.contains(t)) {
+            Some(t) => Some(t),
+            None => {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "the policy does not allow this cold store for this collection",
+                )
+            }
+        },
+    };
+    let meta = state.store.meta();
+    if let Err(e) = meta
+        .set_cold_choice(collection, tier, &who.subject, crate::ingest::now_unix_ms())
+        .await
+    {
+        return read_failed(&e);
+    }
+    state.replicate_metadata();
+    match meta.cold_choices().await {
+        Ok(choices) => json(
+            StatusCode::OK,
+            &cold_json(collection, allowed, choices.get(&collection)),
+        ),
+        Err(e) => read_failed(&e),
+    }
 }

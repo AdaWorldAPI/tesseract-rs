@@ -18,11 +18,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
-    AssignmentRow, Collection, CollectionRow, CustomFieldRow, DefinitionRow, DetailsRow,
-    DocumentPathRow, FieldType, FieldValueRow, HistoryAction, HistoryRow, ImportRejections,
-    MetaKind, MetaSnapshot, NoteRow, PlacementRow, ReviewRow, SavedViewRow, ShareFileVersion,
-    ShareLinkRow, Source, StoragePathRow, Tier, TrashRow, WikiPlaceRow, WorkflowAction,
-    WorkflowRow,
+    AssignmentRow, ColdChoiceRow, Collection, CollectionRow, CustomFieldRow, DefinitionRow,
+    DetailsRow, DocumentPathRow, FieldType, FieldValueRow, HistoryAction, HistoryRow,
+    ImportRejections, MetaKind, MetaSnapshot, NoteRow, PlacementRow, ReviewRow, SavedViewRow,
+    ShareFileVersion, ShareLinkRow, Source, StoragePathRow, Tier, TrashRow, WikiPlaceRow,
+    WorkflowAction, WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -268,6 +268,18 @@ pub struct SnapshotFile {
     /// written before placements existed, which then restores with none.
     #[serde(default)]
     placements: Vec<PlacementJson>,
+    /// Each collection's chosen cold store. Absent in a snapshot written
+    /// before cold choices existed, which then restores with none.
+    #[serde(default)]
+    cold_choices: Vec<ColdChoiceJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ColdChoiceJson {
+    collection: String,
+    tier: String,
+    chosen_by: String,
+    chosen_at_unix_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -608,6 +620,16 @@ impl SnapshotFile {
                     written_at_unix_ms: r.written_at_unix_ms,
                 })
                 .collect(),
+            cold_choices: s
+                .cold_choices
+                .iter()
+                .map(|r| ColdChoiceJson {
+                    collection: r.collection.as_str().to_string(),
+                    tier: r.tier.as_str().to_string(),
+                    chosen_by: r.chosen_by.clone(),
+                    chosen_at_unix_ms: r.chosen_at_unix_ms,
+                })
+                .collect(),
         }
     }
 
@@ -851,6 +873,20 @@ impl SnapshotFile {
                     tier: p.tier.clone(),
                     locator: p.locator.clone(),
                     written_at_unix_ms: p.written_at_unix_ms,
+                })
+                .collect(),
+            // A collection or tier this build does not know is skipped: it is
+            // never read as another store.
+            cold_choices: self
+                .cold_choices
+                .iter()
+                .filter_map(|c| {
+                    Some(ColdChoiceRow {
+                        collection: Collection::parse(&c.collection)?,
+                        tier: Tier::parse(&c.tier)?,
+                        chosen_by: c.chosen_by.clone(),
+                        chosen_at_unix_ms: c.chosen_at_unix_ms,
+                    })
                 })
                 .collect(),
         })
@@ -2537,6 +2573,41 @@ mod tests {
         old.as_object_mut().expect("object").remove("placements");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").placements.is_empty());
+    }
+
+    /// Cold choices round-trip through the snapshot JSON; a snapshot written
+    /// before them loads with none, and an unknown tier is skipped.
+    /// Disable: drop `cold_choices` from `from_snapshot` or `to_snapshot`, or
+    /// the `serde(default)`.
+    #[test]
+    fn cold_choices_survive_the_snapshot_json() {
+        let snapshot = MetaSnapshot {
+            cold_choices: vec![ColdChoiceRow {
+                collection: Collection::Contract,
+                tier: Tier::SharePoint,
+                chosen_by: "alice".into(),
+                chosen_at_unix_ms: 9,
+            }],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").cold_choices,
+            snapshot.cold_choices
+        );
+        let mut newer: serde_json::Value = serde_json::from_str(&json).expect("value");
+        newer["cold_choices"][0]["tier"] = "glacier".into();
+        let newer: SnapshotFile = serde_json::from_value(newer).expect("newer snapshot");
+        assert!(newer
+            .to_snapshot()
+            .expect("snapshot")
+            .cold_choices
+            .is_empty());
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("cold_choices");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old.to_snapshot().expect("snapshot").cold_choices.is_empty());
     }
 
     /// Wiki places round-trip through the snapshot JSON; a snapshot written

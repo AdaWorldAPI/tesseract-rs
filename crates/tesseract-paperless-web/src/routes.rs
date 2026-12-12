@@ -242,6 +242,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(crate::api_collections::access),
         )
         .route(
+            "/api/v1/collections/:collection/cold",
+            get(crate::api_collections::cold).post(crate::api_collections::choose_cold),
+        )
+        .route(
             "/api/v1/collections/:collection/documents/:hash/original",
             get(crate::api_collections::original),
         )
@@ -6809,13 +6813,15 @@ mod tests {
         );
     }
 
-    /// A3 Graph tier: the pass copies the originals of the configured
-    /// collections only, records each placement after the upload was
-    /// confirmed (a failed upload records none and is retried by the next
-    /// pass), skips what is placed already, and a lost local original is read
-    /// back from the drive.
+    /// A3 Graph tier: the pass copies the originals of the collections whose
+    /// chosen cold store is the drive only (nothing before a choice, nothing
+    /// once the policy stops allowing it), records each placement after the
+    /// upload was confirmed (a failed upload records none and is retried by
+    /// the next pass), skips what is placed already, and a lost local original
+    /// is read back from the drive.
     /// Disable: record the placement before the upload, drop the collection
-    /// filter, or leave the Graph tier out of the read-through.
+    /// filter, skip the policy check in `collections_for`, or leave the Graph
+    /// tier out of the read-through.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_graph_pass_places_the_chosen_collections_after_the_upload() {
         use std::sync::atomic::Ordering;
@@ -6836,10 +6842,16 @@ mod tests {
         state.cold_graph = Some(crate::cold::GraphCold {
             cfg: crate::graph::GraphConfig::for_tests(
                 tesseract_paperless::archive_meta::Tier::SharePoint,
-                vec![Collection::Contract],
             ),
             store: drive.clone(),
         });
+        state.policy = Some(
+            crate::customers::CustomerPolicy::from_json(
+                r#"{"version": 2, "cold_stores": {"contract": ["sharepoint"], "docs": ["onedrive"]},
+                    "grants": [{"org":"o","role_key":"r","collection":"docs","access":"read","customers":"*"}]}"#,
+            )
+            .expect("policy"),
+        );
         let state = Arc::new(state);
         let h = Harness {
             app: router(state.clone()),
@@ -6861,6 +6873,17 @@ mod tests {
         let howto = stored(b"how-to original", Collection::Docs, true).await;
         let bare = stored(b"contract without original", Collection::Contract, false).await;
         let meta = h.state.store.meta();
+        use tesseract_paperless::archive_meta::Tier;
+
+        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        assert_eq!((r.copied, r.failed), (0, 0), "nothing before a choice");
+        // Docs choose OneDrive, which this drive is not; contracts choose it.
+        meta.set_cold_choice(Collection::Docs, Some(Tier::OneDrive), "op", 1)
+            .await
+            .expect("choose");
+        meta.set_cold_choice(Collection::Contract, Some(Tier::SharePoint), "op", 1)
+            .await
+            .expect("choose");
 
         drive.down.store(true, Ordering::SeqCst);
         let r = crate::cold::graph_pass(&h.state).await.expect("pass");
@@ -6883,7 +6906,7 @@ mod tests {
         assert!(drive.keys().contains(&placed[0].locator));
         assert!(
             meta.placements_of(&howto).await.expect("read").is_empty(),
-            "docs are not configured"
+            "docs chose another store"
         );
         assert!(meta.placements_of(&bare).await.expect("read").is_empty());
         assert_eq!(
@@ -6894,6 +6917,20 @@ mod tests {
             0,
             "placed once"
         );
+        // A choice the policy does not allow (docs may use OneDrive only) is
+        // recorded by no route, but a stale or restored one is not followed.
+        meta.set_cold_choice(Collection::Docs, Some(Tier::SharePoint), "op", 2)
+            .await
+            .expect("choose");
+        assert_eq!(
+            crate::cold::graph_pass(&h.state)
+                .await
+                .expect("pass")
+                .copied,
+            0,
+            "a choice the policy does not allow is not followed"
+        );
+        assert!(meta.placements_of(&howto).await.expect("read").is_empty());
 
         let key = ContentSha256::from_hex(&contract).expect("hex");
         h.state.blobs.delete(&key).expect("lose the local copy");
@@ -13481,6 +13518,90 @@ mod tests {
 
     /// The access answer is the caller's own read and write scope per
     /// collection: what decides the other routes, never more.
+    const POLICY_COLD: &str = r#"{"version": 2,
+        "cold_stores": {"contract": ["sharepoint", "s3"], "docs": ["onedrive"]},
+        "grants": [
+        {"org": "o1", "role_key": "sm.k01", "collection": "contract", "access": "write", "customers": ["K01"]},
+        {"org": "o1", "role_key": "admin", "collection": "contract", "access": "write", "customers": "*"},
+        {"org": "o1", "role_key": "reader", "collection": "docs", "access": "read", "customers": "*"},
+        {"org": "o1", "role_key": "operator", "collection": "docs", "access": "write", "customers": "*"}
+    ]}"#;
+
+    fn cold_req(collection: &str, tier: Option<&str>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/collections/{collection}/cold"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({"tier": tier}).to_string()))
+            .expect("request")
+    }
+
+    /// T-A3c (O-2): a collection's cold store is chosen among those the policy
+    /// allows, by a caller who may write the whole collection; the choice
+    /// records who made it. A store the policy does not allow is refused
+    /// (422), a per-customer writer or a reader is refused (403), and `null`
+    /// clears the choice. Anyone who may read sees what is allowed and chosen.
+    /// Disable: drop the `allowed.contains` filter, or accept any write scope
+    /// (not only `Scope::All`) in `api_collections::choose_cold`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cold_store_is_chosen_within_the_policy_by_an_operator() {
+        let h = harness_with(Some(POLICY_COLD)).await;
+        let view = |uri: &'static str, role: &'static str| {
+            let h = &h;
+            async move {
+                let (status, _, body) = send(h, as_role(get_req(uri), role)).await;
+                (
+                    status,
+                    serde_json::from_str::<serde_json::Value>(&body)
+                        .unwrap_or(serde_json::Value::Null),
+                )
+            }
+        };
+        let (status, v) = view("/api/v1/collections/docs/cold", "reader").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["allowed"], serde_json::json!(["onedrive"]));
+        assert_eq!(v["chosen"], serde_json::Value::Null);
+
+        let (status, _, body) = send(
+            &h,
+            as_role(cold_req("docs", Some("sharepoint")), "operator"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, _, body) =
+            send(&h, as_role(cold_req("docs", Some("onedrive")), "reader")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, _, body) =
+            send(&h, as_role(cold_req("docs", Some("onedrive")), "operator")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["chosen"], "onedrive");
+        assert_eq!(v["chosen_by"], "oidc:t");
+
+        let (status, _, body) = send(&h, as_role(cold_req("contract", Some("s3")), "sm.k01")).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a per-customer writer: {body}"
+        );
+        let (status, _, _) = send(&h, as_role(cold_req("contract", Some("s3")), "admin")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, v) = view("/api/v1/collections/contract/cold", "sm.k01").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["allowed"], serde_json::json!(["sharepoint", "s3"]));
+        assert_eq!(v["chosen"], "s3");
+        let (status, _) = view("/api/v1/collections/contract/cold", "reader").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "no contract grant");
+
+        let (status, _, _) = send(&h, as_role(cold_req("docs", None), "operator")).await;
+        assert_eq!(status, StatusCode::OK);
+        let choices = h.state.store.meta().cold_choices().await.expect("read");
+        assert_eq!(choices.len(), 1, "docs cleared, contract kept");
+        assert_eq!(choices[&Collection::Contract].chosen_by, "oidc:t");
+        let (status, _, _) = send(&h, as_role(cold_req("archive", Some("s3")), "admin")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     /// Disable: answer the read scope for `write` in `api_collections::access`.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_access_answer_is_the_callers_own_scope() {
