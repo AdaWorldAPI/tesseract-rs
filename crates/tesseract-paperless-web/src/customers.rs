@@ -61,6 +61,21 @@
 //! An operator or admin then picks one of them per collection. A collection the
 //! policy names no store for keeps its originals local (plus the archive's S3
 //! copy, which copies everything).
+//!
+//! # Retention
+//!
+//! A version 2 policy may name, per collection, how many days a document must
+//! be kept, per mode (O-4): production keeps documents for the period the law
+//! requires, a kiosk deployment (`PAPERLESS_MODE=kiosk`) for a shorter one:
+//!
+//! ```json
+//! {"version": 2, "retention": {"contract": {"production_days": 3650, "kiosk_days": 30}},
+//!  "grants": [...]}
+//! ```
+//!
+//! Inside that period a document is deleted for good only with a deletion
+//! decision on record (`api_collections::record_decision`). A collection or
+//! mode the policy names no period for has none.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -133,6 +148,8 @@ pub struct CustomerPolicy {
     grants: Vec<Grant>,
     /// The cold stores each collection may use, in the policy's order.
     cold_stores: BTreeMap<Collection, Vec<Tier>>,
+    /// Each collection's retention period, per mode.
+    retention: BTreeMap<Collection, Retention>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +159,60 @@ struct RawPolicy {
     grants: Vec<RawGrant>,
     #[serde(default)]
     cold_stores: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    retention: Option<BTreeMap<String, RawRetention>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRetention {
+    #[serde(default)]
+    production_days: Option<u32>,
+    #[serde(default)]
+    kiosk_days: Option<u32>,
+}
+
+/// How the archive is deployed, which picks the retention period that applies
+/// (`PAPERLESS_MODE`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// The default: documents are kept for the period the law requires.
+    #[default]
+    Production,
+    /// A kiosk deployment: a shorter retention period.
+    Kiosk,
+}
+
+impl Mode {
+    /// `PAPERLESS_MODE`: `production` (or unset, or blank) or `kiosk`.
+    ///
+    /// # Errors
+    /// Any other value.
+    pub fn from_var(v: Option<&str>) -> Result<Self, String> {
+        match v.map(str::trim).filter(|v| !v.is_empty()) {
+            None | Some("production") => Ok(Self::Production),
+            Some("kiosk") => Ok(Self::Kiosk),
+            Some(other) => Err(format!(
+                "PAPERLESS_MODE is production or kiosk, got {other:?}"
+            )),
+        }
+    }
+
+    /// The spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Kiosk => "kiosk",
+        }
+    }
+}
+
+/// A collection's retention period in days, per mode; `None` keeps no period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Retention {
+    production_days: Option<u32>,
+    kiosk_days: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -177,6 +248,7 @@ impl CustomerPolicy {
             return Err("customer policy lists no grants".into());
         }
         let cold_stores = parse_cold_stores(raw.version, raw.cold_stores.as_ref())?;
+        let retention = parse_retention(raw.version, raw.retention.as_ref())?;
         let mut grants = Vec::with_capacity(raw.grants.len());
         for (i, g) in raw.grants.into_iter().enumerate() {
             let org = g.org.trim();
@@ -245,6 +317,7 @@ impl CustomerPolicy {
         Ok(Self {
             grants,
             cold_stores,
+            retention,
         })
     }
 
@@ -329,6 +402,17 @@ impl CustomerPolicy {
         self.cold_stores.get(&collection).map_or(&[], Vec::as_slice)
     }
 
+    /// The days a document of `collection` must be kept in `mode`, if the
+    /// policy names a period (never `Some(0)`).
+    #[must_use]
+    pub fn retention_days(&self, collection: Collection, mode: Mode) -> Option<u32> {
+        let r = self.retention.get(&collection)?;
+        match mode {
+            Mode::Production => r.production_days,
+            Mode::Kiosk => r.kiosk_days,
+        }
+    }
+
     /// One log line, naming counts only.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -383,6 +467,43 @@ fn parse_cold_stores(
             list.push(tier);
         }
         out.insert(collection, list);
+    }
+    Ok(out)
+}
+
+/// The `retention` map: version 2 only; every collection must be known and
+/// name at least one positive period.
+fn parse_retention(
+    version: u32,
+    raw: Option<&BTreeMap<String, RawRetention>>,
+) -> Result<BTreeMap<Collection, Retention>, String> {
+    let Some(raw) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    if version == 1 {
+        return Err("customer policy: retention needs version 2".into());
+    }
+    let mut out = BTreeMap::new();
+    for (name, r) in raw {
+        let collection = Collection::parse(name)
+            .ok_or_else(|| format!("customer policy retention: unknown collection {name:?}"))?;
+        if r.production_days == Some(0) || r.kiosk_days == Some(0) {
+            return Err(format!(
+                "customer policy retention: {name}: a period of 0 days keeps nothing; leave it out"
+            ));
+        }
+        if r.production_days.is_none() && r.kiosk_days.is_none() {
+            return Err(format!(
+                "customer policy retention: {name} names no period; remove it instead"
+            ));
+        }
+        out.insert(
+            collection,
+            Retention {
+                production_days: r.production_days,
+                kiosk_days: r.kiosk_days,
+            },
+        );
     }
     Ok(out)
 }
@@ -658,6 +779,49 @@ mod tests {
                 "{json} must be refused"
             );
         }
+    }
+
+    /// `retention` reads per collection and mode; a mode without a period has
+    /// none; every mistake is refused; `PAPERLESS_MODE` reads production by
+    /// default and refuses anything but production or kiosk.
+    /// Disable: answer the production period for kiosk in `retention_days`, or
+    /// accept a 0-day period.
+    #[test]
+    fn retention_is_read_per_collection_and_mode() {
+        let grants = r#""grants": [{"org":"o","role_key":"r","collection":"docs","access":"read","customers":"*"}]"#;
+        let p = CustomerPolicy::from_json(&format!(
+            r#"{{"version": 2, "retention": {{"contract": {{"production_days": 3650, "kiosk_days": 30}}, "docs": {{"production_days": 365}}}}, {grants}}}"#
+        ))
+        .expect("parse");
+        assert_eq!(
+            p.retention_days(Collection::Contract, Mode::Production),
+            Some(3650)
+        );
+        assert_eq!(
+            p.retention_days(Collection::Contract, Mode::Kiosk),
+            Some(30)
+        );
+        assert_eq!(p.retention_days(Collection::Docs, Mode::Kiosk), None);
+        assert_eq!(p.retention_days(Collection::Wiki, Mode::Production), None);
+        for bad in [
+            r#""retention": {"contract": {"production_days": 0}}"#,
+            r#""retention": {"contract": {}}"#,
+            r#""retention": {"secret": {"production_days": 1}}"#,
+            r#""retention": {"contract": {"production_years": 10}}"#,
+        ] {
+            let json = format!(r#"{{"version": 2, {bad}, {grants}}}"#);
+            assert!(
+                CustomerPolicy::from_json(&json).is_err(),
+                "{json} must be refused"
+            );
+        }
+        assert!(CustomerPolicy::from_json(
+            r#"{"version": 1, "retention": {"archive": {"production_days": 1}}, "grants": [{"org":"o","role_key":"r","customers":"*"}]}"#
+        )
+        .is_err());
+        assert_eq!(Mode::from_var(None), Ok(Mode::Production));
+        assert_eq!(Mode::from_var(Some(" kiosk ")), Ok(Mode::Kiosk));
+        assert!(Mode::from_var(Some("test")).is_err());
     }
 
     const POLICY_REQUIRES: &str = r#"{"version": 2, "grants": [

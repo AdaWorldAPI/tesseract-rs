@@ -19,10 +19,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
     AssignmentRow, ColdChoiceRow, Collection, CollectionRow, CustomFieldRow, DefinitionRow,
-    DetailsRow, DocumentPathRow, FieldType, FieldValueRow, HistoryAction, HistoryRow,
-    ImportRejections, MetaKind, MetaSnapshot, NoteRow, PlacementRow, ReviewRow, SavedViewRow,
-    ShareFileVersion, ShareLinkRow, Source, StoragePathRow, Tier, TrashRow, WikiPlaceRow,
-    WorkflowAction, WorkflowRow,
+    DeletionDecisionRow, DetailsRow, DocumentPathRow, FieldType, FieldValueRow, HistoryAction,
+    HistoryRow, ImportRejections, MetaKind, MetaSnapshot, NoteRow, PlacementRow, ReviewRow,
+    SavedViewRow, ShareFileVersion, ShareLinkRow, Source, StoragePathRow, Tier, TrashRow,
+    WikiPlaceRow, WorkflowAction, WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -272,6 +272,24 @@ pub struct SnapshotFile {
     /// before cold choices existed, which then restores with none.
     #[serde(default)]
     cold_choices: Vec<ColdChoiceJson>,
+    /// Every recorded deletion decision, its document live or gone. Absent in
+    /// a snapshot written before decisions existed, which then restores with
+    /// none.
+    #[serde(default)]
+    deletion_decisions: Vec<DeletionDecisionJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DeletionDecisionJson {
+    content_sha256_hex: String,
+    kind: String,
+    collection: String,
+    customer: Option<String>,
+    filename: Option<String>,
+    actor: String,
+    roles: String,
+    reason: String,
+    decided_at_unix_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -630,6 +648,21 @@ impl SnapshotFile {
                     chosen_at_unix_ms: r.chosen_at_unix_ms,
                 })
                 .collect(),
+            deletion_decisions: s
+                .deletion_decisions
+                .iter()
+                .map(|r| DeletionDecisionJson {
+                    content_sha256_hex: r.content_sha256_hex.clone(),
+                    kind: r.kind.clone(),
+                    collection: r.collection.clone(),
+                    customer: r.customer.clone(),
+                    filename: r.filename.clone(),
+                    actor: r.actor.clone(),
+                    roles: r.roles.clone(),
+                    reason: r.reason.clone(),
+                    decided_at_unix_ms: r.decided_at_unix_ms,
+                })
+                .collect(),
         }
     }
 
@@ -887,6 +920,23 @@ impl SnapshotFile {
                         chosen_by: c.chosen_by.clone(),
                         chosen_at_unix_ms: c.chosen_at_unix_ms,
                     })
+                })
+                .collect(),
+            // Every decision is kept as it was, an unknown kind included: it
+            // allows nothing, but it is still a record.
+            deletion_decisions: self
+                .deletion_decisions
+                .iter()
+                .map(|d| DeletionDecisionRow {
+                    content_sha256_hex: d.content_sha256_hex.clone(),
+                    kind: d.kind.clone(),
+                    collection: d.collection.clone(),
+                    customer: d.customer.clone(),
+                    filename: d.filename.clone(),
+                    actor: d.actor.clone(),
+                    roles: d.roles.clone(),
+                    reason: d.reason.clone(),
+                    decided_at_unix_ms: d.decided_at_unix_ms,
                 })
                 .collect(),
         })
@@ -2614,6 +2664,44 @@ mod tests {
         old.as_object_mut().expect("object").remove("placements");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").placements.is_empty());
+    }
+
+    /// Deletion decisions round-trip through the snapshot JSON; a snapshot
+    /// written before them loads with none.
+    /// Disable: drop `deletion_decisions` from `from_snapshot` or
+    /// `to_snapshot`, or the `serde(default)`.
+    #[test]
+    fn deletion_decisions_survive_the_snapshot_json() {
+        let snapshot = MetaSnapshot {
+            deletion_decisions: vec![DeletionDecisionRow {
+                content_sha256_hex: "h1".into(),
+                kind: "early_deletion".into(),
+                collection: "contract".into(),
+                customer: Some("K01".into()),
+                filename: Some("c.pdf".into()),
+                actor: "oidc:sm".into(),
+                roles: "o1:sm.k01".into(),
+                reason: "ended".into(),
+                decided_at_unix_ms: 9,
+            }],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").deletion_decisions,
+            snapshot.deletion_decisions
+        );
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut()
+            .expect("object")
+            .remove("deletion_decisions");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old
+            .to_snapshot()
+            .expect("snapshot")
+            .deletion_decisions
+            .is_empty());
     }
 
     /// Cold choices round-trip through the snapshot JSON; a snapshot written

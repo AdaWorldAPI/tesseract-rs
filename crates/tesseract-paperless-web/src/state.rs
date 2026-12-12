@@ -93,6 +93,9 @@ pub struct AppState {
     /// Days a document stays in the trash before it is deleted for good
     /// (`PAPERLESS_EMPTY_TRASH_DELAY`); `0` keeps it until deleted by hand.
     pub empty_trash_days: u32,
+    /// Production or kiosk (`PAPERLESS_MODE`): which retention period of the
+    /// policy applies. Set by `main` after [`Self::load`].
+    pub mode: crate::customers::Mode,
 }
 
 /// Where the AUTO model stands.
@@ -350,6 +353,7 @@ impl AppState {
             auto: std::sync::RwLock::new(AutoSlot::Pending),
             policy: None,
             empty_trash_days: crate::routes::DEFAULT_EMPTY_TRASH_DAYS,
+            mode: crate::customers::Mode::Production,
         })
     }
 
