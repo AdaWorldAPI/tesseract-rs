@@ -48,6 +48,23 @@
 //! one a contract, a doc or a wiki page. Docs and wiki pages have no customer,
 //! so only a `"*"` grant reaches them, as for an unfiled archive document.
 //!
+//! # Customer keys: `customer-*` (POC)
+//!
+//! A version 2 grant may name a role key that ends in `*`, such as `customer-*`.
+//! It then matches every role key the caller holds that starts with the part
+//! before the `*` (`customer-k01`), and reaches the customer the rest names
+//! (`K01`, upper case). Its `customers` bounds which codes a key may name (`"*"`:
+//! any), and `requires` works as for any grant:
+//!
+//! ```json
+//! {"org": "o1", "role_key": "customer-*", "requires": "report-servicemanager",
+//!  "collection": "contract", "access": "write", "customers": "*"}
+//! ```
+//!
+//! So a service manager whom report-rs's role panel gave `customer-k01` reaches
+//! K01's contracts, with no grant per customer. A wildcard grant never reaches
+//! every customer at once, and never documents without a customer.
+//!
 //! # Cold stores
 //!
 //! A version 2 policy may also name, per collection, the cold stores its
@@ -130,6 +147,9 @@ struct Grant {
     write: bool,
     /// A second role key the caller must also hold in `org`, if any.
     requires: Option<String>,
+    /// For a `<prefix>*` role key: the prefix. The grant then matches every key
+    /// starting with it and reaches the customer the rest of that key names.
+    wildcard: Option<String>,
     customers: Customers,
 }
 
@@ -286,6 +306,25 @@ impl CustomerPolicy {
                 }
             };
             let (collection, write) = grant_collection(raw.version, i, &g.collection, &g.access)?;
+            let wildcard = match role_key.strip_suffix('*') {
+                None if role_key.contains('*') => {
+                    return Err(format!(
+                        "customer policy grant {i}: a * may only end the role key"
+                    ))
+                }
+                None => None,
+                Some(_) if raw.version == 1 => {
+                    return Err(format!(
+                        "customer policy grant {i}: a role key ending in * needs version 2"
+                    ))
+                }
+                Some(prefix) if prefix.is_empty() || prefix.contains('*') => {
+                    return Err(format!(
+                        "customer policy grant {i}: a role key ending in * names a prefix before it"
+                    ))
+                }
+                Some(prefix) => Some(prefix.to_string()),
+            };
             let requires = match g.requires.as_deref().map(str::trim) {
                 None => None,
                 Some(_) if raw.version == 1 => {
@@ -311,6 +350,7 @@ impl CustomerPolicy {
                 collection,
                 write,
                 requires,
+                wildcard,
                 customers,
             });
         }
@@ -384,7 +424,28 @@ impl CustomerPolicy {
                 continue;
             }
             let holds = |key: &str| grants.iter().any(|(o, r)| *o == g.org && r == key);
-            if !holds(&g.role_key) || g.requires.as_deref().is_some_and(|req| !holds(req)) {
+            if g.requires.as_deref().is_some_and(|req| !holds(req)) {
+                continue;
+            }
+            if let Some(prefix) = &g.wildcard {
+                // Every held key with the prefix names one customer; the grant's own
+                // customers bound which. Never `Scope::All`.
+                for (o, r) in grants {
+                    let Some(rest) = r.strip_prefix(prefix.as_str()).filter(|_| *o == g.org) else {
+                        continue;
+                    };
+                    let code = rest.to_ascii_uppercase();
+                    let bounded = match &g.customers {
+                        Customers::All => true,
+                        Customers::List(codes) => codes.contains(&code),
+                    };
+                    if bounded && valid_customer_code(&code) {
+                        set.insert(code);
+                    }
+                }
+                continue;
+            }
+            if !holds(&g.role_key) {
                 continue;
             }
             match &g.customers {
@@ -822,6 +883,89 @@ mod tests {
         assert_eq!(Mode::from_var(None), Ok(Mode::Production));
         assert_eq!(Mode::from_var(Some(" kiosk ")), Ok(Mode::Kiosk));
         assert!(Mode::from_var(Some("test")).is_err());
+    }
+
+    /// A `customer-*` grant reaches the customer each held `customer-<code>` key
+    /// names, only with the required role, only in the grant's organization, only
+    /// within the grant's own customers, never every customer; a malformed
+    /// wildcard is refused.
+    /// Disable: skip the `requires` check for a wildcard grant, ignore the bound,
+    /// or match keys of another organization.
+    #[test]
+    fn a_customer_wildcard_reaches_the_customer_each_key_names() {
+        let p = CustomerPolicy::from_json(
+            r#"{"version": 2, "grants": [
+                {"org": "o1", "role_key": "customer-*", "requires": "report-servicemanager", "collection": "contract", "access": "write", "customers": "*"},
+                {"org": "o1", "role_key": "kunde-*", "collection": "docs", "access": "read", "customers": ["K01"]}
+            ]}"#,
+        )
+        .expect("parse");
+        let scope = |held: &[(&str, &str)], c: Collection, need: Need| {
+            let grants: Vec<(String, String)> = held
+                .iter()
+                .map(|(o, r)| ((*o).to_string(), (*r).to_string()))
+                .collect();
+            p.scope_in(&grants, c, need)
+        };
+        let sm = ("o1", "report-servicemanager");
+        assert_eq!(
+            scope(
+                &[sm, ("o1", "customer-k01")],
+                Collection::Contract,
+                Need::Write
+            ),
+            codes(&["K01"])
+        );
+        assert_eq!(
+            scope(
+                &[sm, ("o1", "customer-k01"), ("o1", "customer-k02")],
+                Collection::Contract,
+                Need::Read
+            ),
+            codes(&["K01", "K02"])
+        );
+        assert_eq!(
+            scope(&[("o1", "customer-k01")], Collection::Contract, Need::Read),
+            codes(&[]),
+            "the key alone, without the role, reaches nothing"
+        );
+        assert_eq!(
+            scope(
+                &[sm, ("o2", "customer-k01")],
+                Collection::Contract,
+                Need::Read
+            ),
+            codes(&[]),
+            "a customer key held in another organization"
+        );
+        assert_eq!(
+            scope(
+                &[sm, ("o1", "customer-x y"), ("o1", "customer-")],
+                Collection::Contract,
+                Need::Read
+            ),
+            codes(&[]),
+            "a key naming no valid customer"
+        );
+        assert_eq!(
+            scope(
+                &[("o1", "kunde-k01"), ("o1", "kunde-k02")],
+                Collection::Docs,
+                Need::Read
+            ),
+            codes(&["K01"]),
+            "the grant's own customers bound the keys"
+        );
+        for bad in [
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"*","collection":"docs","access":"read","customers":"*"}]}"#,
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"a*b","collection":"docs","access":"read","customers":"*"}]}"#,
+            r#"{"version": 1, "grants": [{"org":"o","role_key":"customer-*","customers":"*"}]}"#,
+        ] {
+            assert!(
+                CustomerPolicy::from_json(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
     }
 
     const POLICY_REQUIRES: &str = r#"{"version": 2, "grants": [
