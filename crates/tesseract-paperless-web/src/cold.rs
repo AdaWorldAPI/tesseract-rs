@@ -14,9 +14,12 @@
 //!
 //! # The Graph copy
 //!
-//! [`graph_pass`] copies the originals of the configured collections to the
-//! Graph drive and records each placement once the upload was confirmed (bytes
-//! before address). It never deletes from the drive: a copy that persists there
+//! [`graph_pass`] copies the originals of the collections whose chosen cold
+//! store is this drive to the Graph drive and records each placement once the
+//! upload was confirmed (bytes before address). The choice is an operator's or
+//! admin's, among the stores the customer policy allows the collection
+//! (`api_collections::choose_cold`, O-2); a choice the policy no longer allows
+//! is not followed. It never deletes from the drive: a copy that persists there
 //! is what lets the archive free its own space (Speicherplatz freigeben, as in
 //! `OneDrive`, O-4): drop its local original and read it back from the drive,
 //! through [`original_bytes`], when the document is opened.
@@ -45,8 +48,30 @@ pub struct GraphPassReport {
     pub failed: usize,
 }
 
-/// Copy the originals of the configured collections that have no placement on
-/// the Graph drive yet. A failure is counted and retried by the next pass.
+/// The collections whose chosen cold store is `tier` and still allowed by the
+/// policy. Without a policy no collection has a cold store.
+///
+/// # Errors
+/// A metadata read failure.
+pub async fn collections_for(state: &AppState, tier: Tier) -> Result<Vec<Collection>, String> {
+    let Some(policy) = &state.policy else {
+        return Ok(Vec::new());
+    };
+    let choices = state
+        .store
+        .meta()
+        .cold_choices()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(choices
+        .values()
+        .filter(|c| c.tier == tier && policy.cold_stores(c.collection).contains(&tier))
+        .map(|c| c.collection)
+        .collect())
+}
+
+/// Copy the originals of the collections whose chosen cold store is the Graph
+/// drive ([`collections_for`]) that have no placement there yet. A failure is counted and retried by the next pass.
 ///
 /// # Errors
 /// A metadata read failure before any copy.
@@ -55,7 +80,8 @@ pub async fn graph_pass(state: &AppState) -> Result<GraphPassReport, String> {
     let Some(g) = &state.cold_graph else {
         return Ok(report);
     };
-    if g.cfg.collections.is_empty() {
+    let chosen = collections_for(state, g.cfg.tier).await?;
+    if chosen.is_empty() {
         return Ok(report);
     }
     let meta = state.store.meta();
@@ -67,7 +93,7 @@ pub async fn graph_pass(state: &AppState) -> Result<GraphPassReport, String> {
             .get(&hash)
             .copied()
             .unwrap_or(Collection::Archive);
-        if !g.cfg.collections.contains(&c) || trashed.contains_key(&hash) {
+        if !chosen.contains(&c) || trashed.contains_key(&hash) {
             continue;
         }
         let placed = meta

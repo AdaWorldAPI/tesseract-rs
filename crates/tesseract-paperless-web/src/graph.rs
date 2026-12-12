@@ -18,7 +18,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tesseract_paperless::archive_meta::{Collection, Tier};
+use tesseract_paperless::archive_meta::Tier;
 
 use crate::s3::{ObjectError, ObjectStore};
 
@@ -46,10 +46,10 @@ pub struct GraphConfig {
     pub drive_id: String,
     /// The folder under the drive's root the originals go to.
     pub folder: String,
-    /// What kind of drive it is, as placements record it.
+    /// What kind of drive it is, as placements record it. Which collections
+    /// are copied here is chosen per collection within the customer policy
+    /// (`crate::cold::collections_for`), not configured.
     pub tier: Tier,
-    /// The collections whose originals are copied here.
-    pub collections: Vec<Collection>,
 }
 
 impl std::fmt::Debug for GraphConfig {
@@ -61,7 +61,6 @@ impl std::fmt::Debug for GraphConfig {
             .field("drive_id", &self.drive_id)
             .field("folder", &self.folder)
             .field("tier", &self.tier)
-            .field("collections", &self.collections)
             .finish()
     }
 }
@@ -96,7 +95,7 @@ fn clean(v: String) -> Option<String> {
 
 impl GraphConfig {
     #[cfg(test)]
-    pub fn for_tests(tier: Tier, collections: Vec<Collection>) -> Self {
+    pub fn for_tests(tier: Tier) -> Self {
         GraphConfig {
             tenant_id: "tenant".into(),
             client_id: "client".into(),
@@ -104,7 +103,6 @@ impl GraphConfig {
             drive_id: "b!drive".into(),
             folder: "paperless/originals".into(),
             tier,
-            collections,
         }
     }
 
@@ -164,19 +162,16 @@ impl GraphConfig {
                     .into(),
             );
         }
-        let mut collections = Vec::new();
-        for name in get("PAPERLESS_GRAPH_COLLECTIONS")
-            .and_then(clean)
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let c = Collection::parse(name)
-                .ok_or_else(|| format!("Graph tier: unknown collection {name:?}"))?;
-            if !collections.contains(&c) {
-                collections.push(c);
-            }
+        // The variable chose the copied collections before the choice moved to
+        // the policy and the operators; a deployment still setting it is told
+        // so rather than silently copying nothing.
+        if get("PAPERLESS_GRAPH_COLLECTIONS").and_then(clean).is_some() {
+            return Err(
+                "Graph tier: PAPERLESS_GRAPH_COLLECTIONS is gone; name the cold stores \
+                 per collection in the customer policy's cold_stores and choose one per \
+                 collection (POST /api/v1/collections/:collection/cold)"
+                    .into(),
+            );
         }
         Ok(Some(GraphConfig {
             tenant_id,
@@ -185,7 +180,6 @@ impl GraphConfig {
             drive_id,
             folder,
             tier,
-            collections,
         }))
     }
 
@@ -596,7 +590,7 @@ mod tests {
             }
         }
         GraphStore::new(
-            GraphConfig::for_tests(Tier::SharePoint, vec![Collection::Contract]),
+            GraphConfig::for_tests(Tier::SharePoint),
             Box::new(Shared(fake.clone())),
         )
     }
@@ -605,8 +599,8 @@ mod tests {
         "https://graph.microsoft.com/v1.0/drives/b!drive/root:/paperless/originals/abc";
 
     /// All four required variables turn it on, none leaves it off, some is an
-    /// error; the secret never shows in `Debug`; tier, folder and collections
-    /// are read and checked.
+    /// error; the secret never shows in `Debug`; tier and folder are read and
+    /// checked; the retired collections variable is refused, not ignored.
     /// Disable: treat a partial set as off.
     #[test]
     fn the_configuration_is_all_or_nothing_and_checked() {
@@ -628,19 +622,14 @@ mod tests {
             ("PAPERLESS_GRAPH_CLIENT_SECRET", "s3cr3t-value"),
             ("PAPERLESS_GRAPH_DRIVE_ID", "b!AbC_d-1"),
             ("PAPERLESS_GRAPH_TIER", "onedrive"),
-            ("PAPERLESS_GRAPH_COLLECTIONS", "contract, docs"),
         ];
         let cfg = GraphConfig::from_vars(vars(&all)).expect("ok").expect("on");
         assert_eq!(cfg.tier, Tier::OneDrive);
-        assert_eq!(
-            cfg.collections,
-            vec![Collection::Contract, Collection::Docs]
-        );
         assert_eq!(cfg.folder, "paperless/originals");
         assert!(!format!("{cfg:?}").contains("s3cr3t-value"));
         for (k, bad) in [
             ("PAPERLESS_GRAPH_TIER", "dropbox"),
-            ("PAPERLESS_GRAPH_COLLECTIONS", "contracts"),
+            ("PAPERLESS_GRAPH_COLLECTIONS", "contract"),
             ("PAPERLESS_GRAPH_FOLDER", "a/../b"),
             ("PAPERLESS_GRAPH_DRIVE_ID", "b!/x"),
         ] {

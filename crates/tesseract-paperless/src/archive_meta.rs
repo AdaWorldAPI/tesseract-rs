@@ -140,6 +140,8 @@ mod collections;
 pub use collections::{Collection, CollectionRow, Supersede, COLLECTIONS_TABLE};
 mod placements;
 pub use placements::{PlacementRow, Tier, PLACEMENTS_TABLE};
+mod cold_choices;
+pub use cold_choices::{ColdChoiceRow, COLD_CHOICES_TABLE};
 mod wiki_places;
 pub use wiki_places::{
     normalize_wiki_path, WikiPlaceRow, MAX_WIKI_DEPTH, MAX_WIKI_SEGMENT_CHARS, WIKI_PLACES_TABLE,
@@ -509,6 +511,10 @@ pub struct MetaSnapshot {
     /// Every placement of an original in a cold store, sorted. A snapshot
     /// taken before placements existed has none.
     pub placements: Vec<PlacementRow>,
+    /// Every collection's chosen cold store, sorted. A snapshot taken before
+    /// cold choices existed has none. Restored only by a full restore, with
+    /// the saved views: a choice belongs to no document.
+    pub cold_choices: Vec<ColdChoiceRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -1123,6 +1129,7 @@ pub struct MetaStore {
     workflows: Table,
     wiki_places: Table,
     placements: Table,
+    cold_choices: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -1176,6 +1183,8 @@ impl MetaStore {
             open_or_create(db, WIKI_PLACES_TABLE, wiki_places::wiki_places_schema()).await?;
         let placements =
             open_or_create(db, PLACEMENTS_TABLE, placements::placements_schema()).await?;
+        let cold_choices =
+            open_or_create(db, COLD_CHOICES_TABLE, cold_choices::cold_choices_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -1195,6 +1204,7 @@ impl MetaStore {
             workflows,
             wiki_places,
             placements,
+            cold_choices,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -2513,6 +2523,7 @@ impl MetaStore {
         let field_values = self.all_field_values().await?;
         let wiki_places = self.all_wiki_places().await?;
         let placements = self.all_placements().await?;
+        let cold_choices = self.all_cold_choices().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
@@ -2533,6 +2544,7 @@ impl MetaStore {
             deleted_workflow_ids,
             wiki_places,
             placements,
+            cold_choices,
         })
     }
 
@@ -2680,6 +2692,8 @@ impl MetaStore {
             self.import_saved_views_locked(&snapshot.saved_views)
                 .await?;
             self.import_workflows_locked(&snapshot.workflows, &snapshot.deleted_workflow_ids)
+                .await?;
+            self.import_cold_choices_locked(&snapshot.cold_choices)
                 .await?;
         }
         self.import_history_locked(&snapshot.history, live_hashes)
