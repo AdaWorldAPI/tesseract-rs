@@ -380,26 +380,20 @@ pub(crate) async fn original(
     let Ok(Some(row)) = visible.await else {
         return not_found();
     };
-    let st = state.clone();
-    let read = tokio::task::spawn_blocking(move || {
-        let _held = held;
-        st.blobs.get(&key)
-    })
-    .await;
+    // Local first, else a cold placement, checked against the hash
+    // (`cold.rs`); still under the hash lock.
+    let read = crate::cold::original_bytes(&state, &key).await;
+    drop(held);
     match read {
-        Ok(Ok(Some(bytes))) => crate::routes::original_response(&row, bytes, &hash),
-        Ok(Ok(None)) => error(
+        Ok(Some(bytes)) => crate::routes::original_response(&row, bytes, &hash),
+        Ok(None) => error(
             StatusCode::NOT_FOUND,
             "the original of this document is not available",
         ),
-        Ok(Err(e)) => {
+        Err(e) => {
             eprintln!("api_collections: original read failed: {e}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "original read failed")
         }
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "original read task failed",
-        ),
     }
 }
 

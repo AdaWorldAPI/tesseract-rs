@@ -10,6 +10,7 @@ mod api_collections;
 mod api_wiki;
 mod auth;
 mod branding;
+mod cold;
 mod customers;
 mod decode;
 mod desktop;
