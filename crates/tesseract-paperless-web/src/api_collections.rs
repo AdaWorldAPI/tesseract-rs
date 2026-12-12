@@ -62,7 +62,7 @@ struct ErrorJson<'a> {
     error: &'a str,
 }
 
-fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
+pub(crate) fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
     match serde_json::to_vec(body) {
         Ok(bytes) => (
             status,
@@ -77,15 +77,15 @@ fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
     }
 }
 
-fn error(status: StatusCode, msg: &str) -> Response {
+pub(crate) fn error(status: StatusCode, msg: &str) -> Response {
     json(status, &ErrorJson { error: msg })
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, "no document with this hash")
 }
 
-fn read_failed(e: &StoreError) -> Response {
+pub(crate) fn read_failed(e: &StoreError) -> Response {
     eprintln!("api_collections: archive read failed: {e}");
     error(StatusCode::INTERNAL_SERVER_ERROR, "archive read failed")
 }
@@ -104,7 +104,7 @@ fn collection_of_path(name: &str) -> Result<Collection, Response> {
 
 /// The caller's scope in `collection` for `need`. Without a policy there is
 /// no separation to enforce, so the API refuses (403), as `api.rs` does.
-fn scope(
+pub(crate) fn scope(
     state: &AppState,
     caller: Option<&Extension<Caller>>,
     collection: Collection,
@@ -129,7 +129,7 @@ fn takes_customer(collection: Collection) -> bool {
 }
 
 #[derive(Serialize)]
-struct DocumentJson {
+pub(crate) struct DocumentJson {
     hash: String,
     collection: &'static str,
     customer: Option<String>,
@@ -142,7 +142,7 @@ struct DocumentJson {
 }
 
 impl DocumentJson {
-    fn new(row: DocumentRow, collection: Collection, customer: Option<String>) -> Self {
+    pub(crate) fn new(row: DocumentRow, collection: Collection, customer: Option<String>) -> Self {
         Self {
             original: format!(
                 "/api/v1/collections/{}/documents/{}/original",
@@ -415,7 +415,9 @@ struct UploadJson {
 }
 
 /// `POST /api/v1/collections/:collection/documents` (multipart: `file`, and
-/// `customer` for a contract, optional `ocr_lang` `deu`/`eng`): file a document.
+/// `customer` for a contract, optional `ocr_lang` `deu`/`eng`, optional `path`
+/// to place the document in the wiki, which needs `write` on `wiki`): file a
+/// document.
 /// Recognition runs before the answer, so a large PDF takes its time.
 pub(crate) async fn upload(
     State(state): State<Arc<AppState>>,
@@ -434,6 +436,7 @@ pub(crate) async fn upload(
     let mut file: Option<(Vec<u8>, Option<String>)> = None;
     let mut customer: Option<String> = None;
     let mut lang = OcrLang::default();
+    let mut wiki_path: Option<String> = None;
     loop {
         match multipart.next_field().await {
             Ok(Some(field)) => match field.name().unwrap_or_default() {
@@ -459,6 +462,16 @@ pub(crate) async fn upload(
                     };
                     lang = l;
                 }
+                "path" => {
+                    let raw = field.text().await.unwrap_or_default();
+                    if !raw.trim().is_empty() {
+                        let Some(p) = tesseract_paperless::archive_meta::normalize_wiki_path(&raw)
+                        else {
+                            return error(StatusCode::BAD_REQUEST, "not a wiki path");
+                        };
+                        wiki_path = Some(p);
+                    }
+                }
                 _ => {}
             },
             Ok(None) => break,
@@ -468,6 +481,14 @@ pub(crate) async fn upload(
     let Some((bytes, filename)) = file else {
         return error(StatusCode::BAD_REQUEST, "a file is required");
     };
+    // Checked before anything is stored, so a refused placement files nothing.
+    if wiki_path.is_some() {
+        match crate::api_wiki::may_place(&state, caller.as_ref()) {
+            Ok(true) => {}
+            Ok(false) => return error(StatusCode::FORBIDDEN, "you may not edit the wiki"),
+            Err(r) => return r,
+        }
+    }
     match (takes_customer(collection), customer.as_deref()) {
         (true, None) => {
             return error(StatusCode::BAD_REQUEST, "a contract needs its customer");
@@ -529,6 +550,23 @@ pub(crate) async fn upload(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "upload failed");
         }
     };
+    if let Some(path) = wiki_path.as_deref() {
+        let placed = state
+            .store
+            .meta()
+            .set_wiki_place(&hash, Some(path), crate::ingest::now_unix_ms())
+            .await;
+        if let Err(e) = placed {
+            // The document is filed; only its place is missing, and the
+            // answer says so rather than reporting the upload as failed.
+            eprintln!("api_collections: wiki place failed: {e}");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the file was stored but could not be placed in the wiki",
+            );
+        }
+        state.replicate_metadata();
+    }
     json(
         StatusCode::OK,
         &UploadJson {
@@ -766,6 +804,11 @@ pub(crate) async fn save_version(
         .await
     {
         Ok(Supersede::Done) => {
+            // The new version stands where its base stood in the wiki. On a
+            // failure the save stands and the version is only unplaced.
+            if let Err(e) = state.store.meta().carry_wiki_place(&base, &new_hash).await {
+                eprintln!("api_collections: wiki place not carried: {e}");
+            }
             state.replicate_metadata();
             json(
                 StatusCode::OK,
