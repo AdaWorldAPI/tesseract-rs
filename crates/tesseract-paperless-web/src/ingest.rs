@@ -342,7 +342,10 @@ pub async fn ingest_into(
     .map_err(|e| IngestError::Task(e.to_string()))??;
 
     let (mean_confidence, low_confidence) = quality_from_doc_json(&doc_json);
-    let mime = word.map_or(mime, WordKind::mime);
+    let mime: &str = match word {
+        Some(kind) => kind.mime(),
+        None => mime,
+    };
     let mut ir: DocIr = ogar_from_docv1::from_doc_v1(&doc_json, *hash.as_bytes(), mime)
         .map_err(IngestError::Convert)?;
     if word.is_some() {
@@ -1352,7 +1355,9 @@ pub(crate) mod tests {
 
         let empty = read_word(WordKind::Docx, &docx_of("")).expect("empty");
         let v: Value = serde_json::from_str(&empty.doc_json).expect("json");
-        assert!(v["pages"][0]["regions"].as_array().is_none_or(Vec::is_empty));
+        assert!(v["pages"][0]["regions"]
+            .as_array()
+            .is_none_or(Vec::is_empty));
 
         let broken = b"PK\x03\x04 word/document.xml but not a package";
         assert!(matches!(
