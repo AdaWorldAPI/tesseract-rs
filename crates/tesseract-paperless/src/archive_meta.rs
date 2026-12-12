@@ -138,6 +138,10 @@ pub use fields::{
 };
 mod collections;
 pub use collections::{Collection, CollectionRow, Supersede, COLLECTIONS_TABLE};
+mod wiki_places;
+pub use wiki_places::{
+    normalize_wiki_path, WikiPlaceRow, MAX_WIKI_DEPTH, MAX_WIKI_SEGMENT_CHARS, WIKI_PLACES_TABLE,
+};
 mod history;
 pub use history::{
     HistoryAction, HistoryEvent, HistoryRow, HISTORY_TABLE, MAX_HISTORY_DETAIL_CHARS,
@@ -497,6 +501,9 @@ pub struct MetaSnapshot {
     /// The ids of deleted workflows, ascending. They are never given to a
     /// new workflow, and a restore keeps them reserved.
     pub deleted_workflow_ids: Vec<u32>,
+    /// Every placed document's wiki place, sorted by hash. A snapshot taken
+    /// before wiki places existed has none.
+    pub wiki_places: Vec<WikiPlaceRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -1109,6 +1116,7 @@ pub struct MetaStore {
     history: Table,
     share_links: Table,
     workflows: Table,
+    wiki_places: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -1158,6 +1166,8 @@ impl MetaStore {
         let share_links =
             open_or_create(db, SHARE_LINKS_TABLE, share_links::share_links_schema()).await?;
         let workflows = open_or_create(db, WORKFLOWS_TABLE, workflows::workflows_schema()).await?;
+        let wiki_places =
+            open_or_create(db, WIKI_PLACES_TABLE, wiki_places::wiki_places_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -1175,6 +1185,7 @@ impl MetaStore {
             history,
             share_links,
             workflows,
+            wiki_places,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -2311,6 +2322,7 @@ impl MetaStore {
         self.reviews.delete(&predicate).await?;
         self.customers.delete(&predicate).await?;
         self.collections.delete(&predicate).await?;
+        self.wiki_places.delete(&predicate).await?;
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
         self.trash.delete(&predicate).await?;
@@ -2427,6 +2439,15 @@ impl MetaStore {
             .filter(|h| !live_hashes.contains(*h))
             .collect();
         self.drop_collections_locked(&dead_collections).await?;
+        // Wiki places of documents that are gone, uncounted: a re-upload of
+        // the same bytes starts outside the wiki.
+        let place_rows = self.all_wiki_places().await?;
+        let dead_places: HashSet<&str> = place_rows
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        self.drop_wiki_places_locked(&dead_places).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
@@ -2464,6 +2485,7 @@ impl MetaStore {
         let document_paths = self.all_document_paths().await?;
         let custom_fields = self.custom_fields().await?;
         let field_values = self.all_field_values().await?;
+        let wiki_places = self.all_wiki_places().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
@@ -2482,6 +2504,7 @@ impl MetaStore {
             share_links,
             workflows,
             deleted_workflow_ids,
+            wiki_places,
         })
     }
 
@@ -2616,6 +2639,8 @@ impl MetaStore {
             upsert(&self.customers, &[col::HASH], batch, customers_schema()).await?;
         }
         self.import_collections_locked(&snapshot.collections, live_hashes)
+            .await?;
+        self.import_wiki_places_locked(&snapshot.wiki_places, live_hashes)
             .await?;
         self.import_details_locked(&snapshot.details, live_hashes)
             .await?;

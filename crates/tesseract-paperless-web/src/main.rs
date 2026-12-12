@@ -7,6 +7,7 @@
 
 mod api;
 mod api_collections;
+mod api_wiki;
 mod auth;
 mod branding;
 mod customers;

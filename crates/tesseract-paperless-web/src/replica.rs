@@ -21,7 +21,7 @@ use tesseract_paperless::archive_meta::{
     AssignmentRow, Collection, CollectionRow, CustomFieldRow, DefinitionRow, DetailsRow,
     DocumentPathRow, FieldType, FieldValueRow, HistoryAction, HistoryRow, ImportRejections,
     MetaKind, MetaSnapshot, NoteRow, ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow,
-    Source, StoragePathRow, TrashRow, WorkflowAction, WorkflowRow,
+    Source, StoragePathRow, TrashRow, WikiPlaceRow, WorkflowAction, WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -259,6 +259,10 @@ pub struct SnapshotFile {
     /// written before they were kept, which then restores with none.
     #[serde(default)]
     deleted_workflow_ids: Vec<u32>,
+    /// Each placed document's wiki place. Absent in a snapshot written before
+    /// wiki places existed, which then restores with none.
+    #[serde(default)]
+    wiki_places: Vec<WikiPlaceJson>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +376,13 @@ struct DetailsJson {
 struct CustomerJson {
     content_sha256_hex: String,
     customer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WikiPlaceJson {
+    content_sha256_hex: String,
+    path: String,
+    placed_at_unix_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,6 +576,15 @@ impl SnapshotFile {
                 })
                 .collect(),
             deleted_workflow_ids: s.deleted_workflow_ids.clone(),
+            wiki_places: s
+                .wiki_places
+                .iter()
+                .map(|r| WikiPlaceJson {
+                    content_sha256_hex: r.content_sha256_hex.clone(),
+                    path: r.path.clone(),
+                    placed_at_unix_ms: r.placed_at_unix_ms,
+                })
+                .collect(),
         }
     }
 
@@ -788,6 +808,17 @@ impl SnapshotFile {
                 })
                 .collect::<Result<_, ReplicaError>>()?,
             deleted_workflow_ids: self.deleted_workflow_ids.clone(),
+            // A place is not an access fact; a path the store would not write
+            // is skipped on import, so it is carried through as it is.
+            wiki_places: self
+                .wiki_places
+                .iter()
+                .map(|w| WikiPlaceRow {
+                    content_sha256_hex: w.content_sha256_hex.clone(),
+                    path: w.path.clone(),
+                    placed_at_unix_ms: w.placed_at_unix_ms,
+                })
+                .collect(),
         })
     }
 }
@@ -2380,6 +2411,32 @@ mod tests {
         old.as_object_mut().expect("object").remove("details");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").details.is_empty());
+    }
+
+    /// Wiki places round-trip through the snapshot JSON; a snapshot written
+    /// before them loads with none.
+    /// Disable: drop `wiki_places` from `from_snapshot` or `to_snapshot`, or
+    /// the `serde(default)`.
+    #[test]
+    fn wiki_places_survive_the_snapshot_json() {
+        let snapshot = MetaSnapshot {
+            wiki_places: vec![WikiPlaceRow {
+                content_sha256_hex: "h1".into(),
+                path: "Handbuch/Onboarding".into(),
+                placed_at_unix_ms: 7,
+            }],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").wiki_places,
+            snapshot.wiki_places
+        );
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("wiki_places");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old.to_snapshot().expect("snapshot").wiki_places.is_empty());
     }
 
     /// Collections travel through the S3 snapshot JSON; a snapshot written

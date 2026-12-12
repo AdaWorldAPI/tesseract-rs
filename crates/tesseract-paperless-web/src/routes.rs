@@ -249,6 +249,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/collections/:collection/documents/:hash/versions",
             get(crate::api_collections::versions).post(crate::api_collections::save_version),
         )
+        .route("/api/v1/wiki/tree", get(crate::api_wiki::tree))
+        .route("/api/v1/wiki/page", get(crate::api_wiki::page))
+        .route("/api/v1/wiki/place", post(crate::api_wiki::place))
         .route("/workflows", get(workflows_page).post(workflow_create))
         .route("/workflows/:id/enabled", post(workflow_enabled))
         .route("/workflows/:id/delete", post(workflow_delete))
@@ -13023,6 +13026,286 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
         assert_eq!(v["total"], 1, "{body}");
         assert_eq!(v["documents"][0]["hash"], hash.as_str());
+    }
+
+    // ---- wiki places ---------------------------------------------------------
+
+    /// `POLICY_V2` plus the wiki: readers read it, operators write it.
+    const POLICY_WIKI: &str = r#"{"version": 2, "grants": [
+        {"org": "o1", "role_key": "sm.k01", "collection": "contract", "access": "write", "customers": ["K01"]},
+        {"org": "o1", "role_key": "reader", "collection": "docs", "access": "read", "customers": "*"},
+        {"org": "o1", "role_key": "reader", "collection": "wiki", "access": "read", "customers": "*"},
+        {"org": "o1", "role_key": "operator", "collection": "wiki", "access": "write", "customers": "*"},
+        {"org": "o1", "role_key": "operator", "collection": "docs", "access": "write", "customers": "*"},
+        {"org": "o1", "role_key": "docs.editor", "collection": "docs", "access": "write", "customers": "*"}
+    ]}"#;
+
+    /// `req` as sent by a caller the gate admitted with these roles.
+    fn as_roles(mut req: Request<Body>, roles: &[&str]) -> Request<Body> {
+        req.extensions_mut().insert(Caller {
+            subject: "oidc:t".to_string(),
+            grants: roles
+                .iter()
+                .map(|r| ("o1".to_string(), (*r).to_string()))
+                .collect(),
+        });
+        req
+    }
+
+    fn place_req(hash: &str, path: Option<&str>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/wiki/place")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"hash": hash, "path": path}).to_string(),
+            ))
+            .expect("request")
+    }
+
+    async fn page_json(h: &Harness, path: &str, roles: &[&str]) -> (StatusCode, serde_json::Value) {
+        let uri = format!("/api/v1/wiki/page?path={}", path.replace(' ', "%20"));
+        let (status, _, body) = send(h, as_roles(get_req(&uri), roles)).await;
+        (
+            status,
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn hashes_of(v: &serde_json::Value) -> Vec<String> {
+        v["attachments"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|d| d["hash"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// T-R3 at the source: a wiki page shows only the attachments the caller
+    /// may read, each judged in its own collection. A K01 service manager sees
+    /// K01's contract; a plain reader sees no contract; nobody sees K02's.
+    /// The page is the wiki document placed first; a path that holds only
+    /// what the caller may not read is absent from the tree and answers 404.
+    /// Disable: skip the per-collection scope check in `visible_places`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wiki_page_shows_only_the_attachments_the_caller_may_read() {
+        let h = harness_with(Some(POLICY_WIKI)).await;
+        let page = seed_in(&h, b"onboarding page", Collection::Wiki, None).await;
+        let note = seed_in(&h, b"second wiki doc", Collection::Wiki, None).await;
+        let c01 = seed_in(&h, b"contract k01", Collection::Contract, Some("K01")).await;
+        let c02 = seed_in(&h, b"contract k02", Collection::Contract, Some("K02")).await;
+        let howto = seed_in(&h, b"how-to", Collection::Docs, None).await;
+        let only_k02 = seed_in(&h, b"contract k02 alone", Collection::Contract, Some("K02")).await;
+        let meta = h.state.store.meta();
+        for (i, hash) in [&page, &note, &c01, &c02, &howto].into_iter().enumerate() {
+            meta.set_wiki_place(hash, Some("Handbuch/Onboarding"), i as i64 + 1)
+                .await
+                .expect("place");
+        }
+        meta.set_wiki_place(&only_k02, Some("Kunden/K02"), 1)
+            .await
+            .expect("place");
+
+        let (status, v) = page_json(&h, "Handbuch/Onboarding", &["reader", "sm.k01"]).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["page"]["hash"],
+            page.as_str(),
+            "the first wiki doc is the page"
+        );
+        assert_eq!(
+            hashes_of(&v),
+            vec![note.clone(), c01.clone(), howto.clone()]
+        );
+
+        let (_, v) = page_json(&h, "Handbuch/Onboarding", &["reader"]).await;
+        assert_eq!(
+            hashes_of(&v),
+            vec![note.clone(), howto.clone()],
+            "no contract"
+        );
+        assert!(!v.to_string().contains(&c02));
+
+        let (status, _) = page_json(&h, "Kunden/K02", &["reader", "sm.k01"]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, _, body) = send(
+            &h,
+            as_roles(get_req("/api/v1/wiki/tree"), &["reader", "sm.k01"]),
+        )
+        .await;
+        let tree: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            tree["paths"],
+            serde_json::json!([{"path": "Handbuch/Onboarding", "page": true, "documents": 4}]),
+            "five placed, K02's contract not counted"
+        );
+
+        // Without wiki read, there is no wiki, even for a contract's reader.
+        let (status, _) = page_json(&h, "Handbuch/Onboarding", &["sm.k01"]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, _, body) = send(&h, as_roles(get_req("/api/v1/wiki/tree"), &["sm.k01"])).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).expect("json")["paths"],
+            serde_json::json!([])
+        );
+    }
+
+    /// Placing needs wiki write and a document the caller may read; a bad
+    /// path is refused; `null` takes a document out; archive paperwork and
+    /// other people's contracts answer 404.
+    /// Disable: drop the `may_place` check, or the readable check, in `place`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn placing_needs_wiki_write_and_a_readable_document() {
+        let h = harness_with(Some(POLICY_WIKI)).await;
+        let howto = seed_in(&h, b"how-to", Collection::Docs, None).await;
+        let c02 = seed_in(&h, b"contract k02", Collection::Contract, Some("K02")).await;
+        let archived = seed_in(&h, b"scan", Collection::Archive, None).await;
+
+        let (status, _, _) = send(&h, as_roles(place_req(&howto, Some("A")), &["reader"])).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a reader does not edit the wiki"
+        );
+        for (hash, path, want) in [
+            (&howto, Some(" A / B "), StatusCode::OK),
+            (&howto, Some(" / "), StatusCode::BAD_REQUEST),
+            (&c02, Some("A"), StatusCode::NOT_FOUND),
+            (&archived, Some("A"), StatusCode::NOT_FOUND),
+        ] {
+            let (status, _, body) =
+                send(&h, as_roles(place_req(hash, path), &["operator", "sm.k01"])).await;
+            assert_eq!(status, want, "{hash} {path:?}: {body}");
+        }
+        let places = h.state.store.meta().wiki_places().await.expect("read");
+        assert_eq!(places.len(), 1, "{places:?}");
+        assert_eq!(places[&howto].path, "A/B");
+
+        let (status, _, _) = send(&h, as_roles(place_req(&howto, None), &["operator"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(h
+            .state
+            .store
+            .meta()
+            .wiki_places()
+            .await
+            .expect("read")
+            .is_empty());
+    }
+
+    /// An upload with a `path` lands placed; one from a caller without wiki
+    /// write is refused before anything is stored; a saved version keeps the
+    /// page's place, so the page stays the page.
+    /// Disable: drop the `carry_wiki_place` call in `save_version`, or the
+    /// `may_place` check in `upload`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_places_and_a_new_version_keeps_the_place() {
+        let h = harness_with(Some(POLICY_WIKI)).await;
+        let with_path = |uri: &str, bytes: &[u8], path: &str| {
+            let b = "XBOUNDARYX";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"p.docx\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(
+                format!("\r\n--{b}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{path}\r\n--{b}--\r\n")
+                    .as_bytes(),
+            );
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={b}"),
+                )
+                .body(Body::from(body))
+                .expect("request")
+        };
+        let v1 = crate::ingest::tests::docx_of("Onboarding Schritt eins");
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                with_path("/api/v1/collections/docs/documents", &v1, "Handbuch"),
+                "docs.editor",
+            ),
+        )
+        .await;
+        // docs.editor may file docs, so only the wiki placement refuses this.
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            h.state
+                .store
+                .meta()
+                .collections()
+                .await
+                .expect("read")
+                .is_empty(),
+            "nothing stored"
+        );
+
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                with_path(
+                    "/api/v1/collections/wiki/documents",
+                    &v1,
+                    "Handbuch / Onboarding",
+                ),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let base = serde_json::from_str::<serde_json::Value>(&body).expect("json")["hash"]
+            .as_str()
+            .expect("hash")
+            .to_string();
+        let attachment = seed_in(&h, b"attached how-to", Collection::Docs, None).await;
+        h.state
+            .store
+            .meta()
+            .set_wiki_place(&attachment, Some("Handbuch/Onboarding"), i64::MAX)
+            .await
+            .expect("place");
+
+        let v2 = crate::ingest::tests::docx_of("Onboarding Schritt zwei");
+        let (status, _, body) = send(
+            &h,
+            as_role(
+                version_save(
+                    &format!("/api/v1/collections/wiki/documents/{base}/versions"),
+                    &v2,
+                ),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let head = serde_json::from_str::<serde_json::Value>(&body).expect("json")["hash"]
+            .as_str()
+            .expect("hash")
+            .to_string();
+        assert_ne!(head, base);
+
+        let (status, v) = page_json(&h, "Handbuch/Onboarding", &["reader"]).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["page"]["hash"],
+            head.as_str(),
+            "the new version is the page"
+        );
+        assert_eq!(
+            hashes_of(&v),
+            vec![attachment],
+            "the old version is not shown"
+        );
     }
 
     /// The access answer is the caller's own read and write scope per
