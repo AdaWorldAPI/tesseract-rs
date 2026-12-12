@@ -1246,7 +1246,7 @@ pub(crate) async fn decisions(
             rows.retain(|d| {
                 d.collection == collection.as_str() && write.covers(d.customer.as_deref())
             });
-            rows.sort_by(|a, b| a.decided_at_unix_ms.cmp(&b.decided_at_unix_ms));
+            rows.sort_by_key(|d| d.decided_at_unix_ms);
             json(
                 StatusCode::OK,
                 &serde_json::json!({
