@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use tesseract_paperless::archive_meta::{
     AssignmentRow, Collection, CollectionRow, CustomFieldRow, DefinitionRow, DetailsRow,
     DocumentPathRow, FieldType, FieldValueRow, HistoryAction, HistoryRow, ImportRejections,
-    MetaKind, MetaSnapshot, NoteRow, ReviewRow, SavedViewRow, ShareFileVersion, ShareLinkRow,
-    Source, StoragePathRow, TrashRow, WikiPlaceRow, WorkflowAction, WorkflowRow,
+    MetaKind, MetaSnapshot, NoteRow, PlacementRow, ReviewRow, SavedViewRow, ShareFileVersion,
+    ShareLinkRow, Source, StoragePathRow, Tier, TrashRow, WikiPlaceRow, WorkflowAction,
+    WorkflowRow,
 };
 use tesseract_paperless::blobs::BlobStore;
 use tesseract_paperless::kv::ContentSha256;
@@ -263,6 +264,18 @@ pub struct SnapshotFile {
     /// wiki places existed, which then restores with none.
     #[serde(default)]
     wiki_places: Vec<WikiPlaceJson>,
+    /// Each placement of an original in a cold store. Absent in a snapshot
+    /// written before placements existed, which then restores with none.
+    #[serde(default)]
+    placements: Vec<PlacementJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PlacementJson {
+    content_sha256_hex: String,
+    tier: String,
+    locator: String,
+    written_at_unix_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +598,16 @@ impl SnapshotFile {
                     placed_at_unix_ms: r.placed_at_unix_ms,
                 })
                 .collect(),
+            placements: s
+                .placements
+                .iter()
+                .map(|r| PlacementJson {
+                    content_sha256_hex: r.content_sha256_hex.clone(),
+                    tier: r.tier.clone(),
+                    locator: r.locator.clone(),
+                    written_at_unix_ms: r.written_at_unix_ms,
+                })
+                .collect(),
         }
     }
 
@@ -819,6 +842,17 @@ impl SnapshotFile {
                     placed_at_unix_ms: w.placed_at_unix_ms,
                 })
                 .collect(),
+            // A tier this build does not know is kept and never read from.
+            placements: self
+                .placements
+                .iter()
+                .map(|p| PlacementRow {
+                    content_sha256_hex: p.content_sha256_hex.clone(),
+                    tier: p.tier.clone(),
+                    locator: p.locator.clone(),
+                    written_at_unix_ms: p.written_at_unix_ms,
+                })
+                .collect(),
         })
     }
 }
@@ -891,6 +925,17 @@ impl Replica {
         } else {
             format!("{}/{rest}", self.prefix)
         }
+    }
+
+    /// The object at `key` in the S3 copy, for the cold-tier read-through
+    /// (`cold.rs`). The caller checks it against the hash it expects.
+    ///
+    /// # Errors
+    /// [`ReplicaError::Object`] when the read fails or the object is absent.
+    pub async fn get_object(&self, key: &str) -> Result<Vec<u8>, ReplicaError> {
+        let s = self.store.clone();
+        let k = key.to_string();
+        blocking(move || s.get(&k)).await
     }
 
     pub fn original_key(&self, hash: &str) -> String {
@@ -1018,7 +1063,15 @@ impl Replica {
             if let Some(bytes) = original {
                 let s = self.store.clone();
                 let k = self.original_key(hash);
-                blocking(move || s.put(&k, &bytes, "application/octet-stream")).await?;
+                let put_key = k.clone();
+                blocking(move || s.put(&put_key, &bytes, "application/octet-stream")).await?;
+                // Bytes before address: the placement is recorded only now that
+                // the PUT was confirmed, so a failed copy leaves no row.
+                store
+                    .meta()
+                    .set_placement(hash, Tier::S3, &k, now_ms())
+                    .await
+                    .map_err(local)?;
             }
             let copied_at = row.ingested_at_unix_ms;
             let copied_name = row.filename.clone();
@@ -1049,6 +1102,10 @@ impl Replica {
                 // Deleted and uploaded again meanwhile: copy the new row.
                 Some(_) => continue,
                 None => {
+                    // The copy is being removed, so is its placement.
+                    if let Err(e) = store.meta().drop_placement(hash, Tier::S3).await {
+                        eprintln!("replica: {hash}: placement not dropped: {e}");
+                    }
                     if let Err(e) = self.delete_document(hash).await {
                         eprintln!(
                             "replica: {hash} was deleted while being copied and removing the \
@@ -2230,6 +2287,48 @@ mod tests {
         assert_eq!(r.backlog(&src.store, &src.blobs).await.expect("backlog"), 0);
     }
 
+    /// T-A3a: bytes before address. A copy whose PUT fails records no
+    /// placement; a confirmed one records the S3 key it wrote; a document
+    /// without an original gets none.
+    /// Disable: record the placement before the PUT.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_placement_is_recorded_only_after_a_confirmed_put() {
+        let bucket = Arc::new(MemoryStore::default());
+        let r = replica(&bucket);
+        let src = local().await;
+        let a = add(&src, b"placed", "a.png", 1, true).await;
+        bucket.down.store(true, Ordering::SeqCst);
+        assert!(r
+            .upload_document(&src.store, &src.blobs, &a, lock())
+            .await
+            .is_err());
+        let meta = src.store.meta();
+        assert!(
+            meta.placements_of(&a).await.expect("read").is_empty(),
+            "no row without the bytes"
+        );
+        bucket.down.store(false, Ordering::SeqCst);
+        r.upload_document(&src.store, &src.blobs, &a, lock())
+            .await
+            .expect("copy");
+        let placed = meta.placements_of(&a).await.expect("read");
+        assert_eq!(placed.len(), 1);
+        assert_eq!(
+            (placed[0].tier.as_str(), placed[0].locator.as_str()),
+            ("s3", r.original_key(&a).as_str())
+        );
+        assert!(
+            bucket.keys().contains(&placed[0].locator),
+            "the row names an object that exists"
+        );
+
+        let b = add(&src, b"no original", "b.png", 2, false).await;
+        r.upload_document(&src.store, &src.blobs, &b, lock())
+            .await
+            .expect("copy");
+        assert!(meta.placements_of(&b).await.expect("read").is_empty());
+    }
+
     /// A restore that resumes imports the snapshot it pinned on its first
     /// attempt, not a newer one from S3, and removes the pin when done.
     #[tokio::test(flavor = "multi_thread")]
@@ -2411,6 +2510,33 @@ mod tests {
         old.as_object_mut().expect("object").remove("details");
         let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
         assert!(old.to_snapshot().expect("snapshot").details.is_empty());
+    }
+
+    /// Placements round-trip through the snapshot JSON; a snapshot written
+    /// before them loads with none.
+    /// Disable: drop `placements` from `from_snapshot` or `to_snapshot`, or
+    /// the `serde(default)`.
+    #[test]
+    fn placements_survive_the_snapshot_json() {
+        let snapshot = MetaSnapshot {
+            placements: vec![PlacementRow {
+                content_sha256_hex: "h1".into(),
+                tier: "s3".into(),
+                locator: "p/originals/h1".into(),
+                written_at_unix_ms: 9,
+            }],
+            ..MetaSnapshot::default()
+        };
+        let json = serde_json::to_string(&SnapshotFile::from_snapshot(&snapshot, 1)).expect("json");
+        let back: SnapshotFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            back.to_snapshot().expect("snapshot").placements,
+            snapshot.placements
+        );
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        old.as_object_mut().expect("object").remove("placements");
+        let old: SnapshotFile = serde_json::from_value(old).expect("old snapshot");
+        assert!(old.to_snapshot().expect("snapshot").placements.is_empty());
     }
 
     /// Wiki places round-trip through the snapshot JSON; a snapshot written

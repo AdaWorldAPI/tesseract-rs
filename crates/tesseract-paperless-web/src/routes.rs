@@ -2712,21 +2712,10 @@ async fn load_original_in(
             ))
         }
     };
-    let st = state.clone();
-    let read = match tokio::task::spawn_blocking(move || {
-        let _held = held;
-        st.blobs.get(&key)
-    })
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("original read task failed: {e}"),
-            ))
-        }
-    };
+    // Local first, else a cold placement, checked against the hash
+    // (`cold.rs`); still under the hash lock.
+    let read = crate::cold::original_bytes(state, &key).await;
+    drop(held);
     match read {
         Ok(Some(b)) => Ok((row, b)),
         Ok(None) => Err(fail(
@@ -6731,6 +6720,93 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(headers.get(header::CONTENT_DISPOSITION).is_none());
         assert!(!body.windows(13).any(|w| w == b"altered bytes"));
+    }
+
+    /// T-A3b: the cold tier's read-through. With the local original gone, it is
+    /// fetched from its S3 placement, checked against its hash and written back
+    /// locally; a forged copy in the bucket is never served; a damaged local
+    /// copy is replaced from a good placement, and refused when there is none.
+    /// Disable: skip the hash check in `cold::original_bytes`, or its refill,
+    /// or its placement lookup.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_original_is_read_back_from_its_placement() {
+        let archive = tempfile::tempdir().expect("archive tempdir");
+        let index = tempfile::tempdir().expect("index tempdir");
+        let blobs = tempfile::tempdir().expect("blob tempdir");
+        let bucket = Arc::new(crate::s3::memory::MemoryStore::default());
+        let state = AppState::load(
+            FsPath::new(MODEL_DIR),
+            &archive.path().to_string_lossy(),
+            index.path(),
+            blobs.path(),
+            FsPath::new("/nonexistent/deepnsm/word_frequency"),
+            Some(crate::replica::Replica::new(bucket.clone(), "pl")),
+        )
+        .await
+        .expect("AppState::load");
+        let state = Arc::new(state);
+        let h = Harness {
+            app: router(state.clone()),
+            state,
+            _dirs: (archive, index, blobs),
+        };
+        let original = b"cold original";
+        let hash = seed(&h, original).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, original).expect("put");
+        let replica = h.state.replica.clone().expect("replica");
+        replica
+            .upload_document(
+                &h.state.store,
+                &h.state.blobs,
+                &hash,
+                Arc::new(tokio::sync::Mutex::new(())),
+            )
+            .await
+            .expect("copy");
+        let object = replica.original_key(&hash);
+        let uri = format!("/documents/{hash}/original");
+
+        h.state.blobs.delete(&key).expect("lose the local copy");
+        let (status, _, body) = send_raw(&h, get_req(&uri)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body == original, "the placement's bytes are served");
+        assert!(h.state.blobs.contains(&key), "and written back locally");
+
+        bucket
+            .objects
+            .lock()
+            .expect("lock")
+            .insert(object.clone(), b"forged".to_vec());
+        h.state.blobs.delete(&key).expect("lose it again");
+        let (status, _, body) = send_raw(&h, get_req(&uri)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a forged copy is not served");
+        assert!(!body.windows(6).any(|w| w == b"forged"));
+        assert!(!h.state.blobs.contains(&key));
+
+        bucket
+            .objects
+            .lock()
+            .expect("lock")
+            .insert(object.clone(), original.to_vec());
+        h.state.blobs.put(&key, original).expect("put");
+        std::fs::write(blob_path(&h, &hash), b"altered bytes").expect("tamper");
+        let (status, _, body) = send_raw(&h, get_req(&uri)).await;
+        assert_eq!(status, StatusCode::OK, "a damaged local copy is replaced");
+        assert!(body == original);
+
+        bucket
+            .objects
+            .lock()
+            .expect("lock")
+            .insert(object, b"forged".to_vec());
+        std::fs::write(blob_path(&h, &hash), b"altered bytes").expect("tamper");
+        let (status, _, _) = send_raw(&h, get_req(&uri)).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a damaged copy nothing can replace is still refused as damaged"
+        );
     }
 
     /// Slice B: deleting a document removes its original; a malformed or

@@ -138,6 +138,8 @@ pub use fields::{
 };
 mod collections;
 pub use collections::{Collection, CollectionRow, Supersede, COLLECTIONS_TABLE};
+mod placements;
+pub use placements::{PlacementRow, Tier, PLACEMENTS_TABLE};
 mod wiki_places;
 pub use wiki_places::{
     normalize_wiki_path, WikiPlaceRow, MAX_WIKI_DEPTH, MAX_WIKI_SEGMENT_CHARS, WIKI_PLACES_TABLE,
@@ -504,6 +506,9 @@ pub struct MetaSnapshot {
     /// Every placed document's wiki place, sorted by hash. A snapshot taken
     /// before wiki places existed has none.
     pub wiki_places: Vec<WikiPlaceRow>,
+    /// Every placement of an original in a cold store, sorted. A snapshot
+    /// taken before placements existed has none.
+    pub placements: Vec<PlacementRow>,
 }
 
 /// What [`MetaStore::reconcile`] removed.
@@ -1117,6 +1122,7 @@ pub struct MetaStore {
     share_links: Table,
     workflows: Table,
     wiki_places: Table,
+    placements: Table,
     /// Serializes every write (see the module doc's Concurrency section).
     writes: tokio::sync::Mutex<()>,
 }
@@ -1168,6 +1174,8 @@ impl MetaStore {
         let workflows = open_or_create(db, WORKFLOWS_TABLE, workflows::workflows_schema()).await?;
         let wiki_places =
             open_or_create(db, WIKI_PLACES_TABLE, wiki_places::wiki_places_schema()).await?;
+        let placements =
+            open_or_create(db, PLACEMENTS_TABLE, placements::placements_schema()).await?;
         Ok(Self {
             taxonomy,
             assignments,
@@ -1186,6 +1194,7 @@ impl MetaStore {
             share_links,
             workflows,
             wiki_places,
+            placements,
             writes: tokio::sync::Mutex::new(()),
         })
     }
@@ -2323,6 +2332,7 @@ impl MetaStore {
         self.customers.delete(&predicate).await?;
         self.collections.delete(&predicate).await?;
         self.wiki_places.delete(&predicate).await?;
+        self.placements.delete(&predicate).await?;
         self.details.delete(&predicate).await?;
         self.notes.delete(&predicate).await?;
         self.trash.delete(&predicate).await?;
@@ -2439,15 +2449,7 @@ impl MetaStore {
             .filter(|h| !live_hashes.contains(*h))
             .collect();
         self.drop_collections_locked(&dead_collections).await?;
-        // Wiki places of documents that are gone, uncounted: a re-upload of
-        // the same bytes starts outside the wiki.
-        let place_rows = self.all_wiki_places().await?;
-        let dead_places: HashSet<&str> = place_rows
-            .iter()
-            .map(|r| r.content_sha256_hex.as_str())
-            .filter(|h| !live_hashes.contains(*h))
-            .collect();
-        self.drop_wiki_places_locked(&dead_places).await?;
+        self.reconcile_places_locked(live_hashes).await?;
         Ok(MetaReconcileReport {
             assignments_removed,
             reviews_removed,
@@ -2459,6 +2461,30 @@ impl MetaStore {
 }
 
 impl MetaStore {
+    /// The wiki places and cold-tier placements of documents that are gone,
+    /// uncounted, under the caller's write lock (part of [`Self::reconcile`]):
+    /// a re-upload of the same bytes starts outside the wiki and is placed
+    /// again by its own copy.
+    async fn reconcile_places_locked(
+        &self,
+        live_hashes: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        let place_rows = self.all_wiki_places().await?;
+        let dead_places: HashSet<&str> = place_rows
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        self.drop_wiki_places_locked(&dead_places).await?;
+        let placement_rows = self.all_placements().await?;
+        let dead_placements: HashSet<&str> = placement_rows
+            .iter()
+            .map(|r| r.content_sha256_hex.as_str())
+            .filter(|h| !live_hashes.contains(*h))
+            .collect();
+        self.drop_placements_locked(&dead_placements).await
+    }
+
     /// Every metadata row, read under the write lock so the three tables
     /// describe one moment.
     ///
@@ -2486,6 +2512,7 @@ impl MetaStore {
         let custom_fields = self.custom_fields().await?;
         let field_values = self.all_field_values().await?;
         let wiki_places = self.all_wiki_places().await?;
+        let placements = self.all_placements().await?;
         Ok(MetaSnapshot {
             definitions,
             assignments,
@@ -2505,6 +2532,7 @@ impl MetaStore {
             workflows,
             deleted_workflow_ids,
             wiki_places,
+            placements,
         })
     }
 
@@ -2641,6 +2669,8 @@ impl MetaStore {
         self.import_collections_locked(&snapshot.collections, live_hashes)
             .await?;
         self.import_wiki_places_locked(&snapshot.wiki_places, live_hashes)
+            .await?;
+        self.import_placements_locked(&snapshot.placements, live_hashes)
             .await?;
         self.import_details_locked(&snapshot.details, live_hashes)
             .await?;
