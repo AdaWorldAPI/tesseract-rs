@@ -386,7 +386,7 @@ pub struct S3Client {
     http: reqwest::blocking::Client,
 }
 
-fn class_of_status(s: u16) -> ObjectError {
+pub(crate) fn class_of_status(s: u16) -> ObjectError {
     ObjectError::new(match s {
         404 => "not_found",
         401 | 403 => "forbidden",
