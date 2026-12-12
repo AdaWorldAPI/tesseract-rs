@@ -792,3 +792,43 @@ pub(crate) async fn save_version(
         Err(e) => read_failed(&e),
     }
 }
+
+/// A scope as JSON: `"*"` for every customer (and documents with none), else
+/// the customer codes.
+fn scope_json(scope: &Scope) -> serde_json::Value {
+    match scope {
+        Scope::All => serde_json::Value::from("*"),
+        Scope::Customers(set) => serde_json::Value::from(set.iter().cloned().collect::<Vec<_>>()),
+    }
+}
+
+/// `GET /api/v1/collections/:collection/access`: what the caller may read and
+/// write here, so a calling service can show or hide a page and its upload
+/// without keeping a copy of the policy. The answer is advice for display; every
+/// other route still checks the grants itself.
+pub(crate) async fn access(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+) -> Response {
+    let collection = match collection_of_path(&name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let read = match scope(&state, caller.as_ref(), collection, Need::Read) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let write = match scope(&state, caller.as_ref(), collection, Need::Write) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    json(
+        StatusCode::OK,
+        &serde_json::json!({
+            "collection": collection.as_str(),
+            "read": scope_json(&read),
+            "write": scope_json(&write),
+        }),
+    )
+}

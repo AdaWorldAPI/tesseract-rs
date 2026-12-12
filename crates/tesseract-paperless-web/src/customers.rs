@@ -37,6 +37,12 @@
 //! ]}
 //! ```
 //!
+//! A version 2 grant may also name `requires`: a second role key the caller
+//! must hold in the same organization. That is how a role meets a customer:
+//! `{"role_key": "kunde-k01", "requires": "report-servicemanager", "collection":
+//! "contract", ...}` reaches K01's contracts only for a service manager who is
+//! also assigned K01, while `kunde-k01` alone (an operator, a reader) does not.
+//!
 //! An archive grant keeps the version 1 meaning (see and file), so it takes no
 //! `access`. A version 1 policy is read as archive grants only, so it gives no
 //! one a contract, a doc or a wiki page. Docs and wiki pages have no customer,
@@ -93,6 +99,8 @@ struct Grant {
     /// May file and change documents, not only see them. Always `true` for an
     /// archive grant.
     write: bool,
+    /// A second role key the caller must also hold in `org`, if any.
+    requires: Option<String>,
     customers: Customers,
 }
 
@@ -128,6 +136,8 @@ struct RawGrant {
     collection: Option<String>,
     #[serde(default)]
     access: Option<String>,
+    #[serde(default)]
+    requires: Option<String>,
 }
 
 impl CustomerPolicy {
@@ -185,11 +195,31 @@ impl CustomerPolicy {
                 }
             };
             let (collection, write) = grant_collection(raw.version, i, &g.collection, &g.access)?;
+            let requires = match g.requires.as_deref().map(str::trim) {
+                None => None,
+                Some(_) if raw.version == 1 => {
+                    return Err(format!(
+                        "customer policy grant {i}: requires needs version 2"
+                    ))
+                }
+                Some("") => {
+                    return Err(format!(
+                        "customer policy grant {i}: requires names no role key"
+                    ))
+                }
+                Some(r) if r == role_key => {
+                    return Err(format!(
+                        "customer policy grant {i}: requires repeats the grant's own role key"
+                    ))
+                }
+                Some(r) => Some(r.to_string()),
+            };
             grants.push(Grant {
                 org: org.to_string(),
                 role_key: role_key.to_string(),
                 collection,
                 write,
+                requires,
                 customers,
             });
         }
@@ -258,7 +288,8 @@ impl CustomerPolicy {
             if g.collection != collection || (need == Need::Write && !g.write) {
                 continue;
             }
-            if !grants.iter().any(|(o, r)| *o == g.org && *r == g.role_key) {
+            let holds = |key: &str| grants.iter().any(|(o, r)| *o == g.org && r == key);
+            if !holds(&g.role_key) || g.requires.as_deref().is_some_and(|req| !holds(req)) {
                 continue;
             }
             match &g.customers {
@@ -503,6 +534,64 @@ mod tests {
             r#"{"version": 2, "grants": [{"org":"o","role_key":"r","collection":"contract","customers":["K01"]}]}"#,
             r#"{"version": 2, "grants": [{"org":"o","role_key":"r","collection":"contract","access":"admin","customers":["K01"]}]}"#,
             r#"{"version": 3, "grants": [{"org":"o","role_key":"r","collection":"docs","access":"read","customers":"*"}]}"#,
+        ] {
+            assert!(
+                CustomerPolicy::from_json(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    const POLICY_REQUIRES: &str = r#"{"version": 2, "grants": [
+        {"org": "o1", "role_key": "kunde-k01", "requires": "report-servicemanager", "collection": "contract", "access": "write", "customers": ["K01"]},
+        {"org": "o1", "role_key": "kunde-k02", "requires": "report-servicemanager", "collection": "contract", "access": "write", "customers": ["K02"]}
+    ]}"#;
+
+    /// A grant with `requires` reaches its customers only for a caller holding
+    /// both keys in that organization: the customer key alone, the role alone,
+    /// or the role in another organization reach nothing.
+    /// Disable: ignore `requires` in `scope_in`.
+    #[test]
+    fn a_required_role_key_must_also_be_held() {
+        let p = CustomerPolicy::from_json(POLICY_REQUIRES).expect("parse");
+        let need = |held: &[(&str, &str)]| {
+            let grants: Vec<(String, String)> = held
+                .iter()
+                .map(|(o, r)| ((*o).to_string(), (*r).to_string()))
+                .collect();
+            p.scope_in(&grants, Collection::Contract, Need::Write)
+        };
+        assert_eq!(
+            need(&[("o1", "kunde-k01"), ("o1", "report-servicemanager")]),
+            codes(&["K01"])
+        );
+        assert_eq!(
+            need(&[("o1", "kunde-k01")]),
+            codes(&[]),
+            "customer key alone"
+        );
+        assert_eq!(
+            need(&[("o1", "report-servicemanager")]),
+            codes(&[]),
+            "role alone"
+        );
+        assert_eq!(
+            need(&[("o1", "kunde-k01"), ("o2", "report-servicemanager")]),
+            codes(&[]),
+            "role in another organization"
+        );
+        assert_eq!(
+            need(&[
+                ("o1", "kunde-k01"),
+                ("o1", "kunde-k02"),
+                ("o1", "report-servicemanager")
+            ]),
+            codes(&["K01", "K02"])
+        );
+        for bad in [
+            r#"{"version": 1, "grants": [{"org":"o","role_key":"r","requires":"x","customers":"*"}]}"#,
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"r","requires":" ","collection":"docs","access":"read","customers":"*"}]}"#,
+            r#"{"version": 2, "grants": [{"org":"o","role_key":"r","requires":"r","collection":"docs","access":"read","customers":"*"}]}"#,
         ] {
             assert!(
                 CustomerPolicy::from_json(bad).is_err(),

@@ -238,6 +238,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(crate::api_collections::search),
         )
         .route(
+            "/api/v1/collections/:collection/access",
+            get(crate::api_collections::access),
+        )
+        .route(
             "/api/v1/collections/:collection/documents/:hash/original",
             get(crate::api_collections::original),
         )
@@ -13019,5 +13023,37 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
         assert_eq!(v["total"], 1, "{body}");
         assert_eq!(v["documents"][0]["hash"], hash.as_str());
+    }
+
+    /// The access answer is the caller's own read and write scope per
+    /// collection: what decides the other routes, never more.
+    /// Disable: answer the read scope for `write` in `api_collections::access`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_access_answer_is_the_callers_own_scope() {
+        let h = harness_with(Some(POLICY_V2)).await;
+        let get = |uri: &'static str, role: &'static str| {
+            let h = &h;
+            async move {
+                let (status, _, body) = send(h, as_role(get_req(uri), role)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                serde_json::from_str::<serde_json::Value>(&body).expect("json")
+            }
+        };
+        let v = get("/api/v1/collections/docs/access", "reader").await;
+        assert_eq!(v["read"], "*");
+        assert_eq!(v["write"], serde_json::json!([]));
+        let v = get("/api/v1/collections/docs/access", "operator").await;
+        assert_eq!(v["write"], "*");
+        let v = get("/api/v1/collections/contract/access", "sm.k01").await;
+        assert_eq!(v["read"], serde_json::json!(["K01"]));
+        assert_eq!(v["write"], serde_json::json!(["K01"]));
+        let v = get("/api/v1/collections/contract/access", "paperless.admin").await;
+        assert_eq!(
+            v["read"],
+            serde_json::json!([]),
+            "an archive grant opens no contract"
+        );
+        let (status, _, _) = send(&h, get_req("/api/v1/collections/archive/access")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
