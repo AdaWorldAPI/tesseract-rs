@@ -24,7 +24,9 @@ use tesseract_ocr_pdf::{
 };
 use tesseract_ogar::reasoning::{SentenceBelief, SentenceReasoner};
 use tesseract_ogar::sentences::assemble_sentences;
-use tesseract_ogar::{BinarizeMode, OcrExecError, OcrExecutor, OcrRequest, OcrResponse};
+use tesseract_ogar::{
+    straighten, BinarizeMode, OcrExecError, OcrExecutor, OcrRequest, OcrResponse, Straightened,
+};
 use tesseract_paperless::archive_meta::Collection;
 use tesseract_paperless::blobs::{BlobError, PutOutcome};
 use tesseract_paperless::kv::{mint_document_root, preflight, MatchedOn, Verdict};
@@ -539,10 +541,9 @@ fn recognize_image(
     bytes: &[u8],
 ) -> Result<Recognized, IngestError> {
     let (grey, w, h) = decode_grey(bytes).map_err(IngestError::Decode)?;
-    let doc_json = recognize_raster(executor, &grey, w, h)?;
-    let (spo_json, triple_count) = match reasoner {
-        Some(reasoner) => {
-            let beliefs = raster_beliefs(executor, reasoner, &grey, w, h)?;
+    let (doc_json, beliefs) = recognize_page(executor, reasoner, &grey, w, h)?;
+    let (spo_json, triple_count) = match beliefs {
+        Some(beliefs) => {
             let triple_count = beliefs.iter().map(|b| b.triples.len()).sum();
             (Some(spo_beliefs_to_json(&beliefs)), triple_count)
         }
@@ -553,6 +554,86 @@ fn recognize_image(
         spo_json,
         triple_count,
     })
+}
+
+/// Recognize one page raster: straighten it if it is rotated or keystoned
+/// (nothing is cropped), recognize the
+/// straightened page, and map every box of the `doc.v1` JSON back onto the
+/// original raster. The facts (when `reasoner` is given) are read from the
+/// same straightened page.
+///
+/// The searchable archive PDF lays the text over the original image (see
+/// `routes::placed_words`), so the stored boxes must stay in the original's
+/// frame. A page that needs neither correction is recognized as before, byte
+/// for byte.
+fn recognize_page(
+    executor: &OcrExecutor,
+    reasoner: Option<&SentenceReasoner>,
+    grey: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<(String, Option<Vec<SentenceBelief>>), IngestError> {
+    let straightened = straighten(grey, w, h, true, true);
+    let (page, pw, ph) = straightened
+        .as_ref()
+        .map_or((grey, w, h), |s| (s.grey.as_slice(), s.w, s.h));
+    let mut doc_json = recognize_raster(executor, page, pw, ph)?;
+    if let Some(s) = &straightened {
+        doc_json = restore_frame(s, &doc_json, w, h)?;
+    }
+    let beliefs = match reasoner {
+        Some(reasoner) => Some(raster_beliefs(executor, reasoner, page, pw, ph)?),
+        None => None,
+    };
+    Ok((doc_json, beliefs))
+}
+
+/// Rewrite a `doc.v1` JSON from the straightened page's frame into the
+/// original's: every `bbox`, every `baseline` (taken at its line's horizontal
+/// centre) and the page's own size.
+fn restore_frame(
+    page: &Straightened,
+    doc_json: &str,
+    w: usize,
+    h: usize,
+) -> Result<String, IngestError> {
+    let mut doc: Value = serde_json::from_str(doc_json)
+        .map_err(|e| IngestError::Task(format!("recognizer output is not JSON: {e}")))?;
+    restore_value(page, &mut doc);
+    for p in doc
+        .get_mut("pages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        p["width"] = Value::from(w);
+        p["height"] = Value::from(h);
+    }
+    Ok(doc.to_string())
+}
+
+fn restore_value(page: &Straightened, v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            if let Some(b) = map.get("bbox").and_then(bbox_of) {
+                if let Some(baseline) = map.get("baseline").and_then(Value::as_f64) {
+                    let (_, y) = page.to_source((b[0] + b[2]) / 2.0, baseline);
+                    map.insert("baseline".into(), Value::from((y * 10.0).round() / 10.0));
+                }
+                map.insert("bbox".into(), Value::from(page.box_to_source(b).to_vec()));
+            }
+            map.values_mut().for_each(|c| restore_value(page, c));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|c| restore_value(page, c)),
+        _ => {}
+    }
+}
+
+/// A `doc.v1` box `[l, t, r, b]`.
+fn bbox_of(v: &Value) -> Option<[f64; 4]> {
+    let a = v.as_array().filter(|a| a.len() == 4)?;
+    let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+    <[f64; 4]>::try_from(n).ok()
 }
 
 /// One `RecognizeDocument` call over a grey raster, returning its `doc.v1`
@@ -671,7 +752,8 @@ fn recognize_pdf(
         };
         match raster {
             Some(img) => {
-                let doc_json = recognize_raster(executor, &img.data, img.w, img.h)?;
+                let (doc_json, page_beliefs) =
+                    recognize_page(executor, reasoner, &img.data, img.w, img.h)?;
                 let mut doc: Value = serde_json::from_str(&doc_json).map_err(|e| {
                     IngestError::Task(format!("page {number}: recognizer output is not JSON: {e}"))
                 })?;
@@ -686,9 +768,7 @@ fn recognize_pdf(
                 page["page"] = Value::from(number);
                 pages.push(page);
                 first_ocr_doc.get_or_insert(doc);
-                if let Some(reasoner) = reasoner {
-                    beliefs.extend(raster_beliefs(executor, reasoner, &img.data, img.w, img.h)?);
-                }
+                beliefs.extend(page_beliefs.unwrap_or_default());
             }
             None => {
                 let media_box = u32::try_from(number)
@@ -1069,6 +1149,83 @@ fn quality_from_doc_json(doc_json: &str) -> (u32, bool) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The share of a page's ink under the word boxes of its `doc.v1` JSON.
+    fn ink_under_words(json: &str, grey: &[u8], w: usize, h: usize) -> f64 {
+        let doc: Value = serde_json::from_str(json).expect("JSON");
+        let mut covered = vec![false; w * h];
+        let mut words = 0;
+        for region in doc["pages"][0]["regions"].as_array().expect("regions") {
+            for line in region["lines"].as_array().into_iter().flatten() {
+                for word in line["words"].as_array().into_iter().flatten() {
+                    let [l, t, r, b] = bbox_of(&word["bbox"]).expect("bbox").map(|v| v as usize);
+                    words += 1;
+                    for y in t..b.min(h) {
+                        covered[y * w + l.min(w)..y * w + r.min(w)].fill(true);
+                    }
+                }
+            }
+        }
+        assert!(words > 30, "the page must be read ({words} words)");
+        let ink: Vec<usize> = (0..w * h).filter(|&i| grey[i] < 100).collect();
+        ink.iter().filter(|&&i| covered[i]).count() as f64 / ink.len() as f64
+    }
+
+    /// A tilted scan is read straightened, but its stored boxes lie on the
+    /// tilted original: the archive PDF lays the text over that image. The
+    /// straight page gives the share word boxes cover at best.
+    #[test]
+    fn a_tilted_scan_keeps_its_boxes_on_the_original_image() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+        let model = |n: &str| root.join(format!("model/eng.{n}"));
+        let executor = OcrExecutor::from_data_paths(
+            &model("lstm"),
+            &model("lstm-unicharset"),
+            &model("lstm-recoder"),
+            None,
+            None,
+            None,
+        )
+        .expect("the committed model loads");
+        let page = |name: &str| {
+            let bytes = std::fs::read(root.join(name)).expect("fixture");
+            tesseract_ogar::parse_pgm(&bytes).expect("PGM")
+        };
+        let (grey, w, h) = page("pages/page_01.pgm");
+        let json = recognize_raster(&executor, &grey, w, h).expect("recognized");
+        let straight = ink_under_words(&json, &grey, w, h);
+
+        // 2.5 degrees goes through deskew; at 5 degrees leptonica's confidence
+        // gate declines and the trapezoid step corrects the page.
+        for (name, deskewed) in [("skew_m025", true), ("skew_p050", false)] {
+            let (grey, w, h) = page(&format!("quality/{name}.pgm"));
+            let s = straighten(&grey, w, h, true, true).expect("tilted");
+            assert_eq!(
+                (s.deskewed(), s.rectified()),
+                (deskewed, !deskewed),
+                "{name}"
+            );
+
+            let (json, _) = recognize_page(&executor, None, &grey, w, h).expect("recognized");
+            let doc: Value = serde_json::from_str(&json).expect("JSON");
+            assert_eq!(doc["pages"][0]["width"], w);
+            assert_eq!(doc["pages"][0]["height"], h);
+            let mapped = ink_under_words(&json, &grey, w, h);
+
+            let raw = recognize_raster(&executor, &s.grey, s.w, s.h).expect("recognized");
+            let unmapped = ink_under_words(&raw, &grey, w, h);
+            eprintln!("{name}: straight {straight:.3} mapped {mapped:.3} unmapped {unmapped:.3}");
+            assert!(
+                mapped > straight - 0.03,
+                "{name}: {mapped:.3} of the ink, straight {straight:.3}"
+            );
+            // Anti-vacuity: without the mapping the boxes miss the ink.
+            assert!(
+                unmapped < mapped - 0.1,
+                "{name}: unmapped boxes cover {unmapped:.3}"
+            );
+        }
+    }
 
     /// The happy path: both fields present and well-typed.
     #[test]

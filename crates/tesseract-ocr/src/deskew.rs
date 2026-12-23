@@ -1288,6 +1288,10 @@ pub fn deskew_both(
 /// only height is worth returning alongside the buffer. A safe no-op — the
 /// UNCHANGED input, same `h` — whenever [`deskew_general`]'s own gate
 /// declines (page not confidently skewed) or its internal D4 step fails.
+///
+/// Like leptonica it keeps the canvas size, so content rotated past an edge is
+/// LOST. A caller that recognizes the page wants
+/// [`crate::straighten::straighten`], which does not crop.
 #[must_use]
 pub fn auto_deskew(grey: &[u8], w: usize, h: usize) -> (Vec<u8>, usize) {
     match deskew_general(grey, w, h, 0, 0.0, 0.0, 0, 0) {
