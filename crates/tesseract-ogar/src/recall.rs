@@ -63,8 +63,11 @@ impl TextMemory {
     pub fn learn(&mut self, page: &DocPage, doubtful: impl Fn(&DocWord) -> bool) {
         let words = page.lines.iter().flat_map(|l| &l.words);
         self.learn_keys(words.map(|w| {
-            let sure = w.conf >= LEARN_CONF && !doubtful(w);
-            sure.then(|| key(&w.text)).unwrap_or_default()
+            if w.conf >= LEARN_CONF && !doubtful(w) {
+                key(&w.text)
+            } else {
+                String::new()
+            }
         }));
     }
 
