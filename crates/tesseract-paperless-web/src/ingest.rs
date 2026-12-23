@@ -585,7 +585,7 @@ fn recognize_image(
         doc_json,
         spo_json: english.map(|_| facts_to_json(&pages)),
         triple_count: triple_count(&pages),
-        recalled_json: english.and_then(|e| recalled_to_json(&pages, e.words?)),
+        recalled_json: english.and_then(|e| recalled_to_json(&pages, &[], e.words?)),
     })
 }
 
@@ -604,18 +604,25 @@ fn facts_to_json(pages: &[(usize, EnglishPage)]) -> String {
 
 /// Suggest words for what a book's fold left half legible, from the readable
 /// text of the whole document and the word list. `pages` carry their page
-/// numbers.
+/// numbers; `exact` is the text of the pages that needed no recognition.
 ///
 /// Every suggestion is written with its page, its line as read, what was read
 /// and how far it leads the next explanation (`lead`). The text itself is not
 /// changed.
-fn recalled_to_json(pages: &[(usize, EnglishPage)], words: &Lexicon) -> Option<String> {
+fn recalled_to_json(
+    pages: &[(usize, EnglishPage)],
+    exact: &[&str],
+    words: &Lexicon,
+) -> Option<String> {
     if pages.iter().all(|(_, p)| p.in_fold.is_empty()) {
         return None;
     }
     let mut memory = TextMemory::new();
     for (_, p) in pages {
         memory.learn(&p.words, |w| p.in_fold.contains(&w.bbox));
+    }
+    for text in exact {
+        memory.learn_text(text);
     }
     let mut out = Vec::new();
     for (number, p) in pages {
@@ -845,6 +852,7 @@ fn recognize_pdf(
     let mut pages: Vec<Value> = Vec::with_capacity(page_total);
     let mut first_ocr_doc: Option<Value> = None;
     let mut read: Vec<(usize, EnglishPage)> = Vec::new();
+    let mut exact: Vec<&str> = Vec::new();
     for index in 0..page_total {
         let number = index + 1;
         let text = texts.get(index).and_then(|t| t.as_deref());
@@ -889,6 +897,7 @@ fn recognize_pdf(
                     .ok()
                     .and_then(|n| page_media_box_points(bytes, n));
                 pages.push(text_layer_page(number, text, media_box));
+                exact.extend(text);
             }
         }
     }
@@ -897,7 +906,7 @@ fn recognize_pdf(
         doc_json: combine_pages(first_ocr_doc, pages),
         spo_json: english.map(|_| facts_to_json(&read)),
         triple_count: triple_count(&read),
-        recalled_json: english.and_then(|e| recalled_to_json(&read, e.words?)),
+        recalled_json: english.and_then(|e| recalled_to_json(&read, &exact, e.words?)),
     })
 }
 
@@ -1326,7 +1335,7 @@ pub(crate) mod tests {
                 fold,
             )
         };
-        let said = recalled_to_json(&[(1, readable), (2, damaged(&[1]))], &words);
+        let said = recalled_to_json(&[(1, readable), (2, damaged(&[1]))], &[], &words);
         let said: Value = serde_json::from_str(&said.expect("a suggestion")).expect("JSON");
         assert_eq!(said.as_array().map(Vec::len), Some(1), "{said}");
         assert_eq!(said[0]["page"], 2);
@@ -1335,7 +1344,7 @@ pub(crate) mod tests {
         assert_eq!(said[0]["seen_in_text"], 2);
         assert_eq!(said[0]["line"], "the rabiilt, rabiilt");
         assert_eq!(
-            recalled_to_json(&[(1, damaged(&[]))], &words),
+            recalled_to_json(&[(1, damaged(&[]))], &[], &words),
             None,
             "no fold"
         );
@@ -1345,9 +1354,21 @@ pub(crate) mod tests {
         let taught = || english_page(&[("Rabbit", 99.0), ("Rabbit", 99.0)], &[]);
         let mut held = damaged(&[1]);
         held.in_dictionary = held.in_fold.clone();
-        assert_eq!(recalled_to_json(&[(1, taught()), (2, held)], &words), None);
-        let not_held = recalled_to_json(&[(1, taught()), (2, damaged(&[1]))], &words);
+        assert_eq!(
+            recalled_to_json(&[(1, taught()), (2, held)], &[], &words),
+            None
+        );
+        let not_held = recalled_to_json(&[(1, taught()), (2, damaged(&[1]))], &[], &words);
         assert!(not_held.is_some());
+
+        // A page that came as text teaches too, and counts as this document.
+        let nothing = recalled_to_json(&[(2, damaged(&[1]))], &[], &words);
+        assert_eq!(nothing, None);
+        let exact = ["The Rabbit ran.", "A rabbit!"];
+        let taught = recalled_to_json(&[(2, damaged(&[1]))], &exact, &words);
+        let taught: Value = serde_json::from_str(&taught.expect("a suggestion")).expect("JSON");
+        assert_eq!(taught[0]["suggestion"], "rabbit,");
+        assert_eq!(taught[0]["seen_in_text"], 2);
     }
 
     /// A tilted scan is read straightened, but its stored boxes lie on the

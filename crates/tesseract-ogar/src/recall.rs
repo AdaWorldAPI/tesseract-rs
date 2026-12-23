@@ -61,11 +61,24 @@ impl TextMemory {
     /// Learn from a page, skipping the words `doubtful` marks (the fold zone)
     /// and every word not read with confidence.
     pub fn learn(&mut self, page: &DocPage, doubtful: impl Fn(&DocWord) -> bool) {
+        let words = page.lines.iter().flat_map(|l| &l.words);
+        self.learn_keys(words.map(|w| {
+            let sure = w.conf >= LEARN_CONF && !doubtful(w);
+            sure.then(|| key(&w.text)).unwrap_or_default()
+        }));
+    }
+
+    /// Learn from text that was not recognized but is given, such as a PDF
+    /// page's own text.
+    pub fn learn_text(&mut self, text: &str) {
+        self.learn_keys(text.split_whitespace().map(key));
+    }
+
+    /// Learn words in their order; an empty one breaks the order.
+    fn learn_keys(&mut self, words: impl Iterator<Item = String>) {
         let mut last: Option<String> = None;
-        for word in page.lines.iter().flat_map(|l| &l.words) {
-            let core = key(&word.text);
-            let known = !core.is_empty() && word.conf >= LEARN_CONF && !doubtful(word);
-            if !known {
+        for core in words {
+            if core.is_empty() {
                 last = None;
                 continue;
             }
