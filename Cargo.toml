@@ -44,3 +44,12 @@ curve25519-dalek = { git = "https://github.com/AdaWorldAPI/curve25519-dalek", re
 ed448-goldilocks = { git = "https://github.com/AdaWorldAPI/elliptic-curves", branch = "master" }
 md-5 = { git = "https://github.com/AdaWorldAPI/hashes", rev = "026b0e81e90ba476a5d343a8e4efbc63b814737b" }
 des = { git = "https://github.com/AdaWorldAPI/block-ciphers", rev = "7de364ede310f1ea7080c99ddf1138aeb47f9a69" }
+
+# No debug info in any profile (test inherits dev, bench inherits release):
+# the archive's dependency tree is large, and debug info multiplies its build
+# time and disk use.
+[profile.dev]
+debug = 0
+
+[profile.release]
+debug = 0

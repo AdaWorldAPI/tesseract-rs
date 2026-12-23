@@ -2602,6 +2602,7 @@ of expressing this bug.
 - **(b) Do not crop — keep headroom for trapezoid normalization.** Cropping
   destroys the margin the rectifier needs. (`rectify.rs` already learned the
   canvas-expansion half of this; the *don't crop upstream* half is unbuilt.)
+  BUILT 2026-12-23: `straighten.rs`, see the last section.
 - **(c) Never use measured sizes as a QUANTITY — only as a CLASSIFIER** for
   bold / italic / headline meta-information. This inverts what the renderer
   does today even after this commit: it still trusts a measurement for size
@@ -4993,3 +4994,28 @@ a2ui page skin's branch overlay renders (OGAR #425, a2ui-rs #85):
 Disable-verified red: placing in the largest instead of the smallest area,
 and dropping the candidate filter. The page-wide lane test runs on real
 cam96 data (fetched as CI does) and fails with a per-correction pool.
+
+## ★ Pages are straightened without cropping, and paperless does it (2026-12-23)
+
+`tesseract_ocr::straighten::straighten(grey, w, h, deskew, rectify)` is the one
+entry point for page geometry: rotation, then trapezoid. The web demo and the
+paperless archive both call it.
+
+- **The cropping bug.** `auto_deskew` rotates on a canvas of the page's own size,
+  as leptonica does, so text in the corners of a page that fills the frame was
+  lost before the trapezoid step saw it. `straighten` pads by what the rotation
+  needs and trims only blank padding. A page with room comes out byte-identical
+  to `auto_deskew`. `rectify_grey` also trimmed the page's own white margin; it
+  now trims only the margin it added.
+- **Both steps are needed.** At 5 degrees (`skew_p050`) leptonica finds the angle
+  but its confidence (2.48) is under the 3.0 gate, so deskew declines; the
+  trapezoid step corrects the page. CER over 25 pages (corpus, skew fixtures,
+  synthetic keystone, tight tilt, book curl): no page worse, 5.78% to 0 on
+  `skew_p050`, 16.5% to 0 on a keystoned page 4.
+- **Stored boxes stay in the original's frame.** The archive PDF lays the text
+  over the original image, so `ingest::restore_frame` maps every box back through
+  `Straightened::box_to_source`. Documents archived earlier are unaffected.
+- **Book fold (Buchfalz) is still not built.** Rule (a) above is a rule only: no
+  code separates page curl from trapezoid. A simulated curl of 8 and 16 px was
+  read correctly and not harmed by either step.
+- `debug = 0` in both cargo profiles is mandatory (operator, 2026-12-23).

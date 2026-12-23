@@ -486,8 +486,8 @@ async fn index(
 /// The `file`/`url` upload form's parsed fields — mirrors
 /// `tesseract-ocr-web`'s `UploadedImage`, minus the recognition-affecting
 /// checkboxes that crate carries (this crate always runs with the
-/// dictionary beam on; deskew/rectify are display-quality knobs that don't
-/// yet have a place in the archive's stored `DocIr`).
+/// dictionary beam on, and always straightens a page before reading it, see
+/// `ingest::recognize_page`).
 struct UploadedFile {
     source: UploadSource,
     /// The customer to file the document under; `None` when left empty.

@@ -38,6 +38,7 @@ pub mod renderer;
 pub mod seedfill;
 mod segment;
 pub mod stats;
+pub mod straighten;
 pub mod structured;
 pub mod textline;
 pub mod threshold;

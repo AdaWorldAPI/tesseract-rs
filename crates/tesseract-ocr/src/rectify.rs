@@ -375,8 +375,48 @@ fn required_margin(ramp: &ShearRamp, w: usize, h: usize) -> usize {
 /// missing a row that had real ink.
 #[must_use]
 pub fn rectify_grey(grey: &[u8], w: usize, h: usize, ramp: &ShearRamp) -> (Vec<u8>, usize) {
+    let (out, out_h, _) = rectify_grey_traced(grey, w, h, ramp);
+    (out, out_h)
+}
+
+/// One applied [`rectify_grey`] pass: enough to map a corrected row position
+/// back to the row it was sampled from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShearStep {
+    ramp: ShearRamp,
+    cx: f64,
+    h: usize,
+    /// Rows added above the input page (negative never occurs: only added
+    /// margin is trimmed).
+    added_top: usize,
+}
+
+impl ShearStep {
+    /// The input-page `y` that corrected point `(x, y)` was sampled from. The
+    /// shear is vertical, so `x` is unchanged.
+    #[must_use]
+    pub fn to_source_y(&self, x: f64, y: f64) -> f64 {
+        let y_old = y - self.added_top as f64;
+        let m = f64::from(self.ramp.m0) + f64::from(self.ramp.m1) * ((self.h - 1) as f64 - y_old);
+        y_old - m * (x - self.cx)
+    }
+}
+
+/// [`rectify_grey`], also returning the applied [`ShearStep`].
+fn rectify_grey_traced(
+    grey: &[u8],
+    w: usize,
+    h: usize,
+    ramp: &ShearRamp,
+) -> (Vec<u8>, usize, ShearStep) {
+    let step = |added_top| ShearStep {
+        ramp: *ramp,
+        cx: w as f64 / 2.0,
+        h,
+        added_top,
+    };
     if w == 0 || h == 0 {
-        return (grey.to_vec(), h);
+        return (grey.to_vec(), h, step(0));
     }
     let cx = w as f32 / 2.0;
     // Capped at `h`: a margin this module's own small-angle premise would
@@ -401,29 +441,16 @@ pub fn rectify_grey(grey: &[u8], w: usize, h: usize, ramp: &ShearRamp) -> (Vec<u
         }
     }
 
-    // "Expand gracefully and crop after": trim fully-background rows off the
-    // top/bottom only, so the worst-case margin above doesn't leave a fatter
-    // canvas than the content actually needs.
+    // Trim the ADDED margin where it stayed blank, never the page's own: the
+    // next pass and the line finder need the headroom the page came with.
     let is_blank_row = |y: usize| out[y * w..(y + 1) * w].iter().all(|&v| v == 255);
-    let mut top = 0;
-    while top < h2 && is_blank_row(top) {
-        top += 1;
-    }
-    let mut bottom = h2;
-    while bottom > top && is_blank_row(bottom - 1) {
-        bottom -= 1;
-    }
-    if top == 0 && bottom == h2 {
-        return (out, h2);
-    }
-    let new_h = bottom - top;
-    if new_h == 0 {
-        // Defensive only (an all-blank page never reaches this function via
-        // auto_rectify, which requires a significant ramp fit from real
-        // detected rows) — never return a degenerate zero-height image.
-        return (out, h2);
-    }
-    (out[top * w..bottom * w].to_vec(), new_h)
+    let top = (0..margin).take_while(|&y| is_blank_row(y)).count();
+    let bottom = h2
+        - (0..margin)
+            .take_while(|&i| is_blank_row(h2 - 1 - i))
+            .count();
+    let trimmed = out[top * w..bottom * w].to_vec();
+    (trimmed, bottom - top, step(margin - top))
 }
 
 /// Bound on [`auto_rectify`]'s correction passes. Each pass is a first-order
@@ -448,24 +475,35 @@ const MAX_RECTIFY_PASSES: u32 = 3;
 /// perturbed by needless resampling.
 #[must_use]
 pub fn auto_rectify(grey: &[u8], w: usize, h: usize) -> (Vec<u8>, usize) {
-    let Some(first) = fit_shear_ramp(&detect_row_shears(grey, w, h)) else {
-        return (grey.to_vec(), h);
-    };
-    if !first.is_significant(h) {
-        return (grey.to_vec(), h);
+    match auto_rectify_traced(grey, w, h) {
+        Some((out, out_h, _)) => (out, out_h),
+        None => (grey.to_vec(), h),
     }
-    let (mut current, mut current_h) = rectify_grey(grey, w, h, &first);
-    for _ in 1..MAX_RECTIFY_PASSES {
-        match fit_shear_ramp(&detect_row_shears(&current, w, current_h)) {
-            Some(ramp) if ramp.is_significant(current_h) => {
-                let (next, next_h) = rectify_grey(&current, w, current_h, &ramp);
-                current = next;
-                current_h = next_h;
-            }
-            _ => break,
+}
+
+/// [`auto_rectify`], also returning every applied pass in order; `None` when
+/// the page needs no correction.
+#[must_use]
+pub fn auto_rectify_traced(
+    grey: &[u8],
+    w: usize,
+    h: usize,
+) -> Option<(Vec<u8>, usize, Vec<ShearStep>)> {
+    let mut current: Option<(Vec<u8>, usize, Vec<ShearStep>)> = None;
+    for _ in 0..MAX_RECTIFY_PASSES {
+        let (page, page_h) = current.as_ref().map_or((grey, h), |c| (&c.0[..], c.1));
+        let Some(ramp) = fit_shear_ramp(&detect_row_shears(page, w, page_h)) else {
+            break;
+        };
+        if !ramp.is_significant(page_h) {
+            break;
         }
+        let (out, out_h, step) = rectify_grey_traced(page, w, page_h, &ramp);
+        let mut steps = current.map(|c| c.2).unwrap_or_default();
+        steps.push(step);
+        current = Some((out, out_h, steps));
     }
-    (current, current_h)
+    current
 }
 
 #[cfg(test)]

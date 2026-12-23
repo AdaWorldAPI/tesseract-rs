@@ -140,22 +140,14 @@ fn preprocess(
     decoded_h: usize,
     deskew: bool,
     rectify: bool,
-) -> (Vec<u8>, usize, bool, bool) {
-    let (after_deskew, dh, deskewed) = if deskew {
-        let (out, out_h) = tesseract_ocr::deskew::auto_deskew(decoded, w, decoded_h);
-        let changed = out_h != decoded_h || out != decoded;
-        (out, out_h, changed)
-    } else {
-        (decoded.to_vec(), decoded_h, false)
-    };
-    let (raw, h, rectified) = if rectify {
-        let (out, out_h) = tesseract_ocr::rectify::auto_rectify(&after_deskew, w, dh);
-        let changed = out_h != dh || out != after_deskew;
-        (out, out_h, changed)
-    } else {
-        (after_deskew, dh, false)
-    };
-    (raw, h, deskewed, rectified)
+) -> (Vec<u8>, usize, usize, bool, bool) {
+    match tesseract_ocr::straighten::straighten(decoded, w, decoded_h, deskew, rectify) {
+        Some(page) => {
+            let (deskewed, rectified) = (page.deskewed(), page.rectified());
+            (page.grey, page.w, page.h, deskewed, rectified)
+        }
+        None => (decoded.to_vec(), w, decoded_h, false, false),
+    }
 }
 
 fn decode_grey(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
@@ -222,7 +214,7 @@ pub fn ocr_image_bytes(
     rectify: bool,
 ) -> Result<OcrOutcome, String> {
     let (decoded, w, decoded_h) = decode_grey(bytes)?;
-    let (raw, h, _deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
+    let (raw, w, h, _deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
     let (_lang, model) = state.model(lang);
 
     let t0 = Instant::now();
@@ -296,7 +288,7 @@ pub fn ocr_image_bytes_json(
     rectify: bool,
 ) -> Result<OcrJsonOutcome, String> {
     let (decoded, w, decoded_h) = decode_grey(bytes)?;
-    let (raw, h, _deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
+    let (raw, w, h, _deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
     let (_lang, model) = state.model(lang);
 
     let t0 = Instant::now();
@@ -401,7 +393,7 @@ pub fn ocr_image_bytes_debug(
     rectify: bool,
 ) -> Result<OcrDebugOutcome, String> {
     let (decoded, w, decoded_h) = decode_grey(bytes)?;
-    let (raw, h, deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
+    let (raw, w, h, deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
     let (lang, model) = state.model(lang);
 
     let t0 = Instant::now();
@@ -503,7 +495,7 @@ mod tests {
         );
 
         // deskew=true, rectify=true — the wired production path.
-        let (out, out_h, deskewed, rectified) = preprocess(&rotated, w, h, true, true);
+        let (out, out_w, out_h, deskewed, rectified) = preprocess(&rotated, w, h, true, true);
         assert!(
             deskewed,
             "a 4-degree rotation must clear auto_deskew's gate"
@@ -532,7 +524,7 @@ mod tests {
         // either way (this alone is not order-discriminating, per the note
         // above, but it is still a real property of the composed result).
         let after = tesseract_ocr::rectify::fit_shear_ramp(
-            &tesseract_ocr::rectify::detect_row_shears(&out, w, out_h),
+            &tesseract_ocr::rectify::detect_row_shears(&out, out_w, out_h),
         );
         assert!(
             after.is_none_or(|r| !r.is_significant(out_h)),
@@ -544,9 +536,9 @@ mod tests {
     fn preprocess_with_both_flags_off_is_a_byte_identical_no_op() {
         let (w, h) = (40usize, 30usize);
         let page: Vec<u8> = (0..w * h).map(|i| (i % 256) as u8).collect();
-        let (out, out_h, deskewed, rectified) = preprocess(&page, w, h, false, false);
+        let (out, out_w, out_h, deskewed, rectified) = preprocess(&page, w, h, false, false);
         assert_eq!(out, page, "no-op preprocessing must not touch the buffer");
-        assert_eq!(out_h, h);
+        assert_eq!((out_w, out_h), (w, h));
         assert!(!deskewed);
         assert!(!rectified);
     }

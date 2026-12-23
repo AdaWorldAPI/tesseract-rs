@@ -174,6 +174,11 @@ pub use deepnsm::vocabulary::{Token, Vocabulary};
 /// crate, same reasoning as [`DocPage`] above.
 pub use tesseract_ocr::parse_pgm;
 
+/// Rotation and trapezoid correction without cropping, plus the map from a
+/// straightened box back to the original page, re-exported so a caller can
+/// straighten a page before [`OcrRequest::RecognizeDocument`].
+pub use tesseract_ocr::straighten::{straighten, Straightened};
+
 /// One typed request per declared OGAR OCR capability. Plain Rust types,
 /// zero serialization — see the module docs.
 #[derive(Debug, Clone, Copy)]
