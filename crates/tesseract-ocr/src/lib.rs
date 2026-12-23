@@ -38,6 +38,7 @@ pub mod rectify;
 pub mod renderer;
 pub mod seedfill;
 mod segment;
+pub mod shadow;
 pub mod stats;
 pub mod straighten;
 pub mod structured;

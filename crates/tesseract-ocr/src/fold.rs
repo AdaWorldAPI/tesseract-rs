@@ -46,6 +46,19 @@ pub struct Fold {
 }
 
 impl Fold {
+    /// A right-bound fold bending from the middle of the page.
+    #[cfg(test)]
+    pub(crate) fn for_test(w: usize, h: usize, shift: f64) -> Self {
+        Fold {
+            side: BoundSide::Right,
+            start: 0.5,
+            shift,
+            spread: 0.0,
+            w,
+            h,
+        }
+    }
+
     /// `t²` at column `x`.
     fn bend(&self, x: f64) -> f64 {
         bend(self.side, self.start, x / self.w as f64)

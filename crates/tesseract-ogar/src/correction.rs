@@ -47,7 +47,7 @@
 //! [`Lexicon::from_deepnsm_vocab_dir`] is one convenience adapter, not the
 //! contract.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 use tesseract_ocr::structured::DocPage;
@@ -60,7 +60,9 @@ use tesseract_ocr::structured::DocPage;
 /// token's capitalisation is restored on output.
 pub struct Lexicon {
     /// Lowercased word -> weight, for O(1) "does the lexicon know this".
-    known: HashSet<String>,
+    known: HashMap<String, u64>,
+    /// Sum of all weights.
+    total: u64,
     /// Candidates bucketed by character length, so a lookup only ever
     /// compares against words whose length is within the distance budget.
     /// Without this, every token would be diffed against the whole 18k+
@@ -74,7 +76,8 @@ impl Lexicon {
     /// by making numeric-looking tokens correctable.
     #[must_use]
     pub fn from_words<I: IntoIterator<Item = (String, u64)>>(words: I) -> Self {
-        let mut known = HashSet::new();
+        let mut known = HashMap::new();
+        let mut total = 0u64;
         let mut by_len: HashMap<usize, Vec<(String, u64)>> = HashMap::new();
         for (w, weight) in words {
             let lw = w.to_lowercase();
@@ -82,7 +85,9 @@ impl Lexicon {
                 continue;
             }
             let n = lw.chars().count();
-            if known.insert(lw.clone()) {
+            if !known.contains_key(&lw) {
+                known.insert(lw.clone(), weight);
+                total = total.saturating_add(weight);
                 by_len.entry(n).or_default().push((lw, weight));
             }
         }
@@ -91,7 +96,11 @@ impl Lexicon {
         for v in by_len.values_mut() {
             v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
-        Self { known, by_len }
+        Self {
+            known,
+            total,
+            by_len,
+        }
     }
 
     /// Convenience adapter over deepnsm's COCA vocabulary, **including
@@ -160,6 +169,23 @@ impl Lexicon {
         Ok(Self::from_words(words))
     }
 
+    /// `word`'s share of the list's total weight; 0 when it is not in it.
+    pub(crate) fn share(&self, word: &str) -> f64 {
+        let weight = self.known.get(word).copied().unwrap_or(0);
+        weight as f64 / self.total.max(1) as f64
+    }
+
+    /// The words whose length in characters lies in `lengths`.
+    pub(crate) fn of_length(
+        &self,
+        lengths: std::ops::RangeInclusive<usize>,
+    ) -> impl Iterator<Item = &str> {
+        lengths
+            .filter_map(|n| self.by_len.get(&n))
+            .flatten()
+            .map(|(w, _)| w.as_str())
+    }
+
     /// Number of distinct words.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -175,7 +201,7 @@ impl Lexicon {
     /// Case-insensitive membership.
     #[must_use]
     pub fn contains(&self, word: &str) -> bool {
-        self.known.contains(&word.to_lowercase())
+        self.known.contains_key(&word.to_lowercase())
     }
 }
 
@@ -282,7 +308,7 @@ fn levenshtein_within(a: &[char], b: &[char], budget: usize) -> Option<usize> {
 /// Real OCR words arrive as `Referenz,` or `(Kalium)`; correcting the whole
 /// string including its punctuation would blow the distance budget on an
 /// otherwise perfect match.
-fn split_core(token: &str) -> (&str, &str, &str) {
+pub(crate) fn split_core(token: &str) -> (&str, &str, &str) {
     let s = token;
     let start = s
         .char_indices()
@@ -300,7 +326,7 @@ fn split_core(token: &str) -> (&str, &str, &str) {
 /// Only the two patterns that actually occur are handled — all-caps and
 /// leading-capital — because anything more elaborate (camel case, small caps)
 /// is not something a lexicon lookup should be reshaping.
-fn match_case(model: &str, replacement: &str) -> String {
+pub(crate) fn match_case(model: &str, replacement: &str) -> String {
     let mut chars = model.chars();
     let first_upper = chars.next().is_some_and(char::is_uppercase);
     let rest_upper = model.chars().skip(1).any(char::is_alphabetic)
@@ -339,7 +365,7 @@ pub fn suggest(token: &str, lex: &Lexicon, policy: &CorrectionPolicy) -> Option<
         return None;
     }
     // Guard 2: a known word is never "corrected".
-    if lex.known.contains(&core.to_lowercase()) {
+    if lex.known.contains_key(&core.to_lowercase()) {
         return None;
     }
     let budget = policy.budget(core_chars.len());
