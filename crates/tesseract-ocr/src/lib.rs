@@ -23,6 +23,7 @@ pub mod deskew;
 pub mod dropcap;
 /// Column-lattice detection + re-segmentation of blocks that span it.
 /// Plan: `.claude/plans/quality-wave-v1.md`.
+pub mod fold;
 pub mod grid_raster;
 pub mod image_input;
 #[cfg(feature = "seg-approx")]
