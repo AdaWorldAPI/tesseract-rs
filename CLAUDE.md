@@ -2599,6 +2599,7 @@ of expressing this bug.
 
 - **(a) A bent right edge means the book's inside/gutter.** Page curvature is
   evidence about binding geometry, not noise to be flattened blindly.
+  BUILT 2026-12-23: `fold.rs` reports the bound side, see the last section.
 - **(b) Do not crop — keep headroom for trapezoid normalization.** Cropping
   destroys the margin the rectifier needs. (`rectify.rs` already learned the
   canvas-expansion half of this; the *don't crop upstream* half is unbuilt.)
@@ -5015,7 +5016,43 @@ paperless archive both call it.
 - **Stored boxes stay in the original's frame.** The archive PDF lays the text
   over the original image, so `ingest::restore_frame` maps every box back through
   `Straightened::box_to_source`. Documents archived earlier are unaffected.
-- **Book fold (Buchfalz) is still not built.** Rule (a) above is a rule only: no
-  code separates page curl from trapezoid. A simulated curl of 8 and 16 px was
-  read correctly and not harmed by either step.
+- **Book fold (Buchfalz):** built, see the next section.
 - `debug = 0` in both cargo profiles is mandatory (operator, 2026-12-23).
+
+## ★ Book fold (Buchfalz) is its own step, apart from the trapezoid (2026-12-23)
+
+Three layers, in the order they run. The first two are part of `straighten`, so
+paperless and the web demo (with "rectify" on) already use them.
+
+- **Bend: `fold.rs`.** Rotation and trapezoid move text rows linearly across the
+  page; a fold is flat, then bends toward ONE edge. Both are fitted together over
+  40 vertical strips, and a fold counts only when removing it lines the rows up
+  better than rotation and trapezoid alone (curled pages 1.05 and up, everything
+  else at most 1.02). It runs first: the trapezoid step used to read the bend as
+  slope. 36 curled pages: 17-31% wrong characters at 40 px curl to 0; 18 flat,
+  rotated, keystoned, table, column and unevenly lit cases: no false alarm.
+- **Shadow: `shadow.rs`.** The line finder drops ink that is too pale, so words in
+  the shadow went missing or were cut ("making" to "ma", at 100% confidence). It
+  restores paper and ink levels from the lit part, on one side edge only and at
+  most 35% of the width. Fold words read right: 88.0% to 98.6% (middle damage),
+  61.8% to 82.5% (hard). It guesses nothing.
+- **Memory: `tesseract_ogar::recall`.** Operator: the readable text is the muscle
+  memory for the unreadable, with COCA as the dictionary. Learns words and word
+  order from the confident part, backs them with COCA, returns SUGGESTIONS with
+  what was read and never changes the page. Numbers are in its module docs. Not
+  wired into paperless: whether recalled words may enter the archive text is a
+  decision, not a default.
+
+Honest limits:
+
+- All fixtures are synthetic (curl, squeeze, blur, shade over rendered text). No
+  real book scan has been measured.
+- DeepNSM-v2 as the judge of meaning changed no result; its published codebook is
+  trained on the King James Bible.
+- Training the LSTM on the readable part is not built: the recognizer is
+  inference-only over int8 weights. The nearest real step is Tesseract's own
+  "document dictionary": decode the fold words again with the text's own words as
+  a DAWG in the beam, which would weigh the network's own evidence.
+- The narrowing of letters toward the binding is not undone, and a double-page
+  scan with the fold in the middle is not handled.
+- COCA is English. German text needs a German word list.

@@ -82,6 +82,8 @@ pub struct RowShear {
     /// row-to-row variation, so it can only ever measure rotation, never a
     /// trapezoid's height-dependent tilt. See `crate::segment`'s module docs.
     pub slope: f32,
+    /// How much text the row holds: its glyph count.
+    pub weight: f32,
 }
 
 /// Minimum blobs a row must carry to contribute a shear sample — mirrors
@@ -108,6 +110,7 @@ pub fn detect_row_shears(grey: &[u8], w: usize, h: usize) -> Vec<RowShear> {
         .map(|row| RowShear {
             y_center: (row.min_y() + row.max_y()) / 2.0,
             slope: row.line_m(),
+            weight: row.blobs.len() as f32,
         })
         .collect()
 }
@@ -145,42 +148,62 @@ impl ShearRamp {
     }
 }
 
-/// Least-squares fit of `slope(y) = m0 + m1·y` over `shears`. `None` when
-/// there are fewer than 2 rows (a line needs 2 points) or every row sits at
-/// the same `y_center` (degenerate — zero variance, `m1` is undefined).
-/// A single-row page returns `Some(ShearRamp{m0: that row's slope, m1: 0.0})`
-/// — no height variation is observable from one row, but the row's own tilt
-/// (rotation) is still worth reporting/correcting.
+/// Fewest rows that may show a trapezoid; fewer can only show a common tilt.
+const MIN_RAMP_ROWS: usize = 5;
+
+/// Robust fit of `slope(y) = m0 + m1·y` over `shears`, each row counted by its
+/// [`RowShear::weight`]. `None` when there are no rows, or when the fit does not
+/// straighten the bulk of the text.
+///
+/// A slanted stamp or signature is a few rows with a large slope of their own.
+/// A least-squares fit is dragged along by them and tilts the page's straight
+/// text (measured: a 25 degree stamp under seven clean lines left three of them
+/// readable). So `m1` is the weighted median over all pairs of rows, `m0` the
+/// weighted median of what remains (Theil-Sen), and the ramp must at least halve
+/// the typical row's slope to be believed.
+///
+/// A single-row page returns `Some(ShearRamp{m0: that row's slope, m1: 0.0})`:
+/// no height variation is observable from one row, but its tilt is.
 #[must_use]
 pub fn fit_shear_ramp(shears: &[RowShear]) -> Option<ShearRamp> {
-    match shears.len() {
-        0 => None,
-        1 => Some(ShearRamp {
-            m0: shears[0].slope,
-            m1: 0.0,
-        }),
-        n => {
-            let n_f = n as f32;
-            let mean_y: f32 = shears.iter().map(|s| s.y_center).sum::<f32>() / n_f;
-            let mean_s: f32 = shears.iter().map(|s| s.slope).sum::<f32>() / n_f;
-            let mut cov = 0.0f32;
-            let mut var_y = 0.0f32;
-            for s in shears {
-                let dy = s.y_center - mean_y;
-                cov += dy * (s.slope - mean_s);
-                var_y += dy * dy;
-            }
-            if var_y <= f32::EPSILON {
-                return Some(ShearRamp {
-                    m0: mean_s,
-                    m1: 0.0,
-                });
-            }
-            let m1 = cov / var_y;
-            let m0 = mean_s - m1 * mean_y;
-            Some(ShearRamp { m0, m1 })
-        }
+    if shears.is_empty() {
+        return None;
     }
+    let pairs = shears.iter().enumerate().flat_map(|(i, a)| {
+        shears[i + 1..].iter().filter_map(move |b| {
+            let dy = b.y_center - a.y_center;
+            (dy.abs() > 1.0).then(|| ((b.slope - a.slope) / dy, a.weight * b.weight * dy.abs()))
+        })
+    });
+    // Through three or four rows a sloping line fits whatever they say.
+    let m1 = if shears.len() < MIN_RAMP_ROWS {
+        0.0
+    } else {
+        weighted_median(pairs).unwrap_or(0.0)
+    };
+    let rest = shears.iter().map(|s| (s.slope - m1 * s.y_center, s.weight));
+    let m0 = weighted_median(rest)?;
+    let ramp = ShearRamp { m0, m1 };
+    let typical = |residual: &dyn Fn(&RowShear) -> f32| {
+        weighted_median(shears.iter().map(|s| (residual(s).abs(), s.weight))).unwrap_or(0.0)
+    };
+    let before = typical(&|s| s.slope);
+    let after = typical(&|s| s.slope - ramp.at(s.y_center));
+    (after <= 0.5 * before).then_some(ramp)
+}
+
+/// The value at which half the total weight is reached.
+fn weighted_median(values: impl Iterator<Item = (f32, f32)>) -> Option<f32> {
+    let mut v: Vec<(f32, f32)> = values.collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let half = v.iter().map(|x| x.1).sum::<f32>() / 2.0;
+    let mut seen = 0.0;
+    v.iter()
+        .find(|x| {
+            seen += x.1;
+            seen >= half
+        })
+        .map(|x| x.0)
 }
 
 /// Sample one output pixel under the shear-ramp map, or `None` when the
@@ -705,7 +728,9 @@ mod tests {
             400 * out_h,
             "buffer length must match the reported height"
         );
-        let after = fit_shear_ramp(&detect_row_shears(&out, 400, out_h)).expect("fit after");
+        // No believable ramp left is the best outcome.
+        let after = fit_shear_ramp(&detect_row_shears(&out, 400, out_h))
+            .unwrap_or(ShearRamp { m0: 0.0, m1: 0.0 });
         assert!(
             !after.is_significant(out_h),
             "auto-rectified output should read as ~straight: m0={} m1={}",
@@ -871,6 +896,54 @@ mod tests {
             rectified.chunks(w).take(new_h).any(|row| row[mx] == 0),
             "top-edge pixel at x={mx} must survive the degenerate-ramp path"
         );
+    }
+
+    fn row(y_center: f32, slope: f32, weight: f32) -> RowShear {
+        RowShear {
+            y_center,
+            slope,
+            weight,
+        }
+    }
+
+    /// Straight text with a slanted stamp or signature stays straight, and a
+    /// real trapezoid is still found under one.
+    #[test]
+    fn a_slanted_stamp_does_not_tilt_the_page() {
+        let stamp = [
+            row(80.0, 0.47, 8.0),
+            row(110.0, 0.44, 7.0),
+            row(140.0, 0.45, 6.0),
+        ];
+        let lines = |slope: fn(f32) -> f32| {
+            (4..12).map(move |i| {
+                let y = 50.0 * i as f32;
+                row(y, slope(y), 25.0)
+            })
+        };
+
+        let straight: Vec<RowShear> = lines(|_| 0.001).chain(stamp).collect();
+        let tilts = fit_shear_ramp(&straight).is_some_and(|r| r.is_significant(700));
+        assert!(!tilts, "{:?}", fit_shear_ramp(&straight));
+
+        let keystone: Vec<RowShear> = lines(|y| 0.0002 * y - 0.05).chain(stamp).collect();
+        let r = fit_shear_ramp(&keystone).expect("the trapezoid is there");
+        assert!(
+            (r.m1 - 0.0002).abs() < 0.00003 && (r.m0 + 0.05).abs() < 0.01,
+            "{r:?}"
+        );
+    }
+
+    /// A page of one short line and a longer stamp has no bulk to follow: the
+    /// rows disagree, so nothing is tilted.
+    #[test]
+    fn rows_that_disagree_do_not_tilt_the_page() {
+        let rows = [
+            row(600.0, 0.0, 20.0),
+            row(300.0, 0.3, 18.0),
+            row(250.0, -0.2, 18.0),
+        ];
+        assert!(fit_shear_ramp(&rows).is_none_or(|r| !r.is_significant(700)));
     }
 
     #[test]

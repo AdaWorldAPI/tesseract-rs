@@ -80,6 +80,9 @@ pub mod reasoning;
 /// note that the lexicon must match the document's language.
 pub mod correction;
 
+/// Words the fold left half legible, recalled from the rest of the text.
+pub mod recall;
+
 /// Every OCR capability this crate's [`OcrExecutor::execute`] handles, in the
 /// same order as [`ogar_vocab::ocr_actions::OCR_ACTION_NAMES`] — this
 /// crate's half of the exhaustiveness fuse (see the module docs).
@@ -174,7 +177,7 @@ pub use deepnsm::vocabulary::{Token, Vocabulary};
 /// crate, same reasoning as [`DocPage`] above.
 pub use tesseract_ocr::parse_pgm;
 
-/// Rotation and trapezoid correction without cropping, plus the map from a
+/// Fold, rotation and trapezoid correction without cropping, plus the map from a
 /// straightened box back to the original page, re-exported so a caller can
 /// straighten a page before [`OcrRequest::RecognizeDocument`].
 pub use tesseract_ocr::straighten::{straighten, Straightened};
