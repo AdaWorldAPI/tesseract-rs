@@ -68,6 +68,9 @@ mod col {
     pub const DOC_IR_JSON: &str = "doc_ir_json";
     pub const INGESTED_AT_UNIX_MS: &str = "ingested_at_unix_ms";
     pub const SPO_JSON: &str = "spo_json";
+    /// Added after the first release: [`super::LanceStore::connect`] adds it to
+    /// a table that lacks it.
+    pub const RECALLED_JSON: &str = "recalled_json";
 }
 
 /// Why a store operation failed.
@@ -121,7 +124,12 @@ fn schema() -> SchemaRef {
         // graceful-degrade shape `filename` already uses on this table, not
         // a new pattern.
         Field::new(col::SPO_JSON, DataType::Utf8, true),
+        recalled_field(),
     ]))
+}
+
+fn recalled_field() -> Field {
+    Field::new(col::RECALLED_JSON, DataType::Utf8, true)
 }
 
 /// One archived document, as read back from the table — the paperless-ngx-
@@ -169,6 +177,10 @@ pub struct DocumentRow {
     /// either way. Rows written before the belief moved to `CausalEdge64`
     /// carry a float `coverage` and `truth` pair instead of the `f`/`c` bytes.
     pub spo_json: Option<String>,
+    /// Suggestions for words a book's fold left half legible, as the caller
+    /// wrote them with [`LanceStore::set_recalled`]; `None` when there are none.
+    /// They are guesses: [`Self::doc_ir_json`] keeps what was read.
+    pub recalled_json: Option<String>,
 }
 
 impl DocumentRow {
@@ -250,6 +262,14 @@ impl LanceStore {
         if !legacy.is_empty() {
             table.drop_columns(&legacy).await?;
         }
+        if existing.field_with_name(col::RECALLED_JSON).is_err() {
+            let column = Arc::new(Schema::new(vec![recalled_field()]));
+            table
+                .add_columns()
+                .transform(lancedb::table::NewColumnTransform::AllNulls(column))
+                .execute()
+                .await?;
+        }
         let meta = crate::archive_meta::MetaStore::open(&db).await?;
         Ok(Self { db, table, meta })
     }
@@ -301,6 +321,7 @@ impl LanceStore {
                 Arc::new(StringArray::from(vec![doc_ir_json])),
                 Arc::new(Int64Array::from(vec![ingested_at_unix_ms])),
                 Arc::new(StringArray::from(vec![spo_json])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
             ],
         )
         .map_err(|_| StoreError::Malformed("record batch assembly"))?;
@@ -312,6 +333,34 @@ impl LanceStore {
             .when_not_matched_insert_all();
         merge.execute(Box::new(reader)).await?;
         Ok(keys.root)
+    }
+
+    /// Store suggestions for a document's half-legible words, or clear them with
+    /// `None`. [`Self::put`] clears them too: a new reading makes old
+    /// suggestions stale.
+    ///
+    /// # Errors
+    /// [`StoreError::Db`] if the write fails.
+    pub async fn set_recalled(
+        &self,
+        hash_hex: &str,
+        recalled_json: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let quoted = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        self.table
+            .update()
+            .only_if(format!(
+                "{} = {}",
+                col::CONTENT_SHA256_HEX,
+                quoted(hash_hex)
+            ))
+            .column(
+                col::RECALLED_JSON,
+                recalled_json.map_or("CAST(NULL AS STRING)".to_string(), quoted),
+            )
+            .execute()
+            .await?;
+        Ok(())
     }
 
     /// List documents, newest first — the paperless-ngx "document list"
@@ -459,6 +508,7 @@ fn rows_from_batches(batches: &[RecordBatch]) -> Result<Vec<DocumentRow>, StoreE
         let doc_ir_json = downcast_str(batch, col::DOC_IR_JSON)?;
         let ingested_at = downcast_i64(batch, col::INGESTED_AT_UNIX_MS)?;
         let spo_json = downcast_str_opt(batch, col::SPO_JSON);
+        let recalled_json = downcast_str_opt(batch, col::RECALLED_JSON);
 
         for i in 0..batch.num_rows() {
             let mut g = [0u8; 16];
@@ -477,6 +527,9 @@ fn rows_from_batches(batches: &[RecordBatch]) -> Result<Vec<DocumentRow>, StoreE
                 doc_ir_json: doc_ir_json.value(i).to_string(),
                 ingested_at_unix_ms: ingested_at.value(i),
                 spo_json: spo_json
+                    .as_ref()
+                    .and_then(|a| (!a.is_null(i)).then(|| a.value(i).to_string())),
+                recalled_json: recalled_json
                     .as_ref()
                     .and_then(|a| (!a.is_null(i)).then(|| a.value(i).to_string())),
             });
@@ -809,6 +862,8 @@ mod tests {
             let mut fields: Vec<Field> = schema()
                 .fields()
                 .iter()
+                // Newer than that archive.
+                .filter(|f| f.name() != col::RECALLED_JSON)
                 .map(|f| f.as_ref().clone())
                 .collect();
             fields.push(Field::new(col::LEGACY_TEXT, DataType::Utf8, false));
@@ -1011,6 +1066,41 @@ mod tests {
             1
         );
         assert!(store.meta().is_reviewed(&hex).await.expect("read"));
+    }
+
+    /// A table from before the column existed is upgraded in place, and
+    /// suggestions round-trip, quotes included, without touching the text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recalled_suggestions_round_trip_and_old_tables_gain_the_column() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().join("a.lance").to_string_lossy().to_string();
+        let bytes = b"recalled";
+        let hash = ContentSha256::of(bytes);
+        let hex = format!("{hash:?}");
+        let store = LanceStore::connect(&uri).await.expect("connect");
+        let ir = sample_ir("image/png");
+        store
+            .put(&hash, None, 90, false, &ir, 1, None)
+            .await
+            .expect("put");
+        store
+            .table
+            .drop_columns(&[col::RECALLED_JSON])
+            .await
+            .expect("an old table");
+        drop(store);
+
+        let store = LanceStore::connect(&uri).await.expect("reopen");
+        let row = store.get(&hex).await.expect("get").expect("kept");
+        assert_eq!(row.recalled_json, None);
+        let said = r#"[{"suggestion":"don't"}]"#;
+        store.set_recalled(&hex, Some(said)).await.expect("set");
+        let row = store.get(&hex).await.expect("get").expect("row");
+        assert_eq!(row.recalled_json.as_deref(), Some(said));
+        assert_eq!(row.doc_ir().expect("ir"), ir, "what was read is untouched");
+        store.set_recalled(&hex, None).await.expect("clear");
+        let row = store.get(&hex).await.expect("get").expect("row");
+        assert_eq!(row.recalled_json, None);
     }
 
     /// `spo_json` is nullable and must round-trip BOTH states: a document

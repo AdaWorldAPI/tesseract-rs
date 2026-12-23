@@ -14,6 +14,7 @@
 //! duplicate's bytes never reach the producer at all — holds identically:
 //! see [`ingest_for_customer`]'s early return on [`Verdict::Duplicate`].
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,9 @@ use serde_json::Value;
 use tesseract_ocr_pdf::{
     extract_page_image, extract_text_layer, page_media_box_points, pdf_page_count,
 };
+use tesseract_ogar::correction::Lexicon;
 use tesseract_ogar::reasoning::{SentenceBelief, SentenceReasoner};
+use tesseract_ogar::recall::{recall, TextMemory};
 use tesseract_ogar::sentences::assemble_sentences;
 use tesseract_ogar::{
     straighten, BinarizeMode, OcrExecError, OcrExecutor, OcrRequest, OcrResponse, Straightened,
@@ -316,32 +319,41 @@ pub async fn ingest_into(
     // alone do not.
     let word = word_kind(&bytes, filename.as_deref());
     let st = state.clone();
-    let (bytes, doc_json, spo_json, triple_count) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let executor = st.executor_for(lang).0;
-        // The deepnsm vocabulary is the English COCA list and its parser reads
-        // English word order, so facts are extracted from English documents
-        // only. A German document is archived without them, not with English
-        // misreadings of German sentences. `None` (no deepnsm vocabulary
-        // loaded, or a German document) skips extraction; it is not a failed
-        // ingest.
-        let reasoner = st.reasoner.as_ref().filter(|_| lang == OcrLang::Eng);
-        let recognized = if is_pdf(&bytes) {
-            recognize_pdf(executor, reasoner, &bytes)?
-        } else if let Some(kind) = word {
-            read_word(kind, &bytes)?
-        } else {
-            recognize_image(executor, reasoner, &bytes)?
-        };
-        Ok::<_, IngestError>((
-            bytes,
-            recognized.doc_json,
-            recognized.spo_json,
-            recognized.triple_count,
-        ))
-    })
-    .await
-    .map_err(|e| IngestError::Task(e.to_string()))??;
+    let (bytes, doc_json, spo_json, triple_count, recalled_json) =
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let executor = st.executor_for(lang).0;
+            // The deepnsm vocabulary is the English COCA list and its parser reads
+            // English word order, so facts are extracted from English documents
+            // only. A German document is archived without them, not with English
+            // misreadings of German sentences. `None` (no deepnsm vocabulary
+            // loaded, or a German document) skips extraction; it is not a failed
+            // ingest.
+            let english = st
+                .reasoner
+                .as_ref()
+                .filter(|_| lang == OcrLang::Eng)
+                .map(|reasoner| English {
+                    reasoner,
+                    words: st.words.as_ref(),
+                });
+            let recognized = if is_pdf(&bytes) {
+                recognize_pdf(executor, english, &bytes)?
+            } else if let Some(kind) = word {
+                read_word(kind, &bytes)?
+            } else {
+                recognize_image(executor, english, &bytes)?
+            };
+            Ok::<_, IngestError>((
+                bytes,
+                recognized.doc_json,
+                recognized.spo_json,
+                recognized.triple_count,
+                recognized.recalled_json,
+            ))
+        })
+        .await
+        .map_err(|e| IngestError::Task(e.to_string()))??;
 
     let (mean_confidence, low_confidence) = quality_from_doc_json(&doc_json);
     let mime: &str = match word {
@@ -449,6 +461,12 @@ pub async fn ingest_into(
         )
         .await
         .map_err(IngestError::Store)?;
+    if let Some(recalled) = &recalled_json {
+        // Suggestions only: the document is stored either way.
+        if let Err(e) = state.store.set_recalled(&hex, Some(recalled)).await {
+            eprintln!("tesseract-paperless-web: word suggestions not stored: {e}");
+        }
+    }
     drop(held);
     // The S3 copy of the original and record, as soon as the local commit
     // stands: not after search indexing, so a failed index write cannot leave
@@ -531,35 +549,116 @@ struct Recognized {
     spo_json: Option<String>,
     /// SPO triples found across all sentences.
     triple_count: usize,
+    /// Suggestions for words in a book's fold, as [`recalled_to_json`] writes
+    /// them; `None` when there are none.
+    recalled_json: Option<String>,
 }
 
-/// Recognize one image upload: decode, recognize, and (when `reasoner` is
-/// given) extract facts.
+/// What reading English text needs: the fact extractor and the word list.
+#[derive(Clone, Copy)]
+struct English<'a> {
+    reasoner: &'a SentenceReasoner,
+    words: Option<&'a Lexicon>,
+}
+
+/// One page read for its text: its facts, its words, and which of them (by
+/// their boxes) lie where a book's fold damaged the page.
+struct EnglishPage {
+    beliefs: Vec<SentenceBelief>,
+    words: tesseract_ogar::DocPage,
+    in_fold: HashSet<(i32, i32, i32, i32)>,
+    /// Those of them the model's own dictionary holds.
+    in_dictionary: HashSet<(i32, i32, i32, i32)>,
+}
+
+/// Recognize one image upload: decode, recognize, and (when `english` is
+/// given) extract facts and word suggestions.
 fn recognize_image(
     executor: &OcrExecutor,
-    reasoner: Option<&SentenceReasoner>,
+    english: Option<English<'_>>,
     bytes: &[u8],
 ) -> Result<Recognized, IngestError> {
     let (grey, w, h) = decode_grey(bytes).map_err(IngestError::Decode)?;
-    let (doc_json, beliefs) = recognize_page(executor, reasoner, &grey, w, h)?;
-    let (spo_json, triple_count) = match beliefs {
-        Some(beliefs) => {
-            let triple_count = beliefs.iter().map(|b| b.triples.len()).sum();
-            (Some(spo_beliefs_to_json(&beliefs)), triple_count)
-        }
-        None => (None, 0),
-    };
+    let (doc_json, read) = recognize_page(executor, english, &grey, w, h)?;
+    let pages: Vec<(usize, EnglishPage)> = read.into_iter().map(|p| (1, p)).collect();
     Ok(Recognized {
         doc_json,
-        spo_json,
-        triple_count,
+        spo_json: english.map(|_| facts_to_json(&pages)),
+        triple_count: triple_count(&pages),
+        recalled_json: english.and_then(|e| recalled_to_json(&pages, &[], e.words?)),
     })
+}
+
+fn triple_count(pages: &[(usize, EnglishPage)]) -> usize {
+    let beliefs = pages.iter().flat_map(|(_, p)| &p.beliefs);
+    beliefs.map(|b| b.triples.len()).sum()
+}
+
+fn facts_to_json(pages: &[(usize, EnglishPage)]) -> String {
+    let beliefs: Vec<SentenceBelief> = pages
+        .iter()
+        .flat_map(|(_, p)| p.beliefs.iter().cloned())
+        .collect();
+    spo_beliefs_to_json(&beliefs)
+}
+
+/// Suggest words for what a book's fold left half legible, from the readable
+/// text of the whole document and the word list. `pages` carry their page
+/// numbers; `exact` is the text of the pages that needed no recognition.
+///
+/// Every suggestion is written with its page, its line as read, what was read
+/// and how far it leads the next explanation (`lead`). The text itself is not
+/// changed.
+fn recalled_to_json(
+    pages: &[(usize, EnglishPage)],
+    exact: &[&str],
+    words: &Lexicon,
+) -> Option<String> {
+    if pages.iter().all(|(_, p)| p.in_fold.is_empty()) {
+        return None;
+    }
+    let mut memory = TextMemory::new();
+    for (_, p) in pages {
+        memory.learn(&p.words, |w| p.in_fold.contains(&w.bbox));
+    }
+    for text in exact {
+        memory.learn_text(text);
+    }
+    let mut out = Vec::new();
+    for (number, p) in pages {
+        for r in recall(
+            &p.words,
+            |w| p.in_fold.contains(&w.bbox),
+            &memory,
+            words,
+            None,
+        ) {
+            let line: Vec<&str> = p.words.lines[r.line]
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect();
+            let read = &p.words.lines[r.line].words[r.word];
+            if p.in_dictionary.contains(&read.bbox) && !r.outweighs_a_dictionary() {
+                continue;
+            }
+            out.push(serde_json::json!({
+                "page": number,
+                "line": line.join(" "),
+                "read": r.from,
+                "suggestion": r.to,
+                "seen_in_text": r.seen_in_text,
+                "lead": (r.lead * 100.0).round() / 100.0,
+            }));
+        }
+    }
+    (!out.is_empty()).then(|| Value::from(out).to_string())
 }
 
 /// Recognize one page raster: straighten it if it is rotated or keystoned
 /// (nothing is cropped), recognize the
 /// straightened page, and map every box of the `doc.v1` JSON back onto the
-/// original raster. The facts (when `reasoner` is given) are read from the
+/// original raster. Facts and words (when `english` is given) are read from the
 /// same straightened page.
 ///
 /// The searchable archive PDF lays the text over the original image (see
@@ -568,11 +667,11 @@ fn recognize_image(
 /// for byte.
 fn recognize_page(
     executor: &OcrExecutor,
-    reasoner: Option<&SentenceReasoner>,
+    english: Option<English<'_>>,
     grey: &[u8],
     w: usize,
     h: usize,
-) -> Result<(String, Option<Vec<SentenceBelief>>), IngestError> {
+) -> Result<(String, Option<EnglishPage>), IngestError> {
     let straightened = straighten(grey, w, h, true, true);
     let (page, pw, ph) = straightened
         .as_ref()
@@ -581,11 +680,32 @@ fn recognize_page(
     if let Some(s) = &straightened {
         doc_json = restore_frame(s, &doc_json, w, h)?;
     }
-    let beliefs = match reasoner {
-        Some(reasoner) => Some(raster_beliefs(executor, reasoner, page, pw, ph)?),
-        None => None,
+    let Some(english) = english else {
+        return Ok((doc_json, None));
     };
-    Ok((doc_json, beliefs))
+    let (beliefs, words) = raster_beliefs(executor, english.reasoner, page, pw, ph)?;
+    let in_fold = straightened.as_ref().map_or_else(HashSet::new, |s| {
+        let boxes = words.lines.iter().flat_map(|l| &l.words);
+        boxes
+            .map(|w| w.bbox)
+            .filter(|&(l, t, r, b)| s.in_fold(f64::from(l + r) / 2.0, f64::from(t + b) / 2.0))
+            .collect()
+    });
+    let in_dictionary = words
+        .lines
+        .iter()
+        .flat_map(|l| &l.words)
+        .filter(|w| in_fold.contains(&w.bbox))
+        .filter(|w| executor.knows_word(w.text.trim_matches(|c: char| !c.is_alphabetic())))
+        .map(|w| w.bbox)
+        .collect();
+    let read = EnglishPage {
+        beliefs,
+        words,
+        in_fold,
+        in_dictionary,
+    };
+    Ok((doc_json, Some(read)))
 }
 
 /// Rewrite a `doc.v1` JSON from the straightened page's frame into the
@@ -670,7 +790,7 @@ fn raster_beliefs(
     grey: &[u8],
     w: usize,
     h: usize,
-) -> Result<Vec<SentenceBelief>, IngestError> {
+) -> Result<(Vec<SentenceBelief>, tesseract_ogar::DocPage), IngestError> {
     let words = match executor.execute(OcrRequest::RecognizePageWords {
         grey,
         width: w,
@@ -683,7 +803,8 @@ fn raster_beliefs(
     };
     let page =
         tesseract_ogar::DocPage::from_line_words(&words, executor.charset(), w as u32, h as u32);
-    Ok(reasoner.analyze(assemble_sentences(&page)))
+    let beliefs = reasoner.analyze(assemble_sentences(&page));
+    Ok((beliefs, page))
 }
 
 /// Recognize a PDF upload page by page into one combined `doc.v1` document.
@@ -707,7 +828,7 @@ fn raster_beliefs(
 /// [`IngestError::Recognize`] if the recognizer fails on a page image.
 fn recognize_pdf(
     executor: &OcrExecutor,
-    reasoner: Option<&SentenceReasoner>,
+    english: Option<English<'_>>,
     bytes: &[u8],
 ) -> Result<Recognized, IngestError> {
     let page_total = pdf_page_count(bytes)
@@ -730,7 +851,8 @@ fn recognize_pdf(
 
     let mut pages: Vec<Value> = Vec::with_capacity(page_total);
     let mut first_ocr_doc: Option<Value> = None;
-    let mut beliefs: Vec<SentenceBelief> = Vec::new();
+    let mut read: Vec<(usize, EnglishPage)> = Vec::new();
+    let mut exact: Vec<&str> = Vec::new();
     for index in 0..page_total {
         let number = index + 1;
         let text = texts.get(index).and_then(|t| t.as_deref());
@@ -752,8 +874,8 @@ fn recognize_pdf(
         };
         match raster {
             Some(img) => {
-                let (doc_json, page_beliefs) =
-                    recognize_page(executor, reasoner, &img.data, img.w, img.h)?;
+                let (doc_json, page_read) =
+                    recognize_page(executor, english, &img.data, img.w, img.h)?;
                 let mut doc: Value = serde_json::from_str(&doc_json).map_err(|e| {
                     IngestError::Task(format!("page {number}: recognizer output is not JSON: {e}"))
                 })?;
@@ -768,28 +890,23 @@ fn recognize_pdf(
                 page["page"] = Value::from(number);
                 pages.push(page);
                 first_ocr_doc.get_or_insert(doc);
-                beliefs.extend(page_beliefs.unwrap_or_default());
+                read.extend(page_read.map(|p| (number, p)));
             }
             None => {
                 let media_box = u32::try_from(number)
                     .ok()
                     .and_then(|n| page_media_box_points(bytes, n));
                 pages.push(text_layer_page(number, text, media_box));
+                exact.extend(text);
             }
         }
     }
 
-    let (spo_json, triple_count) = match reasoner {
-        Some(_) => (
-            Some(spo_beliefs_to_json(&beliefs)),
-            beliefs.iter().map(|b| b.triples.len()).sum(),
-        ),
-        None => (None, 0),
-    };
     Ok(Recognized {
         doc_json: combine_pages(first_ocr_doc, pages),
-        spo_json,
-        triple_count,
+        spo_json: english.map(|_| facts_to_json(&read)),
+        triple_count: triple_count(&read),
+        recalled_json: english.and_then(|e| recalled_to_json(&read, &exact, e.words?)),
     })
 }
 
@@ -882,6 +999,7 @@ fn read_word(kind: WordKind, bytes: &[u8]) -> Result<Recognized, IngestError> {
         doc_json: combine_pages(None, vec![page]),
         spo_json: None,
         triple_count: 0,
+        recalled_json: None,
     })
 }
 
@@ -1169,6 +1287,88 @@ pub(crate) mod tests {
         assert!(words > 30, "the page must be read ({words} words)");
         let ink: Vec<usize> = (0..w * h).filter(|&i| grey[i] < 100).collect();
         ink.iter().filter(|&&i| covered[i]).count() as f64 / ink.len() as f64
+    }
+
+    fn english_page(words: &[(&str, f32)], in_fold: &[usize]) -> EnglishPage {
+        let bbox = |i: usize| (10 * i as i32, 0, 10 * i as i32 + 8, 20);
+        let word = |(i, &(text, conf)): (usize, &(&str, f32))| tesseract_ogar::DocWord {
+            text: text.to_string(),
+            bbox: bbox(i),
+            conf,
+            leading_space: i > 0,
+            numeric_norm: None,
+        };
+        EnglishPage {
+            beliefs: Vec::new(),
+            words: tesseract_ogar::DocPage {
+                width: 1000,
+                height: 100,
+                lines: vec![tesseract_ogar::DocLine {
+                    bbox: (0, 0, 1000, 20),
+                    words: words.iter().enumerate().map(word).collect(),
+                    metrics: None,
+                }],
+            },
+            in_fold: in_fold.iter().map(|&i| bbox(i)).collect(),
+            in_dictionary: HashSet::new(),
+        }
+    }
+
+    /// What one page taught helps another page of the same document, and only
+    /// words in the fold are questioned.
+    #[test]
+    fn half_legible_words_are_suggested_from_the_whole_document() {
+        let words = Lexicon::from_words([("the".to_string(), 100), ("ran".to_string(), 50)]);
+        let readable = english_page(
+            &[
+                ("the", 99.0),
+                ("Rabbit", 99.0),
+                ("ran", 99.0),
+                ("the", 99.0),
+                ("Rabbit", 99.0),
+            ],
+            &[],
+        );
+        let damaged = |fold: &[usize]| {
+            english_page(
+                &[("the", 99.0), ("rabiilt,", 88.0), ("rabiilt", 88.0)],
+                fold,
+            )
+        };
+        let said = recalled_to_json(&[(1, readable), (2, damaged(&[1]))], &[], &words);
+        let said: Value = serde_json::from_str(&said.expect("a suggestion")).expect("JSON");
+        assert_eq!(said.as_array().map(Vec::len), Some(1), "{said}");
+        assert_eq!(said[0]["page"], 2);
+        assert_eq!(said[0]["read"], "rabiilt,");
+        assert_eq!(said[0]["suggestion"], "rabbit,");
+        assert_eq!(said[0]["seen_in_text"], 2);
+        assert_eq!(said[0]["line"], "the rabiilt, rabiilt");
+        assert_eq!(
+            recalled_to_json(&[(1, damaged(&[]))], &[], &words),
+            None,
+            "no fold"
+        );
+
+        // The model's dictionary holds what was read: two letters off is not
+        // enough to doubt it.
+        let taught = || english_page(&[("Rabbit", 99.0), ("Rabbit", 99.0)], &[]);
+        let mut held = damaged(&[1]);
+        held.in_dictionary = held.in_fold.clone();
+        assert_eq!(
+            recalled_to_json(&[(1, taught()), (2, held)], &[], &words),
+            None
+        );
+        let not_held = recalled_to_json(&[(1, taught()), (2, damaged(&[1]))], &[], &words);
+        assert!(not_held.is_some());
+
+        // A page that came as text teaches too, and counts as this document.
+        let nothing = recalled_to_json(&[(2, damaged(&[1]))], &[], &words);
+        assert_eq!(nothing, None);
+        let exact = ["The Rabbit ran.", "A rabbit!"];
+        let taught = recalled_to_json(&[(2, damaged(&[1]))], &exact, &words);
+        let taught: Value = serde_json::from_str(&taught.expect("a suggestion")).expect("JSON");
+        assert_eq!(taught[0]["suggestion"], "rabbit,");
+        assert_eq!(taught[0]["seen_in_text"], 2);
     }
 
     /// A tilted scan is read straightened, but its stored boxes lie on the

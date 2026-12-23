@@ -5039,9 +5039,17 @@ paperless and the web demo (with "rectify" on) already use them.
 - **Memory: `tesseract_ogar::recall`.** Operator: the readable text is the muscle
   memory for the unreadable, with COCA as the dictionary. Learns words and word
   order from the confident part, backs them with COCA, returns SUGGESTIONS with
-  what was read and never changes the page. Numbers are in its module docs. Not
-  wired into paperless: whether recalled words may enter the archive text is a
-  decision, not a default.
+  what was read and never changes the page. Numbers are in its module docs.
+- **Paperless shows them as suggestions (operator, 2026-12-23).** The archived
+  text stays what was read. `ingest::recalled_to_json` learns from every page of
+  the document and only questions words lying in the fold
+  (`Straightened::in_fold`); they are stored in the nullable `recalled_json`
+  column (added in place to older archives, copied to S3) and listed on the
+  document page when `lead >= 1.2`. English documents only. A word the model's
+  own dictionary holds is questioned only one letter from a word of the text
+  (`Recalled::outweighs_a_dictionary`): over 36 synthetic pages 19 shown
+  suggestions right, 4 wrong, no correct word questioned; without that rule a
+  real upload turned "licking" into "making".
 
 Honest limits:
 
