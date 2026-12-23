@@ -30,6 +30,11 @@
   table.fields td, table.regions td, table.triples td, table.triples th { padding: .35rem .5rem; border-bottom: 1px solid var(--brand-border); vertical-align: top; }
   table.fields td:first-child { font-weight: 600; white-space: nowrap; }
   table.triples th { text-align: left; font-size: .75rem; text-transform: uppercase; letter-spacing: .03em; background: var(--brand-subtle-bg); color: var(--brand-muted); }
+  ul.recalled { list-style: none; margin: 0; padding: 0; font-size: .9rem; }
+  ul.recalled li { padding: .4rem 0; border-bottom: 1px solid var(--brand-border); }
+  ul.recalled .where, ul.recalled .line { color: var(--brand-muted); font-size: .85em; }
+  ul.recalled .where { margin-left: .5rem; }
+  ul.recalled .line { display: block; }
   table.triples td.sentence { color: var(--brand-muted); font-size: .85em; }
   .region-kind {
     display: inline-block; font-size: .75rem; font-weight: 600; text-transform: uppercase;
@@ -384,6 +389,22 @@
       <tr><td><span class="region-kind">{{ self.t(r.kind) }}</span></td><td>{{ r.text }}</td></tr>
       {% endfor %}
     </table>
+  </div>
+  {% endif %}
+
+  {% if !recalled.is_empty() %}
+  <div class="card">
+    <h2>{{ self.t("Suggested words") }}</h2>
+    <p class="note">{{ self.t("Hard to read in the fold of the book. The text above shows what was read; these are guesses, not changes.") }}</p>
+    <ul class="recalled">
+      {% for r in recalled %}
+      <li>
+        <span>{{ r.read }}</span> → <strong>{{ r.suggestion }}</strong>
+        <span class="where">{{ self.t("Page") }} {{ r.page }}, {% if r.seen %}{{ self.t("used elsewhere in this document") }}{% else %}{{ self.t("from the word list") }}{% endif %}</span>
+        <span class="line">{{ r.line }}</span>
+      </li>
+      {% endfor %}
+    </ul>
   </div>
   {% endif %}
 

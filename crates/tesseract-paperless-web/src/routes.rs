@@ -1930,6 +1930,45 @@ struct TripleView {
     object: String,
 }
 
+/// One suggestion for a word a book's fold left half legible.
+#[derive(Debug, Clone, PartialEq)]
+struct RecalledView {
+    page: u64,
+    read: String,
+    suggestion: String,
+    line: String,
+    /// The document itself uses the word elsewhere.
+    seen: bool,
+}
+
+/// Suggestions leading by less than this are not shown: below it more were
+/// wrong than right (see `tesseract_ogar::recall`).
+const SHOWN_LEAD: f64 = 1.2;
+
+/// Parse [`tesseract_paperless::store::DocumentRow::recalled_json`] (written by
+/// `ingest::recalled_to_json`), surest first within a page. Malformed JSON shows
+/// nothing, like [`parse_spo_triples`].
+fn parse_recalled(json: &str) -> Vec<RecalledView> {
+    let Ok(serde_json::Value::Array(mut all)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    let lead = |v: &serde_json::Value| v["lead"].as_f64().unwrap_or(0.0);
+    let page = |v: &serde_json::Value| v["page"].as_u64().unwrap_or(0);
+    all.retain(|v| lead(v) >= SHOWN_LEAD);
+    all.sort_by(|a, b| page(a).cmp(&page(b)).then(lead(b).total_cmp(&lead(a))));
+    let text = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+    all.iter()
+        .map(|v| RecalledView {
+            page: page(v),
+            read: text(v, "read"),
+            suggestion: text(v, "suggestion"),
+            line: text(v, "line"),
+            seen: v["seen_in_text"].as_u64().unwrap_or(0) > 0,
+        })
+        .filter(|v| !v.suggestion.is_empty())
+        .collect()
+}
+
 /// Parse [`tesseract_paperless::store::DocumentRow::spo_json`] (the shape
 /// `tesseract-paperless-web::ingest::spo_beliefs_to_json` writes) into the
 /// flat rows the template renders. Malformed/absent JSON degrades to an
@@ -2018,6 +2057,7 @@ struct DocumentDetailTemplate {
     regions: Vec<RegionView>,
     fields: Vec<(String, String)>,
     triples: Vec<TripleView>,
+    recalled: Vec<RecalledView>,
     /// Current assignments and assignable definitions, one group per kind.
     groups: Vec<KindGroup>,
     /// Whether the document is marked reviewed (spec R3a).
@@ -2352,6 +2392,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         regions: Vec::new(),
         fields: Vec::new(),
         triples: Vec::new(),
+        recalled: Vec::new(),
         groups: Vec::new(),
         reviewed: false,
         suggestions: Vec::new(),
@@ -2654,6 +2695,11 @@ async fn document_detail_page(
         regions,
         fields,
         triples,
+        recalled: row
+            .recalled_json
+            .as_deref()
+            .map(parse_recalled)
+            .unwrap_or_default(),
         from_inbox,
         has_original,
         preview_available,
@@ -6183,6 +6229,23 @@ mod tests {
         assert_eq!(rows[0].sentence, "The dog sees the cat.");
     }
 
+    #[test]
+    fn recalled_words_are_shown_surest_first_and_doubtful_ones_not_at_all() {
+        let json = r#"[
+            {"page":2,"line":"the bam","read":"bam","suggestion":"bank","seen_in_text":0,"lead":3.0},
+            {"page":1,"line":"a gol","read":"gol","suggestion":"got","seen_in_text":2,"lead":0.6},
+            {"page":1,"line":"x begam","read":"begam","suggestion":"began","seen_in_text":4,"lead":1.8},
+            {"page":1,"line":"x abowt","read":"abowt","suggestion":"about","seen_in_text":9,"lead":3.1}
+        ]"#;
+        let shown: Vec<(u64, String, bool)> = parse_recalled(json)
+            .into_iter()
+            .map(|v| (v.page, v.suggestion, v.seen))
+            .collect();
+        let want = [(1, "about", true), (1, "began", true), (2, "bank", false)];
+        assert_eq!(shown, want.map(|(p, s, seen)| (p, s.to_string(), seen)));
+        assert!(parse_recalled("nonsense").is_empty() && parse_recalled("{}").is_empty());
+    }
+
     /// Malformed or absent `spo_json` (the "no reasoner ran" state) must
     /// degrade to an empty list, never panic the detail page.
     #[test]
@@ -8252,6 +8315,7 @@ mod tests {
             doc_ir_json: String::new(),
             ingested_at_unix_ms,
             spo_json: None,
+            recalled_json: None,
         }
     }
 

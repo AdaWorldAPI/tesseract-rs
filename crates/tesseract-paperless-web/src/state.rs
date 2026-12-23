@@ -77,6 +77,9 @@ pub struct AppState {
     /// `OcrExecutor` capability — see `reasoning.rs`'s module docs for the
     /// AS-IS BOUNDARY this sits on.
     pub reasoner: Option<SentenceReasoner>,
+    /// The same vocabulary as a word list, for recalling words a book's fold
+    /// left half legible (`tesseract_ogar::recall`). English, like the facts.
+    pub words: Option<tesseract_ogar::correction::Lexicon>,
     /// Bounds concurrent CPU-bound recognitions, same reasoning as
     /// `tesseract-ocr-web::AppState::recognize_permits`.
     pub recognize_permits: Arc<Semaphore>,
@@ -330,6 +333,14 @@ impl AppState {
             None
         };
 
+        let words = reasoner.as_ref().and_then(|_| {
+            tesseract_ogar::correction::Lexicon::from_deepnsm_vocab_dir(deepnsm_vocab_dir)
+                .map_err(|e| {
+                    eprintln!("tesseract-paperless-web: no word list ({e}), no word suggestions");
+                })
+                .ok()
+        });
+
         let permits = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2);
@@ -348,6 +359,7 @@ impl AppState {
                 .map(|_| Arc::new(tokio::sync::Mutex::new(())))
                 .collect(),
             reasoner,
+            words,
             recognize_permits: Arc::new(Semaphore::new(permits)),
             tasks: crate::tasks::TaskBoard::default(),
             auto: std::sync::RwLock::new(AutoSlot::Pending),

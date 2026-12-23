@@ -43,7 +43,8 @@ pub struct Straightened {
     /// Its height; may exceed the source's.
     pub h: usize,
     source: (usize, usize),
-    lit: bool,
+    /// The columns whose shadow was lifted.
+    lit: Option<std::ops::Range<usize>>,
     fold: Option<FoldStep>,
     rotation: Option<RotationStep>,
     shears: Vec<ShearStep>,
@@ -53,7 +54,19 @@ impl Straightened {
     /// Whether the shadow in the fold was lifted.
     #[must_use]
     pub fn lit(&self) -> bool {
-        self.lit
+        self.lit.is_some()
+    }
+
+    /// Whether a straightened point lies where the book's fold damaged the
+    /// page: in its shadow, or where the paper bends.
+    #[must_use]
+    pub fn in_fold(&self, x: f64, y: f64) -> bool {
+        let (x, _) = self.to_source(x, y);
+        let shaded = self
+            .lit
+            .as_ref()
+            .is_some_and(|c| (c.start as f64..c.end as f64).contains(&x));
+        shaded || self.fold().is_some_and(|f| f.bends_at(x))
     }
 
     /// The book fold that was taken out, with the side the page is bound on.
@@ -140,17 +153,17 @@ pub fn straighten(
         w,
         h,
         source: (w, h),
-        lit: false,
+        lit: None,
         fold: None,
         rotation: None,
         shears: Vec::new(),
     };
     if rectify {
         if let Some(out) = lift_shadow(grey, w, h) {
-            page.grey = out;
-            page.lit = true;
+            page.grey = out.grey;
+            page.lit = Some(out.columns);
         }
-        let input = if page.lit { &page.grey } else { grey };
+        let input = if page.lit.is_some() { &page.grey } else { grey };
         if let Some(fold) = detect_fold(input, w, h) {
             let (out, oh, step) = flatten_fold(input, fold);
             page.grey = out;
@@ -159,7 +172,7 @@ pub fn straighten(
         }
     }
     if deskew {
-        let input = if page.lit || page.fold.is_some() {
+        let input = if page.lit.is_some() || page.fold.is_some() {
             &page.grey
         } else {
             grey
@@ -171,7 +184,7 @@ pub fn straighten(
         }
     }
     if rectify {
-        let changed = page.lit || page.fold.is_some() || page.deskewed();
+        let changed = page.lit.is_some() || page.fold.is_some() || page.deskewed();
         let input = if changed { &page.grey } else { grey };
         if let Some((out, oh, shears)) = auto_rectify_traced(input, page.w, page.h) {
             page.grey = out;
@@ -179,7 +192,7 @@ pub fn straighten(
             page.shears = shears;
         }
     }
-    let changed = page.lit || page.fold.is_some() || page.deskewed() || page.rectified();
+    let changed = page.lit.is_some() || page.fold.is_some() || page.deskewed() || page.rectified();
     changed.then_some(page)
 }
 
@@ -360,7 +373,7 @@ mod tests {
             w: 400,
             h: 300,
             source: (400, 300),
-            lit: false,
+            lit: None,
             fold: Some(flatten_fold(&blank, Fold::for_test(400, 300, -60.0)).2),
             rotation: Some(RotationStep {
                 angle: -0.1,
@@ -375,6 +388,25 @@ mod tests {
         assert!(deepest > bottom(20).max(bottom(390)) + 3.0, "must bulge");
         let [_, _, _, b] = page.box_to_source([20.0, 140.0, 390.0, 160.0]);
         assert!(f64::from(b) + 1.0 >= deepest, "{b} cuts off {deepest}");
+    }
+
+    #[test]
+    fn the_damaged_part_is_where_the_fold_is() {
+        let mut page = Straightened {
+            grey: vec![255; 400 * 300],
+            w: 400,
+            h: 300,
+            source: (400, 300),
+            lit: Some(330..400),
+            fold: None,
+            rotation: None,
+            shears: Vec::new(),
+        };
+        assert!(page.in_fold(350.0, 10.0) && !page.in_fold(320.0, 10.0));
+        page.lit = None;
+        assert!(!page.in_fold(399.0, 10.0), "no fold, no damage");
+        page.fold = Some(flatten_fold(&page.grey, Fold::for_test(400, 300, 40.0)).2);
+        assert!(page.in_fold(390.0, 100.0) && !page.in_fold(210.0, 100.0));
     }
 
     #[test]

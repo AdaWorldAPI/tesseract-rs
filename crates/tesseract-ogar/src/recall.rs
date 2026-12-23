@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use tesseract_ocr::structured::{DocPage, DocWord};
 
-use crate::correction::{match_case, split_core, Lexicon};
+use crate::correction::{levenshtein_within, match_case, split_core, Lexicon};
 
 /// Confidence from which a word is learned.
 const LEARN_CONF: f32 = 97.0;
@@ -111,6 +111,19 @@ pub struct Recalled {
     pub lead: f64,
 }
 
+impl Recalled {
+    /// Whether to believe this about a word a large dictionary (such as
+    /// [`crate::OcrExecutor::knows_word`]) holds. Such a word may well be
+    /// right, but large dictionaries hold misspellings too, so it is only
+    /// questioned when it is one letter away from a word of this very text.
+    #[must_use]
+    pub fn outweighs_a_dictionary(&self) -> bool {
+        let letters = |s: &str| key(s).chars().collect::<Vec<char>>();
+        self.seen_in_text > 0
+            && levenshtein_within(&letters(&self.from), &letters(&self.to), 1).is_some()
+    }
+}
+
 /// The comparable form of a token: its letters, lowercased.
 fn key(token: &str) -> String {
     if token.chars().any(char::is_numeric) {
@@ -169,12 +182,16 @@ pub fn recall(
         let Some((to, lead)) = best(seen, read.conf, known, &near, memory, words) else {
             continue;
         };
+        // Marks no text carries there are misread ink too.
+        let stray =
+            |c: &char| c.is_alphanumeric() || ".,;:!?'\"()-\u{201c}\u{201d}\u{2019}".contains(*c);
         let (pre, core, post) = split_core(&read.text);
+        let clean = |s: &str| s.chars().filter(stray).collect::<String>();
         out.push(Recalled {
             line,
             word,
             from: read.text.clone(),
-            to: format!("{pre}{}{post}", match_case(core, &to)),
+            to: format!("{}{}{}", clean(pre), match_case(core, &to), clean(post)),
             seen_in_text: memory.count(&to),
             lead,
         });
@@ -243,7 +260,8 @@ fn best(
         } else {
             0.34 * longest as f64
         };
-        if d > limit {
+        // ... and the text itself must use so short a word.
+        if d > limit || (longest <= 3 && memory.count(word) == 0) {
             continue;
         }
         let score = PRIOR * near.prior(word, words.share(word), memory) - LETTER * d;
@@ -460,7 +478,10 @@ mod tests {
 
     #[test]
     fn the_word_list_helps_where_the_text_is_silent() {
-        assert_eq!(told(&page(&[&[("cats", 99.0), ("amd", 91.0)]])).len(), 1);
+        let got = told(&page(&[&[("the", 99.0), ("bamk\u{2122}", 91.0)]]));
+        assert_eq!(got, [("bamk\u{2122}".to_string(), "bank".to_string())]);
+        // Too short for the list alone.
+        assert_eq!(told(&page(&[&[("cats", 99.0), ("amd", 91.0)]])), []);
     }
 
     /// Every one of these was once "repaired" into a commoner word.
@@ -511,6 +532,44 @@ mod tests {
                 Some(want),
                 "after {before}"
             );
+        }
+    }
+
+    #[test]
+    fn a_dictionary_word_is_questioned_only_one_letter_from_the_text() {
+        let said = |from: &str, to: &str, seen_in_text| Recalled {
+            line: 0,
+            word: 0,
+            from: from.to_string(),
+            to: to.to_string(),
+            seen_in_text,
+            lead: 2.0,
+        };
+        assert!(said("litte,", "little,", 5).outweighs_a_dictionary());
+        assert!(!said("licking", "making", 5).outweighs_a_dictionary());
+        assert!(!said("litte", "little", 0).outweighs_a_dictionary());
+    }
+
+    /// Words COCA lacks but the model's dictionary holds; misreadings are not in
+    /// it.
+    #[test]
+    fn the_models_own_dictionary_knows_uncommon_words() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/model");
+        let p = |n: &str| root.join(format!("eng.lstm{n}"));
+        let ex = crate::OcrExecutor::from_data_paths(
+            &p(""),
+            &p("-unicharset"),
+            &p("-recoder"),
+            Some(&p("-word-dawg")),
+            Some(&p("-punc-dawg")),
+            Some(&p("-number-dawg")),
+        )
+        .expect("the committed model loads");
+        for word in ["licking", "Licking", "rabbit", "the"] {
+            assert!(ex.knows_word(word), "{word}");
+        }
+        for word in ["rabiilt", "begam", "abewt", "thimk", "lickin#", ""] {
+            assert!(!ex.knows_word(word), "{word}");
         }
     }
 }
