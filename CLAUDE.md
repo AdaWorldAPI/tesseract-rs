@@ -5182,6 +5182,19 @@ Open:
   and more on a 9-megapixel page. Lines should be cut from the original once.
 - The memory (`recall`) only questions words in a book's fold.
 - A textured cover or a page lying on its side is still read as nonsense.
-- The fold's squeeze toward the binding is not stretched back. Operator: assume a
-  fold shows 60 % of the page there, so leave two thirds more room; try a golden
-  spiral (1/phi = 0.618) as the curve, and the letters' own widths as the ruler.
+
+## ★ The book fold's squeeze is taken out, measured by the page's own letters (2026-12-24)
+
+`tesseract_ocr::squeeze`, run by `straighten` after the bend. Report, limits and
+numbers: `docs/BOOK-FOLD-SELF-CALIBRATION.md`.
+
+- The flat 45 % of the page lends its letters as the ruler; the others vote for how
+  much narrower they are. Nothing is read. Golden spiral as the curve (operator);
+  others fit as well. Room for up to two thirds more width (operator).
+- Character errors on 36 synthetic folds 4.9 % to 2.1 %. Two real scans of about
+  1530 come out straight and even. Flat pages: nothing found, nothing changed.
+- `Straightened::to_source` maps x back too, so boxes still fit the original.
+- Open: one Lanczos step per text line instead of up to four resamplings per page;
+  dark paper edges read as ink; the memory (`recall`) beyond the fold.
+- **Operator: all algebra and API stay in this repository** (permissive licence).
+  paperless-rs transcribes paperless-ngx, which is copyleft, and only consumes.
