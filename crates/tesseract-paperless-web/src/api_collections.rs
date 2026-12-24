@@ -57,6 +57,9 @@
 //! deletes nothing; `…/documents/:hash/delete` then deletes the document for
 //! good, and refuses (409) while its retention period holds it without one.
 
+// The error side is the complete refusal, built at most once per request.
+#![allow(clippy::result_large_err)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

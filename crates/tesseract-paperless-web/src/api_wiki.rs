@@ -15,6 +15,9 @@
 //! `read` on the document's own collection. Archive paperwork is never placed;
 //! it has its own pages.
 
+// The error side is the complete refusal, built at most once per request.
+#![allow(clippy::result_large_err)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
