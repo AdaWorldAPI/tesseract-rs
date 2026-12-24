@@ -610,6 +610,14 @@ async fn store_reading(
             )
             .await
             .map_err(IngestError::Store)?;
+        // The index may hold the new text even so: the reload after its commit
+        // can be what failed. Put the old text back there too, if that works.
+        let st = state.clone();
+        let hex = row.content_sha256_hex.clone();
+        let name = row.filename.unwrap_or_default();
+        let text = tesseract_paperless::render::plain_text(&before);
+        let _ =
+            tokio::task::spawn_blocking(move || st.search.index_document(&hex, &name, &text)).await;
     }
     indexed
 }

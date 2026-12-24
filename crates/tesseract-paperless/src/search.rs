@@ -329,11 +329,15 @@ fn schema_and_fields() -> (Schema, Fields) {
     )
 }
 
+/// Memory the index writer may use before it writes a segment.
+const WRITER_MEMORY: usize = 50_000_000;
+
 /// An open, persistent full-text index.
 pub struct SearchIndex {
     index: Index,
     fields: Fields,
-    writer: Mutex<IndexWriter>,
+    /// `None` after a failed batch: the next one opens a new writer.
+    writer: Mutex<Option<IndexWriter>>,
     reader: IndexReader,
     rebuilt: bool,
     #[cfg(test)]
@@ -387,7 +391,7 @@ impl SearchIndex {
                 .tokenizers()
                 .register(analyzer, stem_analyzer(language));
         }
-        let writer: IndexWriter = index.writer(50_000_000)?;
+        let writer: IndexWriter = index.writer(WRITER_MEMORY)?;
         // `Manual`, not `OnCommitWithDelay`: the delayed policy reloads the
         // reader ASYNCHRONOUSLY off a filesystem watcher, so a search that
         // runs immediately after `commit()` can race it and see the STALE
@@ -405,7 +409,7 @@ impl SearchIndex {
         Ok(Self {
             index,
             fields,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
             reader,
             rebuilt,
             #[cfg(test)]
@@ -486,10 +490,32 @@ impl SearchIndex {
         upserts: &[(&str, &str, &str)],
         deletes: &[&str],
     ) -> Result<(), SearchError> {
-        let mut writer = self
+        let mut slot = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut writer = match slot.take() {
+            Some(w) => w,
+            None => self.index.writer(WRITER_MEMORY)?,
+        };
+        // On failure the writer is dropped with everything it had queued, or
+        // the next batch's commit would bring this one's changes in.
+        self.stage_and_commit(&mut writer, upserts, deletes)?;
+        *slot = Some(writer);
+        drop(slot);
+        #[cfg(test)]
+        self.commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.reader.reload()?;
+        Ok(())
+    }
+
+    fn stage_and_commit(
+        &self,
+        writer: &mut IndexWriter,
+        upserts: &[(&str, &str, &str)],
+        deletes: &[&str],
+    ) -> Result<(), SearchError> {
         for hash_hex in deletes {
             writer.delete_term(Term::from_field_text(self.fields.hash, hash_hex));
         }
@@ -508,16 +534,7 @@ impl SearchIndex {
             }
             writer.add_document(d)?;
         }
-        if let Err(e) = writer.commit() {
-            // Or the next document's commit would bring this one's changes in.
-            let _ = writer.rollback();
-            return Err(e.into());
-        }
-        drop(writer);
-        #[cfg(test)]
-        self.commits
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.reader.reload()?;
+        writer.commit()?;
         Ok(())
     }
 
@@ -1143,7 +1160,8 @@ mod tests {
         assert_eq!(idx.tokenize_text(token).expect("tokenize"), [token]);
         let [en, de] = idx.fields.text_stem;
         {
-            let mut w = idx.writer.lock().expect("writer");
+            let mut slot = idx.writer.lock().expect("writer");
+            let w = slot.as_mut().expect("writer");
             w.add_document(doc!(
                 idx.fields.hash => "docA",
                 idx.fields.filename => "doc.pdf",
@@ -1175,5 +1193,27 @@ mod tests {
         assert!((a - 2.0 * 1.2f32.ln()).abs() < 1e-4, "A = {a}");
         // The extra equivalent lens raises B above A.
         assert!(b > a + 0.4, "A = {a}, B = {b}");
+    }
+
+    /// A failed batch leaves nothing behind: a later document's commit does not
+    /// bring it in, and indexing works again once the directory does.
+    /// Disable: keep the writer after a failure in `apply_batch`.
+    #[test]
+    fn a_failed_batch_leaves_nothing_for_the_next_commit() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let (dir, away) = (parent.path().join("index"), parent.path().join("away"));
+        let idx = SearchIndex::open_or_create(&dir).expect("open_or_create");
+        idx.index_document("a", "a.png", "first apple")
+            .expect("index");
+        std::fs::rename(&dir, &away).expect("take the directory away");
+        assert!(idx.index_document("b", "b.png", "second banana").is_err());
+        assert!(idx.index_document("a", "a.png", "other cherry").is_err());
+        std::fs::rename(&away, &dir).expect("bring it back");
+        idx.index_document("c", "c.png", "third damson")
+            .expect("indexing works again");
+        let mut held = idx.indexed_hashes().expect("hashes");
+        held.sort();
+        assert_eq!(held, ["a", "c"]);
+        assert_eq!(idx.search("apple", 10).expect("search").hits.len(), 1);
     }
 }
