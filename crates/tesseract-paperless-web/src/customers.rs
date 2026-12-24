@@ -15,6 +15,9 @@
 //! ]}
 //! ```
 //!
+//! The grants say which memberships a caller holds; OGAR's RBAC authority
+//! decides what those reach ([`crate::iam`]).
+//!
 //! A caller's scope is the union of every matching grant. A caller no grant
 //! matches sees nothing. `"*"` covers every customer and the documents that
 //! have none; a list covers only documents filed under one of its codes.
@@ -96,6 +99,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use lance_graph_contract::rbac_plug::RbacBinding;
 use serde::Deserialize;
 use tesseract_paperless::archive_meta::{valid_customer_code, Collection, Tier};
 
@@ -166,6 +170,8 @@ pub enum Need {
 #[derive(Debug, Clone)]
 pub struct CustomerPolicy {
     grants: Vec<Grant>,
+    /// OGAR's authority over the document class, bound when the policy loads.
+    binding: RbacBinding,
     /// The cold stores each collection may use, in the policy's order.
     cold_stores: BTreeMap<Collection, Vec<Tier>>,
     /// Each collection's retention period, per mode.
@@ -354,8 +360,11 @@ impl CustomerPolicy {
                 customers,
             });
         }
+        let binding = crate::iam::bind()
+            .map_err(|e| format!("customer policy: OGAR refuses the archive's roles: {e}"))?;
         Ok(Self {
             grants,
+            binding,
             cold_stores,
             retention,
         })
@@ -418,18 +427,20 @@ impl CustomerPolicy {
         collection: Collection,
         need: Need,
     ) -> Scope {
-        let mut set = BTreeSet::new();
+        crate::iam::decide(&self.binding, &self.held(grants), collection, need)
+    }
+
+    /// The memberships the token's `(org, role_key)` pairs are worth.
+    fn held(&self, grants: &[(String, String)]) -> crate::iam::Held {
+        let mut held = crate::iam::Held::none();
         for g in &self.grants {
-            if g.collection != collection || (need == Need::Write && !g.write) {
-                continue;
-            }
             let holds = |key: &str| grants.iter().any(|(o, r)| *o == g.org && r == key);
             if g.requires.as_deref().is_some_and(|req| !holds(req)) {
                 continue;
             }
             if let Some(prefix) = &g.wildcard {
                 // Every held key with the prefix names one customer; the grant's own
-                // customers bound which. Never `Scope::All`.
+                // customers bound which. Never a whole collection.
                 for (o, r) in grants {
                     let Some(rest) = r.strip_prefix(prefix.as_str()).filter(|_| *o == g.org) else {
                         continue;
@@ -440,7 +451,7 @@ impl CustomerPolicy {
                         Customers::List(codes) => codes.contains(&code),
                     };
                     if bounded && valid_customer_code(&code) {
-                        set.insert(code);
+                        held.customer(g.collection, &code, g.write);
                     }
                 }
                 continue;
@@ -449,11 +460,15 @@ impl CustomerPolicy {
                 continue;
             }
             match &g.customers {
-                Customers::All => return Scope::All,
-                Customers::List(codes) => set.extend(codes.iter().cloned()),
+                Customers::All => held.whole(g.collection, g.write),
+                Customers::List(codes) => {
+                    for code in codes {
+                        held.customer(g.collection, code, g.write);
+                    }
+                }
             }
         }
-        Scope::Customers(set)
+        held
     }
 
     /// The cold stores `collection` may use, in the policy's order; empty
@@ -715,7 +730,7 @@ mod tests {
 
     /// A grant reaches only its own collection: a contract grant gives no
     /// archive scope and no docs, an archive grant gives no contracts.
-    /// Disable: drop the `g.collection != collection` check in `scope_in`.
+    /// Disable: pass one fixed collection to the memberships in `held`.
     #[test]
     fn a_grant_reaches_only_its_own_collection() {
         let p = CustomerPolicy::from_json(POLICY_V2).expect("parse");

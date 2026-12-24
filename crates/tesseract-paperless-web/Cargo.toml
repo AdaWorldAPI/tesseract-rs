@@ -59,6 +59,13 @@ wordcraft-formats = { git = "https://github.com/AdaWorldAPI/wordcraft", branch =
 ogar-auth = { path = "../../../OGAR/crates/ogar-auth" }
 ogar-oidc = { path = "../../../OGAR/crates/ogar-oidc" }
 ogar-encryption = { path = "../../../OGAR/crates/ogar-encryption" }
+# Authorization (src/iam.rs): OGAR's RBAC authority over the document class.
+# The contract and the kernel come from git, as ogar-rbac takes them, so the
+# plug and the authority share one set of types.
+ogar-rbac = { path = "../../../OGAR/crates/ogar-rbac" }
+ogar-vocab = { path = "../../../OGAR/crates/ogar-vocab" }
+lance-graph-contract = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main" }
+lance-graph-rbac = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main" }
 getrandom = "0.2"
 sha2 = "0.10"
 base64 = "0.22"
