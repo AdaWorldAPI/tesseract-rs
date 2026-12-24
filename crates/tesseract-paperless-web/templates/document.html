@@ -379,6 +379,16 @@
   <div class="card">
     <h2>{{ self.t("Recognized text") }}</h2>
     <pre class="text">{{ text }}</pre>
+    {% if has_original %}
+    <form class="inline" action="/documents/{{ hash_hex }}/read-again" method="post">
+      <select name="ocr_lang" aria-label="{{ self.t("Document language") }}">
+        <option value="deu">{{ self.t("German") }}</option>
+        <option value="eng"{% if read_in_english %} selected{% endif %}>{{ self.t("English") }}</option>
+      </select>
+      <button type="submit" class="secondary">{{ self.t("Read the text again") }}</button>
+    </form>
+    <p class="note">{{ self.t("Replaces the recognized text with a new reading of the original. Title, dates, tags and notes stay.") }}</p>
+    {% endif %}
   </div>
 
   {% if !regions.is_empty() %}

@@ -289,6 +289,7 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Customer changed" => "Kunde geändert",
         "Note added" => "Notiz hinzugefügt",
         "Note deleted" => "Notiz gelöscht",
+        "Read again" => "Neu gelesen",
         "Restored from the trash" => "Aus dem Papierkorb wiederhergestellt",
         "Share links" => "Freigabelinks",
         "No share links yet." => "Noch keine Freigabelinks.",
@@ -351,6 +352,8 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Delete document" => "Dokument löschen",
         // trash
         "Trash" => "Papierkorb",
+        "Read the text again" => "Text neu lesen",
+        "Replaces the recognized text with a new reading of the original. Title, dates, tags and notes stay." => "Ersetzt den erkannten Text durch eine neue Lesung des Originals. Titel, Daten, Tags und Notizen bleiben.",
         "Move to trash" => "In den Papierkorb",
         "Move this document to the trash?" => "Dieses Dokument in den Papierkorb legen?",
         "Restore" => "Wiederherstellen",
@@ -529,6 +532,7 @@ const DYNAMIC: &[&str] = &[
     "Note deleted",
     "Moved to the trash",
     "Restored from the trash",
+    "Read again",
     "Original file",
     "Archived PDF",
 ];

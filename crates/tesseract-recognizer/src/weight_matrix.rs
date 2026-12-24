@@ -1,6 +1,9 @@
 //! `WeightMatrix` load side (recognizer Leaf 2) — the int-mode `DeSerialize` of
-//! Tesseract's `WeightMatrix` (`lstm/weightmatrix.cpp:280-320`), consuming the
-//! byte-parity-proven [`crate::matrix_dot_vector_i32`] for the forward step.
+//! Tesseract's `WeightMatrix` (`lstm/weightmatrix.cpp:280-320`), plus the forward
+//! step. It computes the byte-parity-proven [`crate::matrix_dot_vector_i32`]
+//! value with one dot product per output: the general int8 matmul packs the
+//! constant weights again on every timestep and computes 16 columns where a
+//! vector needs one (four times slower on a whole page, same result).
 //!
 //! ## Binary format (int mode; little-endian `TFile`)
 //!
@@ -26,12 +29,12 @@
 //! `num_out`.
 //!
 //! [`WeightMatrix::forward`] scales in **f32** to match Tesseract's in-env
-//! `TFloat = float` (FAST_FLOAT build); the integer accumulate underneath is the
-//! byte-parity-proven [`crate::matrix_dot_vector_i32`].
+//! `TFloat = float` (FAST_FLOAT build); the integer accumulate underneath equals
+//! the byte-parity-proven [`crate::matrix_dot_vector_i32`].
 
 use ndarray::Array2;
 
-use crate::{matrix_dot_vector, matrix_dot_vector_i32, RecognizerError};
+use crate::{matrix_dot_vector, RecognizerError, INT8_MAX_I8};
 
 /// `kInt8Flag` (`weightmatrix.cpp:229`) — mode bit: the matrix stores int8 weights.
 const K_INT8_FLAG: u8 = 1;
@@ -52,6 +55,9 @@ const MAX_WEIGHTS: usize = 50_000_000;
 pub struct WeightMatrix {
     /// int8 weights, `num_out × (num_in + 1)`; the last column is the bias.
     wi: Array2<i8>,
+    /// `128 · Σ row` of `wi`: what shifting the input from i8 to u8 adds to each
+    /// output's dot product.
+    shift: Vec<i32>,
     /// per-output scale (`scale_disk / INT8_MAX`), length `num_out`.
     scales: Vec<f64>,
     /// Whether the adam flag was set (training metadata; inference ignores it).
@@ -108,6 +114,11 @@ impl WeightMatrix {
         }
         let wi = Array2::from_shape_vec((dim1, dim2), data)
             .map_err(|_| RecognizerError::DimMismatch("weight data length != dim1*dim2"))?;
+        let shift = wi
+            .rows()
+            .into_iter()
+            .map(|row| 128 * row.iter().map(|&v| i32::from(v)).sum::<i32>())
+            .collect();
         // scales_: u32 count, then count doubles (= scale_mem · INT8_MAX).
         let num_scales = r.read_u32()? as usize;
         let mut scales = Vec::with_capacity(num_scales.min(MAX_WEIGHTS));
@@ -123,6 +134,7 @@ impl WeightMatrix {
         Ok((
             Self {
                 wi,
+                shift,
                 scales,
                 use_adam,
             },
@@ -156,19 +168,42 @@ impl WeightMatrix {
 
     /// The int8 forward step `v = W·u`, matching Tesseract's FAST_FLOAT build:
     /// `v[i] = f32(combined[i]) · f32(scale[i])`, where `combined` is the
-    /// byte-parity-proven integer accumulate. The scale is applied in **f32** so
+    /// byte-parity-proven integer accumulate ([`Self::combined`]). The scale is applied in **f32** so
     /// the result is bit-identical to libtesseract's `MatrixDotVector` on the
     /// in-env (`TFloat = float`) library.
     ///
     /// # Errors
     ///
-    /// Propagates [`crate::matrix_dot_vector_i32`]'s dimension / GEMM errors.
+    /// [`RecognizerError::DimMismatch`] if `u.len() != num_inputs()`.
     pub fn forward(&self, u: &[i8]) -> Result<Vec<f32>, RecognizerError> {
-        let combined = matrix_dot_vector_i32(self.wi.view(), u)?;
+        let combined = self.combined(u)?;
         Ok(combined
             .iter()
             .zip(&self.scales)
             .map(|(&c, &s)| (c as f32) * (s as f32))
+            .collect())
+    }
+
+    /// The integer value [`crate::matrix_dot_vector_i32`] gives for these
+    /// weights, as one u8×i8 dot product per output: the input (with the bias
+    /// input 127 appended) is shifted by 128, and `shift` takes that out again.
+    fn combined(&self, u: &[i8]) -> Result<Vec<i32>, RecognizerError> {
+        if self.wi.ncols() != u.len() + 1 {
+            return Err(RecognizerError::DimMismatch("u length != num_in"));
+        }
+        let weights = self
+            .wi
+            .as_slice()
+            .ok_or(RecognizerError::DimMismatch("weights not contiguous"))?;
+        let input: Vec<u8> = u
+            .iter()
+            .chain([&INT8_MAX_I8])
+            .map(|&v| (v as u8) ^ 128)
+            .collect();
+        Ok(weights
+            .chunks_exact(input.len())
+            .zip(&self.shift)
+            .map(|(row, shift)| ndarray::simd::vnni_dot_u8_i8(&input, row) - shift)
             .collect())
     }
 
@@ -274,6 +309,36 @@ mod tests {
         assert_eq!(v, vec![215.5_f32, 225.5]);
         let v64 = wm.forward_f64(&[10, 20]).expect("valid");
         assert_eq!(v64, vec![215.5_f64, 225.5]);
+    }
+
+    /// The dot-product path against the general matmul, over sizes around the
+    /// 32- and 64-lane kernels and with the extreme values in both operands.
+    #[test]
+    fn combined_equals_the_general_matmul() {
+        let mut state = 0x9E37_79B9_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match state >> 29 {
+                0 => i8::MIN,
+                1 => i8::MAX,
+                _ => (state >> 16) as i8,
+            }
+        };
+        for num_in in [0, 1, 30, 31, 32, 63, 64, 65, 191, 384] {
+            for num_out in [1, 3, 16, 17] {
+                let wi: Vec<i8> = (0..num_out * (num_in + 1)).map(|_| next()).collect();
+                let bytes = build(num_out, num_in + 1, &wi, &vec![1.0; num_out], false);
+                let wm = WeightMatrix::from_le_bytes(&bytes).expect("valid");
+                let u: Vec<i8> = (0..num_in).map(|_| next()).collect();
+                assert_eq!(
+                    wm.combined(&u).expect("valid"),
+                    crate::matrix_dot_vector_i32(wm.wi.view(), &u).expect("valid"),
+                    "{num_out}x{num_in}"
+                );
+            }
+        }
+        let wm = WeightMatrix::from_le_bytes(&build(1, 3, &[1, 2, 3], &[1.0], false));
+        assert!(wm.expect("valid").forward(&[1]).is_err());
     }
 
     #[test]

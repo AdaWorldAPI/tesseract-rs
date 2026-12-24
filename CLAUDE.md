@@ -5093,3 +5093,27 @@ frequencies from the readable text. `tesseract_paperless::word_truth` does that.
 - **A rule fitted on one book looked perfect (18 of 18) and was 57 of 61, then 46 of
   53 on fresh texts.** Judge changes here on text the rule has never seen.
 - Still true: synthetic folds only, English only, one page at a time.
+
+## ★ Reading is 5-6 times faster, and archived documents can be read again (2026-12-24)
+
+- **Dot product, not matmul.** `WeightMatrix::forward` uses
+  `ndarray::simd::vnni_dot_u8_i8` per output. The general `matmul_i8_to_i32` packed
+  the constant weights again on every timestep and computed 16 columns where a vector
+  needs one. Same integers, pinned by `combined_equals_the_general_matmul`.
+- **Rows are read in parallel**, across all blocks of a page
+  (`LstmRecognizer::read_rows`). Each row has its own freshly seeded randomizer, so the
+  thread count never changes the result. What is left is mostly layout, in one thread.
+- **One reading per page.** `Document` and `OcrResponse::DocumentOut` carry the typed
+  `DocPage` the JSON was rendered from. The archive used to recognize English pages a
+  second time for facts and fold words. On the 336 synthetic fold pages, suggestions and
+  corrections came out identical (177 of 190, 446 of 538).
+- **Measured** (release, 4 cores, document path, output byte-identical): book page 9.4 to
+  2.1-2.6 s, `page_01` 1.8 to 0.34 s, dense page 12-14 to 2.0 s. The archive's English
+  pages also save the whole second pass.
+- **"Read the text again"** (`POST /documents/:hash/read-again`, paperless-ngx's
+  Reprocess): a task like an upload. It replaces only what the reading gave. Access is
+  checked again under the document's lock before the write. The S3 record is noted as
+  outdated first (`replica::COPY_INTENTS`), because the replicator otherwise only looks
+  for missing records and would keep an old reading after a failed copy.
+- The archive does not store the language a document was read in; the page preselects
+  English when facts were extracted, since only an English reading does that.
