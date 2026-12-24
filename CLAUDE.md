@@ -5117,3 +5117,22 @@ frequencies from the readable text. `tesseract_paperless::word_truth` does that.
   for missing records and would keep an old reading after a failed copy.
 - The archive does not store the language a document was read in; the page preselects
   English when facts were extracted, since only an English reading does that.
+
+## ★ paperless asks OGAR's RBAC authority who sees which customer (2026-12-24)
+
+`tesseract-paperless-web/src/iam.rs`, the pattern of report-rs `iam.rs` and spear
+`mail::iam`: one `RbacPlug` over the OGAR document class (`0x080B`), bound against
+`ogar-rbac` when the customer policy loads, every decision from
+`lance_graph_rbac::authorize_memberships`.
+
+- **The policy only names memberships.** `CustomerPolicy::held` turns the token's
+  `(org, role_key)` pairs into roles (`document_reader`, `document_writer`) at a
+  place: a collection, or one customer in it. It decides nothing itself. The JSON
+  format and every scope it gives are unchanged.
+- **Fails closed:** no membership, a place that cannot be built and an unscoped
+  decision all reach nothing. If OGAR no longer knows the class or a role, the
+  service refuses to start.
+- **Unchanged:** without a customer policy every admitted user still sees every
+  document. Admission to the archive is `PAPERLESS_OIDC_ROLES` (`auth.rs`).
+- The contract and kernel crates come from git here, not by path: `ogar-rbac` takes
+  them from git, and the types must be the same ones.

@@ -19,6 +19,7 @@ mod glass;
 mod graph;
 mod headers;
 mod i18n;
+mod iam;
 mod ingest;
 mod replica;
 mod retention;
