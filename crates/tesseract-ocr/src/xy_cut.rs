@@ -85,6 +85,7 @@
 )]
 
 use crate::binarize::{sauvola_binarize, singh_binarize, wolf_binarize, LocalBinarization};
+use crate::conncomp::conn_comp_bb;
 use crate::threshold::{otsu_threshold_gray, threshold_rect_to_binary};
 
 /// An axis-aligned region in raster space: **top-down** image coordinates with
@@ -135,6 +136,10 @@ pub struct XyCutParams {
     /// suppresses splitting off marginal noise while never blocking a real
     /// column split.
     pub min_region_px: usize,
+    /// Least height in px of the blank strip a page is cut across at. Default
+    /// `0`, no extra floor; [`xy_cut`] raises it to three quarters of the glyph height,
+    /// below which it is only the space between two lines.
+    pub min_row_gap_px: usize,
     /// Maximum recursion depth. Default `6` — a Manhattan page is typically
     /// fully decomposed in 2–3 levels; 6 leaves headroom for pathological nests
     /// while bounding worst-case work.
@@ -159,11 +164,63 @@ impl Default for XyCutParams {
         Self {
             min_gap_frac: 0.015,
             min_region_px: 24,
+            min_row_gap_px: 0,
             max_depth: 6,
             ink_threshold_frac: 0.0,
             binarize_mode: BinarizeMode::default(),
         }
     }
+}
+
+/// The smallest region the cut may split off, in median glyph heights: more
+/// than one text line. A one-line region has no columns to find, only word gaps
+/// to be cut at by mistake.
+const MIN_REGION_GLYPHS: f32 = 2.2;
+
+impl XyCutParams {
+    /// These parameters with the two pixel floors raised to the page's text size.
+    ///
+    /// The default is an absolute 24 px, which is more than a line on a small
+    /// image and less than one on an ordinary 300 dpi scan. There every line was
+    /// split off and then cut at its word gaps, or its letter gaps.
+    fn for_text(&self, binary: &[u8], w: usize, h: usize) -> Self {
+        let text = text_height(binary, w, h, MIN_GLYPHS).unwrap_or(0);
+        Self {
+            min_region_px: self
+                .min_region_px
+                .max((MIN_REGION_GLYPHS * text as f32) as usize),
+            min_row_gap_px: self.min_row_gap_px.max(3 * text / 4),
+            ..*self
+        }
+    }
+}
+
+/// Fewer glyphs are not a page of text to size the layout by.
+const MIN_GLYPHS: usize = 20;
+
+/// The tallest the grain of scanned paper looks like glyphs.
+const MAX_GRAIN_PX: usize = 7;
+
+/// Median height in pixels of the page's glyph-like ink components, or `None`
+/// with fewer than `min_glyphs` of them, or when they are paper grain. `binary` has 0 for ink.
+pub(crate) fn text_height(binary: &[u8], w: usize, h: usize, min_glyphs: usize) -> Option<usize> {
+    let boxes = conn_comp_bb(binary, w, h, 8);
+    // Not specks, not rules or merged lines, and not a barcode's bars.
+    let glyph = |cw: i32, ch: i32| ch >= 3 && cw <= 4 * ch && ch <= 20 * cw;
+    let mut heights: Vec<usize> = boxes
+        .iter()
+        .filter(|c| glyph(c.w, c.h))
+        .map(|c| c.h as usize)
+        .collect();
+    if heights.len() < min_glyphs.max(1) {
+        return None;
+    }
+    let mid = heights.len() / 2;
+    let height = *heights.select_nth_unstable(mid).1;
+    // Paper grain has "glyphs" this small too, but far more specks around them:
+    // 46 to 81 % of all its components, against at most 13 % in small print.
+    let specks = boxes.iter().filter(|c| c.h < 3).count();
+    (height > MAX_GRAIN_PX || 10 * specks <= 3 * boxes.len()).then_some(height)
 }
 
 /// Segment a grey page into Manhattan-layout leaf regions in reading order.
@@ -186,6 +243,7 @@ pub fn xy_cut(grey: &[u8], w: usize, h: usize, params: &XyCutParams) -> Vec<Page
         bottom: h,
     };
     let mut out = Vec::new();
+    let params = &params.for_text(&binary, w, h);
     split_rect_inner(&binary, w, root, params.max_depth, params, None, &mut out);
     out
 }
@@ -284,6 +342,7 @@ pub fn xy_cut_table_aware_with(
         bottom: h,
     };
     let mut out = Vec::new();
+    let params = &params.for_text(&binary, w, h);
     split_rect_inner(
         &binary,
         w,
@@ -691,6 +750,9 @@ const GUTTER_MIN_COLUMN_FRAC: f32 = 0.05;
 /// accidental word-gap alignments, and a real column of text holds many more.
 const GUTTER_MIN_LINES: usize = 3;
 
+/// Widest to narrowest column the fallback still takes for a grid.
+const GRID_MAX_WIDTH_RATIO: f32 = 1.5;
+
 /// The number of separate ink runs along `inked`: the text lines in a rect's
 /// row profile.
 fn ink_runs(inked: &[bool]) -> usize {
@@ -747,13 +809,14 @@ fn ink_runs(inked: &[bool]) -> usize {
 fn axis_cuts(
     inked: &[bool],
     min_gap_frac: f32,
+    min_gap_px: usize,
     min_region_px: usize,
     allow_gutter_fallback: bool,
 ) -> Option<(usize, Vec<usize>)> {
     let extent = inked.len();
     let first = inked.iter().position(|&b| b)?;
     let last = inked.iter().rposition(|&b| b)?;
-    let gap_min = (min_gap_frac * extent as f32).ceil().max(1.0) as usize;
+    let gap_min = ((min_gap_frac * extent as f32).ceil().max(1.0) as usize).max(min_gap_px);
 
     // (a): every interior empty run. Scanning only `first..=last` makes every
     // run found interior by construction.
@@ -780,6 +843,7 @@ fn axis_cuts(
 
     // (b'): the column-gutter fallback — see the doc comment. Strictly
     // additive: gated on the page-relative pass having admitted nothing.
+    let mut grid = false;
     if candidates.is_empty() && allow_gutter_fallback {
         if let Some(wmax) = valleys.iter().map(|&(s, e)| e - s).max() {
             let cluster: Vec<(usize, usize)> = valleys
@@ -787,9 +851,11 @@ fn axis_cuts(
                 .copied()
                 .filter(|&(s, e)| (e - s) as f32 >= GUTTER_CLUSTER_FRAC * wmax as f32)
                 .collect();
-            let mean_band = extent as f32 / (cluster.len() + 1) as f32;
+            // Over the inked span: a blank margin is no column.
+            let mean_band = (last + 1 - first) as f32 / (cluster.len() + 1) as f32;
             if cluster.len() >= 2 && wmax as f32 >= GUTTER_MIN_COLUMN_FRAC * mean_band {
                 candidates = cluster;
+                grid = true;
             }
         }
     }
@@ -818,6 +884,20 @@ fn axis_cuts(
     }
     if confirmed.is_empty() {
         return None;
+    }
+    // The fallback's evidence is a grid, and a grid has even columns. Word gaps
+    // that happen to line up do not.
+    if grid {
+        if confirmed.len() < 2 {
+            return None;
+        }
+        let starts = std::iter::once(first).chain(confirmed.iter().map(|&(_, e)| e));
+        let ends = confirmed.iter().map(|&(s, _)| s).chain([last + 1]);
+        let widths: Vec<usize> = starts.zip(ends).map(|(s, e)| e - s).collect();
+        let (min, max) = (widths.iter().min()?, widths.iter().max()?);
+        if *max as f32 > GRID_MAX_WIDTH_RATIO * *min as f32 {
+            return None;
+        }
     }
 
     let max_thickness = confirmed
@@ -858,6 +938,41 @@ fn ink_bbox(binary: &[u8], w: usize, rect: PageRect) -> Option<PageRect> {
         right: max_x + 1,
         bottom: max_y + 1,
     })
+}
+
+/// The cut below a one-line heading, or above a one-line footer, of a rect that
+/// cannot be cut otherwise. One line is too little for a region of its own, but
+/// it covers the gutter, so it is split off when the lines beside it have columns.
+fn heading_cut(
+    binary: &[u8],
+    w: usize,
+    rect: PageRect,
+    row: &[bool],
+    params: &XyCutParams,
+) -> Option<(usize, Vec<usize>)> {
+    let (gap, cuts) = axis_cuts(row, params.min_gap_frac, params.min_row_gap_px, 1, false)?;
+    let has_columns = |rest: PageRect| {
+        let lines = ink_runs(&row_ink_profile(binary, w, rest, params));
+        let col = column_ink_profile(binary, w, rest, params);
+        lines >= GUTTER_MIN_LINES
+            && axis_cuts(&col, params.min_gap_frac, 0, params.min_region_px, true).is_some()
+    };
+    let below = |cut: usize| PageRect {
+        top: rect.top + cut,
+        ..rect
+    };
+    let above = |cut: usize| PageRect {
+        bottom: rect.top + cut,
+        ..rect
+    };
+    let (first, last) = (*cuts.first()?, *cuts.last()?);
+    if has_columns(below(first)) {
+        Some((gap, vec![first]))
+    } else if has_columns(above(last)) {
+        Some((gap, vec![last]))
+    } else {
+        None
+    }
 }
 
 /// The recursion core: cut `rect` at the thickest-valley axis, or emit it as a
@@ -931,10 +1046,21 @@ fn split_rect_inner(
     let vcut = axis_cuts(
         &col,
         params.min_gap_frac,
+        0,
         params.min_region_px,
         ink_runs(&row) >= GUTTER_MIN_LINES,
     );
-    let hcut = axis_cuts(&row, params.min_gap_frac, params.min_region_px, false);
+    let hcut = axis_cuts(
+        &row,
+        params.min_gap_frac,
+        params.min_row_gap_px,
+        params.min_region_px,
+        false,
+    )
+    .or_else(|| {
+        let none = vcut.is_none();
+        none.then(|| heading_cut(binary, w, rect, &row, params))?
+    });
 
     // Choose the axis with the thickest valid valley; tie → vertical.
     let choose_vertical = match (
@@ -1741,5 +1867,100 @@ mod tests {
     fn ink_fraction_counts_zero_bytes_as_ink() {
         // {0,255} convention: 0 = ink. 3 ink px of 4 = 0.75.
         assert_eq!(ink_fraction(&[0, 0, 0, 255]), 0.75);
+    }
+}
+
+#[cfg(test)]
+mod text_size_tests {
+    use super::*;
+
+    /// A profile with ink on every given `(start, end)`.
+    fn profile(len: usize, ink: &[(usize, usize)]) -> Vec<bool> {
+        (0..len)
+            .map(|i| ink.iter().any(|&(s, e)| (s..e).contains(&i)))
+            .collect()
+    }
+
+    /// Seven columns on a page with room for eight: the blank eighth is no
+    /// column, and does not make the others' gutters too narrow.
+    /// Disable: take the mean band over `extent`.
+    #[test]
+    fn a_blank_margin_does_not_hide_the_columns() {
+        let columns: Vec<_> = (0..7).map(|i| (8 + 233 * i, 8 + 233 * i + 220)).collect();
+        let cuts = axis_cuts(&profile(1873, &columns), 0.015, 0, 24, true).expect("cut");
+        assert_eq!(cuts.1.len(), 6);
+    }
+
+    /// Word gaps that line up by chance leave uneven pieces, or only one gap
+    /// with room on both sides.
+    /// Disable: drop the `if grid` block.
+    #[test]
+    fn word_gaps_in_line_are_no_columns() {
+        let uneven = [(0, 40), (45, 160), (165, 260)];
+        assert_eq!(axis_cuts(&profile(400, &uneven), 0.015, 0, 24, true), None);
+        let one = [(0, 110), (115, 240), (245, 257)];
+        assert_eq!(axis_cuts(&profile(400, &one), 0.015, 0, 24, true), None);
+    }
+
+    /// `n` ink boxes of `size` px and `specks` single dots on a blank page.
+    fn boxes(n: usize, size: usize, specks: usize) -> (Vec<u8>, usize, usize) {
+        let (w, h) = (400, 400);
+        let mut page = vec![255u8; w * h];
+        for i in 0..n {
+            let (x0, y0) = (4 + i % 20 * 18, 4 + i / 20 * 18);
+            for y in y0..y0 + size {
+                page[y * w + x0..y * w + x0 + size].fill(0);
+            }
+        }
+        for i in 0..specks {
+            page[(300 + i / 90 * 4) * w + 4 + i % 90 * 4] = 0;
+        }
+        (page, w, h)
+    }
+
+    /// Small print has a text height; the grain of a scanned cover has none.
+    /// Large letters keep theirs among any number of specks.
+    /// Disable: drop the speck condition.
+    #[test]
+    fn paper_grain_is_not_small_print() {
+        let height = |(p, w, h): (Vec<u8>, usize, usize)| text_height(&p, w, h, 20);
+        assert_eq!(height(boxes(100, 5, 10)), Some(5));
+        assert_eq!(height(boxes(100, 5, 100)), None);
+        assert_eq!(height(boxes(100, 12, 400)), Some(12));
+    }
+
+    /// Between two paragraphs a wide gap is cut; the gap of an ordinary line in
+    /// the same column is not, whatever else is cut.
+    /// Disable: leave `min_gap_px` out of `gap_min`.
+    #[test]
+    fn a_wide_gap_does_not_admit_a_narrow_one() {
+        let rows = profile(320, &[(0, 90), (110, 200), (230, 320)]);
+        let cuts = |min| axis_cuts(&rows, 0.015, min, 24, false);
+        assert_eq!(cuts(22), Some((30, vec![215])));
+        assert_eq!(cuts(0), Some((30, vec![100, 215])));
+    }
+
+    /// A barcode beside a little text does not set the text size: its bars
+    /// outnumber the letters here two to one.
+    /// Disable: drop `ch <= 20 * cw` in [`text_height`].
+    #[test]
+    fn a_barcode_does_not_set_the_text_height() {
+        let (w, h) = (600, 300);
+        let mut ink = vec![255u8; w * h];
+        let mut fill = |x: usize, y: usize, bw: usize, bh: usize| {
+            for row in y..y + bh {
+                ink[row * w + x..row * w + x + bw].fill(0);
+            }
+        };
+        (0..40).for_each(|i| fill(10 + 4 * i, 10, 2, 200));
+        for i in 0..20 {
+            fill(
+                [220, 400][i / 10] + 12 * (i % 5),
+                20 + 40 * (i / 5 % 2),
+                10,
+                10,
+            );
+        }
+        assert_eq!(text_height(&ink, w, h, MIN_GLYPHS), Some(10));
     }
 }
