@@ -278,4 +278,21 @@ mod tests {
             assert_eq!(decide(&b, &held, Collection::Archive, need), codes(&[]));
         }
     }
+
+    /// Disable: count memberships whose role does not permit the operation.
+    #[test]
+    fn reading_a_whole_collection_does_not_widen_a_write_to_one_customer() {
+        let b = bind().expect("bind");
+        let mut held = Held::none();
+        held.whole(Collection::Contract, false);
+        held.customer(Collection::Contract, "K01", true);
+        assert_eq!(
+            decide(&b, &held, Collection::Contract, Need::Read),
+            Scope::All
+        );
+        assert_eq!(
+            decide(&b, &held, Collection::Contract, Need::Write),
+            codes(&["K01"])
+        );
+    }
 }
