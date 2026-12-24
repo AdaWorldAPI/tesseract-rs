@@ -24,7 +24,7 @@ use tesseract_ocr_pdf::{
     extract_page_image, extract_text_layer, page_media_box_points, pdf_page_count,
 };
 use tesseract_ogar::reasoning::{SentenceBelief, SentenceReasoner};
-use tesseract_ogar::recall::{recall, TextMemory};
+use tesseract_ogar::recall::{recall, Recalled, TextMemory};
 use tesseract_ogar::sentences::assemble_sentences;
 use tesseract_ogar::{
     straighten, BinarizeMode, OcrExecError, OcrExecutor, OcrRequest, OcrResponse, Straightened,
@@ -450,7 +450,7 @@ pub async fn ingest_into(
 
     let guid = state
         .store
-        .put(
+        .put_recalled(
             &hash,
             filename.as_deref(),
             mean_confidence,
@@ -458,15 +458,10 @@ pub async fn ingest_into(
             &ir,
             ingested_at_unix_ms,
             spo_json.as_deref(),
+            recalled_json.as_deref(),
         )
         .await
         .map_err(IngestError::Store)?;
-    if let Some(recalled) = &recalled_json {
-        // Suggestions only: the document is stored either way.
-        if let Err(e) = state.store.set_recalled(&hex, Some(recalled)).await {
-            eprintln!("tesseract-paperless-web: word suggestions not stored: {e}");
-        }
-    }
     drop(held);
     // The S3 copy of the original and record, as soon as the local commit
     // stands: not after search indexing, so a failed index write cannot leave
@@ -561,10 +556,9 @@ struct English<'a> {
     words: Option<&'a EnglishWords>,
 }
 
-/// One page read for its text: its facts, its words, and which of them (by
-/// their boxes) lie where a book's fold damaged the page.
+/// One page read for its text: its words, and which of them (by their boxes) lie
+/// where a book's fold damaged the page.
 struct EnglishPage {
-    beliefs: Vec<SentenceBelief>,
     words: tesseract_ogar::DocPage,
     /// Each with its place on the original raster.
     in_fold: HashMap<(i32, i32, i32, i32), [u32; 4]>,
@@ -581,39 +575,42 @@ fn recognize_image(
 ) -> Result<Recognized, IngestError> {
     let (grey, w, h) = decode_grey(bytes).map_err(IngestError::Decode)?;
     let (mut doc_json, read) = recognize_page(executor, english, &grey, w, h)?;
-    let pages: Vec<(usize, EnglishPage)> = read.into_iter().map(|p| (1, p)).collect();
-    let recalled_json = english.and_then(|e| recall_words(&pages, &[], e.words?, &mut doc_json));
+    let mut pages: Vec<(usize, EnglishPage)> = read.into_iter().map(|p| (1, p)).collect();
+    let recalled_json =
+        english.and_then(|e| recall_words(&mut pages, &[], e.words?, &mut doc_json));
+    let (spo_json, triple_count) = facts(english, &pages);
     Ok(Recognized {
         doc_json,
-        spo_json: english.map(|_| facts_to_json(&pages)),
-        triple_count: triple_count(&pages),
+        spo_json,
+        triple_count,
         recalled_json,
     })
 }
 
-fn triple_count(pages: &[(usize, EnglishPage)]) -> usize {
-    let beliefs = pages.iter().flat_map(|(_, p)| &p.beliefs);
-    beliefs.map(|b| b.triples.len()).sum()
-}
-
-fn facts_to_json(pages: &[(usize, EnglishPage)]) -> String {
+/// The facts of all pages as stored, and how many there are. Read after
+/// [`recall_words`], so they never state a word it corrected.
+fn facts(english: Option<English<'_>>, pages: &[(usize, EnglishPage)]) -> (Option<String>, usize) {
+    let Some(english) = english else {
+        return (None, 0);
+    };
     let beliefs: Vec<SentenceBelief> = pages
         .iter()
-        .flat_map(|(_, p)| p.beliefs.iter().cloned())
+        .flat_map(|(_, p)| english.reasoner.analyze(assemble_sentences(&p.words)))
         .collect();
-    spo_beliefs_to_json(&beliefs)
+    let triples = beliefs.iter().map(|b| b.triples.len()).sum();
+    (Some(spo_beliefs_to_json(&beliefs)), triples)
 }
 
 /// Recall the words a book's fold left half legible, from the readable text of
 /// the whole document and the word list. `pages` carry their page numbers;
 /// `exact` is the text of the pages that needed no recognition.
 ///
-/// A word with strong evidence ([`word_truth`]) is put into `doc_json`, the
-/// weaker ones are only suggested. Either way the result says what was read,
+/// A word with strong evidence ([`word_truth`]) is put into `doc_json` and
+/// `pages`, the weaker ones are only suggested. Either way the result says what was read,
 /// where, and how sure this is: the word's frequency and confidence as bytes,
 /// and whether it was `applied`.
 fn recall_words(
-    pages: &[(usize, EnglishPage)],
+    pages: &mut [(usize, EnglishPage)],
     exact: &[&str],
     words: &EnglishWords,
     doc_json: &mut String,
@@ -622,7 +619,7 @@ fn recall_words(
         return None;
     }
     let mut memory = TextMemory::new();
-    for (_, p) in pages {
+    for (_, p) in pages.iter() {
         memory.learn(&p.words, |w| p.in_fold.contains_key(&w.bbox));
     }
     for text in exact {
@@ -632,7 +629,8 @@ fn recall_words(
     let mut out = Vec::new();
     let mut doc: Option<Value> = None;
     let mut changed = false;
-    for (number, p) in pages {
+    for (number, p) in pages.iter_mut() {
+        let mut corrected: Vec<Recalled> = Vec::new();
         for r in recall(
             &p.words,
             |w| p.in_fold.contains_key(&w.bbox),
@@ -674,6 +672,12 @@ fn recall_words(
                 "confidence": belief.confidence_u8(),
                 "applied": applied,
             }));
+            if applied {
+                corrected.push(r);
+            }
+        }
+        for r in corrected {
+            p.words.lines[r.line].words[r.word].text = r.to;
         }
     }
     if let Some(doc) = doc.filter(|_| changed) {
@@ -742,10 +746,10 @@ fn recognize_page(
     if let Some(s) = &straightened {
         doc_json = restore_frame(s, &doc_json, w, h)?;
     }
-    let Some(english) = english else {
+    if english.is_none() {
         return Ok((doc_json, None));
-    };
-    let (beliefs, words) = raster_beliefs(executor, english.reasoner, page, pw, ph)?;
+    }
+    let words = raster_words(executor, page, pw, ph)?;
     let in_fold = straightened.as_ref().map_or_else(HashMap::new, |s| {
         let boxes = words.lines.iter().flat_map(|l| &l.words);
         boxes
@@ -763,7 +767,6 @@ fn recognize_page(
         .map(|w| w.bbox)
         .collect();
     let read = EnglishPage {
-        beliefs,
         words,
         in_fold,
         in_dictionary,
@@ -842,18 +845,15 @@ fn recognize_raster(
     }
 }
 
-/// Reasoning layer over one grey raster: sentence assembly plus deepnsm
-/// SPO/`CausalEdge64` extraction. It runs a second recognition pass
-/// (`RecognizePageWords`, the typed `LineWords` surface `sentences.rs` needs,
-/// distinct from `RecognizeDocument`'s serialized `doc.v1` string).
-/// Mirrors `tesseract-ogar/examples/ocr_demo.rs`'s own step 6.
-fn raster_beliefs(
+/// The words of one grey raster, for the memory of [`recall_words`] and the
+/// [`facts`]. A second recognition pass: `RecognizePageWords` gives typed words,
+/// `RecognizeDocument` a serialized `doc.v1` string.
+fn raster_words(
     executor: &OcrExecutor,
-    reasoner: &SentenceReasoner,
     grey: &[u8],
     w: usize,
     h: usize,
-) -> Result<(Vec<SentenceBelief>, tesseract_ogar::DocPage), IngestError> {
+) -> Result<tesseract_ogar::DocPage, IngestError> {
     let words = match executor.execute(OcrRequest::RecognizePageWords {
         grey,
         width: w,
@@ -864,10 +864,12 @@ fn raster_beliefs(
         Ok(_) => unreachable!("RecognizePageWords always returns LineWordsOut"),
         Err(e) => return Err(IngestError::Recognize(e)),
     };
-    let page =
-        tesseract_ogar::DocPage::from_line_words(&words, executor.charset(), w as u32, h as u32);
-    let beliefs = reasoner.analyze(assemble_sentences(&page));
-    Ok((beliefs, page))
+    Ok(tesseract_ogar::DocPage::from_line_words(
+        &words,
+        executor.charset(),
+        w as u32,
+        h as u32,
+    ))
 }
 
 /// Recognize a PDF upload page by page into one combined `doc.v1` document.
@@ -966,11 +968,13 @@ fn recognize_pdf(
     }
 
     let mut doc_json = combine_pages(first_ocr_doc, pages);
-    let recalled_json = english.and_then(|e| recall_words(&read, &exact, e.words?, &mut doc_json));
+    let recalled_json =
+        english.and_then(|e| recall_words(&mut read, &exact, e.words?, &mut doc_json));
+    let (spo_json, triple_count) = facts(english, &read);
     Ok(Recognized {
         doc_json,
-        spo_json: english.map(|_| facts_to_json(&read)),
-        triple_count: triple_count(&read),
+        spo_json,
+        triple_count,
         recalled_json,
     })
 }
@@ -1373,7 +1377,6 @@ pub(crate) mod tests {
             numeric_norm: None,
         };
         EnglishPage {
-            beliefs: Vec::new(),
             words: tesseract_ogar::DocPage {
                 width: 1000,
                 height: 100,
@@ -1414,7 +1417,12 @@ pub(crate) mod tests {
         let damaged = |fold: &[usize]| {
             english_page(&[("the", 99.0), ("rabbil,", 88.0), ("rabbil", 88.0)], fold)
         };
-        let said = recall_words(&[(1, readable), (2, damaged(&[1]))], &[], &words, &mut doc);
+        let said = recall_words(
+            &mut [(1, readable), (2, damaged(&[1]))],
+            &[],
+            &words,
+            &mut doc,
+        );
         let said: Value = serde_json::from_str(&said.expect("a suggestion")).expect("JSON");
         assert_eq!(said.as_array().map(Vec::len), Some(1), "{said}");
         assert_eq!(said[0]["page"], 2);
@@ -1423,7 +1431,7 @@ pub(crate) mod tests {
         assert_eq!(said[0]["seen_in_text"], 2);
         assert_eq!(said[0]["line"], "the rabbil, rabbil");
         assert_eq!(
-            recall_words(&[(1, damaged(&[]))], &[], &words, &mut doc),
+            recall_words(&mut [(1, damaged(&[]))], &[], &words, &mut doc),
             None,
             "no fold"
         );
@@ -1434,17 +1442,22 @@ pub(crate) mod tests {
         let mut held = english_page(&[("the", 99.0), ("rabbll,", 88.0)], &[1]);
         held.in_dictionary = held.in_fold.keys().copied().collect();
         assert_eq!(
-            recall_words(&[(1, taught()), (2, held)], &[], &words, &mut doc),
+            recall_words(&mut [(1, taught()), (2, held)], &[], &words, &mut doc),
             None
         );
-        let not_held = recall_words(&[(1, taught()), (2, damaged(&[1]))], &[], &words, &mut doc);
+        let not_held = recall_words(
+            &mut [(1, taught()), (2, damaged(&[1]))],
+            &[],
+            &words,
+            &mut doc,
+        );
         assert!(not_held.is_some());
 
         // A page that came as text teaches too, and counts as this document.
-        let nothing = recall_words(&[(2, damaged(&[1]))], &[], &words, &mut doc);
+        let nothing = recall_words(&mut [(2, damaged(&[1]))], &[], &words, &mut doc);
         assert_eq!(nothing, None);
         let exact = ["The Rabbit ran.", "A rabbit!"];
-        let taught = recall_words(&[(2, damaged(&[1]))], &exact, &words, &mut doc);
+        let taught = recall_words(&mut [(2, damaged(&[1]))], &exact, &words, &mut doc);
         let taught: Value = serde_json::from_str(&taught.expect("a suggestion")).expect("JSON");
         assert_eq!(taught[0]["suggestion"], "rabbit,");
         assert_eq!(taught[0]["seen_in_text"], 2);
@@ -1459,10 +1472,15 @@ pub(crate) mod tests {
             let told = [told; 6];
             let page = english_page(&[("White", 99.0), ("Rabbil,", 88.0)], &[1]);
             let mut doc = stored.to_string();
-            let said = recall_words(&[(1, page)], &told, &words, &mut doc).expect("a word");
+            let mut pages = [(1, page)];
+            let said = recall_words(&mut pages, &told, &words, &mut doc).expect("a word");
             let said: Value = serde_json::from_str(&said).expect("JSON");
             assert_eq!(said[0]["read"], "Rabbil,", "what was read stays on record");
-            (said[0]["applied"] == true, doc)
+            let applied = said[0]["applied"] == true;
+            // The facts are read from these words.
+            let kept = if applied { "Rabbit," } else { "Rabbil," };
+            assert_eq!(pages[0].1.words.lines[0].words[1].text, kept);
+            (applied, doc)
         };
         let doc = |second: &str| {
             let word = |text: &str, l: i32| serde_json::json!({"text": text, "bbox": [l, 0, l + 8, 20], "conf": 88.0});

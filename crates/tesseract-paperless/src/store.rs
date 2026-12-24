@@ -178,7 +178,7 @@ pub struct DocumentRow {
     /// carry a float `coverage` and `truth` pair instead of the `f`/`c` bytes.
     pub spo_json: Option<String>,
     /// Suggestions for words a book's fold left half legible, as the caller
-    /// wrote them with [`LanceStore::set_recalled`]; `None` when there are none.
+    /// wrote them with [`LanceStore::put_recalled`]; `None` when there are none.
     /// They are guesses: [`Self::doc_ir_json`] keeps what was read.
     pub recalled_json: Option<String>,
 }
@@ -285,8 +285,7 @@ impl LanceStore {
     /// [`StoreError::Db`] if the write fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "one archive row's columns, threaded 1:1 -- a param-object \
-                  would only rename this list, not shorten it"
+        reason = "as `put_recalled`, without its last column"
     )]
     pub async fn put(
         &self,
@@ -297,6 +296,42 @@ impl LanceStore {
         ir: &DocIr,
         ingested_at_unix_ms: i64,
         spo_json: Option<&str>,
+    ) -> Result<DocumentGuid, StoreError> {
+        self.put_recalled(
+            hash,
+            filename,
+            mean_confidence,
+            low_confidence,
+            ir,
+            ingested_at_unix_ms,
+            spo_json,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::put`] with the words a book's fold left half legible
+    /// (`recalled_json`), in the same write: some of them are corrected in `ir`,
+    /// and what was read must never be lost. `None` clears what an earlier
+    /// reading left.
+    ///
+    /// # Errors
+    /// As [`Self::put`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one archive row's columns, threaded 1:1 -- a param-object \
+                  would only rename this list, not shorten it"
+    )]
+    pub async fn put_recalled(
+        &self,
+        hash: &ContentSha256,
+        filename: Option<&str>,
+        mean_confidence: u32,
+        low_confidence: bool,
+        ir: &DocIr,
+        ingested_at_unix_ms: i64,
+        spo_json: Option<&str>,
+        recalled_json: Option<&str>,
     ) -> Result<DocumentGuid, StoreError> {
         let keys = mint_document_root(hash);
         let doc_ir_json = ogar_doc_ir::to_json(ir).map_err(StoreError::Json)?;
@@ -321,7 +356,7 @@ impl LanceStore {
                 Arc::new(StringArray::from(vec![doc_ir_json])),
                 Arc::new(Int64Array::from(vec![ingested_at_unix_ms])),
                 Arc::new(StringArray::from(vec![spo_json])),
-                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![recalled_json])),
             ],
         )
         .map_err(|_| StoreError::Malformed("record batch assembly"))?;
@@ -333,34 +368,6 @@ impl LanceStore {
             .when_not_matched_insert_all();
         merge.execute(Box::new(reader)).await?;
         Ok(keys.root)
-    }
-
-    /// Store suggestions for a document's half-legible words, or clear them with
-    /// `None`. [`Self::put`] clears them too: a new reading makes old
-    /// suggestions stale.
-    ///
-    /// # Errors
-    /// [`StoreError::Db`] if the write fails.
-    pub async fn set_recalled(
-        &self,
-        hash_hex: &str,
-        recalled_json: Option<&str>,
-    ) -> Result<(), StoreError> {
-        let quoted = |s: &str| format!("'{}'", s.replace('\'', "''"));
-        self.table
-            .update()
-            .only_if(format!(
-                "{} = {}",
-                col::CONTENT_SHA256_HEX,
-                quoted(hash_hex)
-            ))
-            .column(
-                col::RECALLED_JSON,
-                recalled_json.map_or("CAST(NULL AS STRING)".to_string(), quoted),
-            )
-            .execute()
-            .await?;
-        Ok(())
     }
 
     /// List documents, newest first — the paperless-ngx "document list"
@@ -1094,11 +1101,17 @@ mod tests {
         let row = store.get(&hex).await.expect("get").expect("kept");
         assert_eq!(row.recalled_json, None);
         let said = r#"[{"suggestion":"don't"}]"#;
-        store.set_recalled(&hex, Some(said)).await.expect("set");
+        store
+            .put_recalled(&hash, None, 90, false, &ir, 1, None, Some(said))
+            .await
+            .expect("put with words");
         let row = store.get(&hex).await.expect("get").expect("row");
         assert_eq!(row.recalled_json.as_deref(), Some(said));
         assert_eq!(row.doc_ir().expect("ir"), ir, "what was read is untouched");
-        store.set_recalled(&hex, None).await.expect("clear");
+        store
+            .put(&hash, None, 90, false, &ir, 1, None)
+            .await
+            .expect("a new reading clears them");
         let row = store.get(&hex).await.expect("get").expect("row");
         assert_eq!(row.recalled_json, None);
     }

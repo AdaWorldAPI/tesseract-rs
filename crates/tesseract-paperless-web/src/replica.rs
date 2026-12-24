@@ -1550,7 +1550,7 @@ async fn restore_with(
             append_line(&retry_restored_path, &hash)?;
         }
         store
-            .put(
+            .put_recalled(
                 &key,
                 record.filename.as_deref(),
                 record.mean_confidence,
@@ -1558,15 +1558,10 @@ async fn restore_with(
                 &ir,
                 record.ingested_at_unix_ms,
                 record.spo_json.as_deref(),
+                record.recalled_json.as_deref(),
             )
             .await
             .map_err(local)?;
-        if let Some(recalled) = &record.recalled_json {
-            store
-                .set_recalled(&hash, Some(recalled))
-                .await
-                .map_err(local)?;
-        }
         report.restored += 1;
     }
 
