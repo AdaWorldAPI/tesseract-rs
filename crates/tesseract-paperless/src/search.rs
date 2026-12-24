@@ -80,6 +80,7 @@
 //! it is not protecting the writer's internal state from concurrent reads.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tantivy::collector::{DocSetCollector, TopDocs};
@@ -339,7 +340,12 @@ pub struct SearchIndex {
     /// `None` after a failed batch: the next one opens a new writer.
     writer: Mutex<Option<IndexWriter>>,
     reader: IndexReader,
+    /// A batch is committed but the reader could not be reloaded yet; the next
+    /// search does it ([`Self::searcher`]).
+    stale: AtomicBool,
     rebuilt: bool,
+    #[cfg(test)]
+    reload_fails: AtomicBool,
     #[cfg(test)]
     commits: std::sync::atomic::AtomicUsize,
 }
@@ -411,7 +417,10 @@ impl SearchIndex {
             fields,
             writer: Mutex::new(Some(writer)),
             reader,
+            stale: AtomicBool::new(false),
             rebuilt,
+            #[cfg(test)]
+            reload_fails: AtomicBool::new(false),
             #[cfg(test)]
             commits: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -449,7 +458,7 @@ impl SearchIndex {
     /// # Errors
     /// [`SearchError::Tantivy`] on a read failure.
     pub fn indexed_hashes(&self) -> Result<Vec<String>, SearchError> {
-        let searcher = self.reader.searcher();
+        let searcher = self.searcher()?;
         let addrs = searcher.search(&AllQuery, &DocSetCollector)?;
         let mut out = Vec::with_capacity(addrs.len());
         for addr in addrs {
@@ -506,8 +515,36 @@ impl SearchIndex {
         #[cfg(test)]
         self.commits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.reader.reload()?;
+        // The batch is in the index now, so it did not fail, whatever becomes
+        // of the reader: an error here would tell the caller to undo it.
+        self.stale.store(true, Ordering::Release);
+        if let Err(e) = self.searcher() {
+            eprintln!("search index: reload failed, repeated at the next search: {e}");
+        }
         Ok(())
+    }
+
+    /// A searcher that sees every committed batch.
+    ///
+    /// # Errors
+    /// [`SearchError::Tantivy`] when the reader is behind and cannot be
+    /// reloaded; an outdated result is never returned instead.
+    fn searcher(&self) -> Result<tantivy::Searcher, SearchError> {
+        if self.stale.swap(false, Ordering::AcqRel) {
+            if let Err(e) = self.reload() {
+                self.stale.store(true, Ordering::Release);
+                return Err(e.into());
+            }
+        }
+        Ok(self.reader.searcher())
+    }
+
+    fn reload(&self) -> tantivy::Result<()> {
+        #[cfg(test)]
+        if self.reload_fails.load(Ordering::Relaxed) {
+            return Err(tantivy::TantivyError::SystemError("test".into()));
+        }
+        self.reader.reload()
     }
 
     fn stage_and_commit(
@@ -563,7 +600,7 @@ impl SearchIndex {
     /// [`SearchError::Query`] if `query_str` does not parse;
     /// [`SearchError::Tantivy`] on a search failure.
     pub fn search(&self, query_str: &str, limit: usize) -> Result<SearchResults, SearchError> {
-        self.search_on(&self.reader.searcher(), query_str, limit)
+        self.search_on(&self.searcher()?, query_str, limit)
     }
 
     /// [`Self::search`] with no limit: every matching document, ranked. The
@@ -576,7 +613,7 @@ impl SearchIndex {
     /// # Errors
     /// As [`Self::search`].
     pub fn search_every_match(&self, query_str: &str) -> Result<SearchResults, SearchError> {
-        let searcher = self.reader.searcher();
+        let searcher = self.searcher()?;
         let limit = usize::try_from(searcher.num_docs())
             .unwrap_or(usize::MAX)
             .max(1);
@@ -601,7 +638,7 @@ impl SearchIndex {
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        let searcher = self.reader.searcher();
+        let searcher = self.searcher()?;
         let limit = usize::try_from(searcher.num_docs())
             .unwrap_or(usize::MAX)
             .max(1);
@@ -1214,6 +1251,23 @@ mod tests {
         let mut held = idx.indexed_hashes().expect("hashes");
         held.sort();
         assert_eq!(held, ["a", "c"]);
+        assert_eq!(idx.search("apple", 10).expect("search").hits.len(), 1);
+    }
+
+    /// A batch whose reload fails is still written: it succeeds, searching says
+    /// it cannot answer instead of answering from before it, and the next
+    /// search that can reload finds it.
+    /// Disable: return the reload error from `apply_batch`, or do not set
+    /// `stale` again in `searcher`.
+    #[test]
+    fn a_failed_reload_is_repeated_at_the_next_search() {
+        let (_dir, idx) = index();
+        idx.reload_fails.store(true, Ordering::Relaxed);
+        idx.index_document("a", "a.png", "first apple")
+            .expect("committed");
+        assert!(idx.search("apple", 10).is_err());
+        assert!(idx.indexed_hashes().is_err());
+        idx.reload_fails.store(false, Ordering::Relaxed);
         assert_eq!(idx.search("apple", 10).expect("search").hits.len(), 1);
     }
 }
