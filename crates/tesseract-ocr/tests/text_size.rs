@@ -97,3 +97,54 @@ fn a_heading_over_two_columns_does_not_join_them() {
     let truth = truth("page_07");
     assert!(got.ends_with(&[truth.clone(), truth].concat()), "{got:?}");
 }
+
+/// Gives every line of `page_07` a comma for its full stop, `k` times as large.
+fn page_with_commas(k: usize) -> (Vec<u8>, usize, usize) {
+    let (g, w, h) = page("page_07");
+    let (bw, bh) = (k * w, k * h);
+    let mut big: Vec<u8> = (0..bw * bh)
+        .map(|i| g[i / bw / k * w + i % bw / k])
+        .collect();
+    let ink = |x: usize, y: usize| g[y * w + x] < 128;
+    let inked: Vec<bool> = (0..h).map(|y| (0..w).any(|x| ink(x, y))).collect();
+    let mut y = 0;
+    while y < h {
+        let Some(top) = (y..h).find(|&y| inked[y]) else {
+            break;
+        };
+        let end = (top..h).find(|&y| !inked[y]).unwrap_or(h);
+        y = end;
+        // The full stop is the last ink of the line.
+        let right = (0..w)
+            .rfind(|&x| (top..end).any(|y| ink(x, y)))
+            .expect("ink");
+        let bottom = (top..end).rfind(|&y| ink(right, y)).expect("ink") + 1;
+        let left = (0..right).rfind(|&x| !ink(x, bottom - 1)).expect("paper") + 1;
+        // Its tail, a pixel longer than the stop, to the left: as in print, half
+        // of a comma hangs below the line.
+        let dot = k * (right + 1 - left);
+        for i in 0..=dot {
+            let from = k * left + dot / 3 - i / 2;
+            big[(k * bottom + i) * bw + from..][..dot / 2].fill(0);
+        }
+    }
+    (big, bw, bh)
+}
+
+/// The mark at the end of a line is the first thing a narrow crop loses. Five of
+/// the seven lines have no letter that reaches as low as a comma does.
+/// Disable: leave `descent` out of the noise check in `makerow_row_crops`.
+#[test]
+fn every_line_keeps_its_comma_or_full_stop() {
+    let marks = |page| {
+        let last = |w: String| w.chars().last().filter(|c| !c.is_alphanumeric());
+        words(page).into_iter().filter_map(last).collect::<String>()
+    };
+    for k in 1..=5 {
+        let (g, w, h) = page("page_07");
+        let bw = k * w;
+        let big = (0..bw * k * h).map(|i| g[i / bw / k * w + i % bw / k]);
+        assert_eq!(marks((big.collect(), bw, k * h)), ".......", "{k} times");
+        assert_eq!(marks(page_with_commas(k)), ",,,,,,,", "{k} times");
+    }
+}

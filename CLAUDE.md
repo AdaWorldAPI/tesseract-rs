@@ -5160,6 +5160,11 @@ right strips well. **The page is never resized for this.**
   shared blob but stays between its neighbours (`NeighbourLines`).
 - **Stops and hyphens:** on a large scan they are "small", not "noise", and were
   dropped. A real 2745x4445 page got all its line-end hyphens and stops back.
+  A comma hangs below the letters, so on a line without g, p or y it was still cut
+  off at the line's end. **Operator: this breaks after every update.** Guard:
+  `every_line_keeps_its_comma_or_full_stop` (five sizes, both marks). Of 216 line
+  ends in two typefaces, 9 to 84 px, 45 lost or changed their mark before, 2 now
+  (semicolons misread, not cut).
 - **Tables:** touching letters over 100 px long were printed rules. A rule is now at
   least 15 glyph heights (`TableDecision::printed_hb`); leptonica's score is unchanged.
 
@@ -5177,3 +5182,6 @@ Open:
   and more on a 9-megapixel page. Lines should be cut from the original once.
 - The memory (`recall`) only questions words in a book's fold.
 - A textured cover or a page lying on its side is still read as nonsense.
+- The fold's squeeze toward the binding is not stretched back. Operator: assume a
+  fold shows 60 % of the page there, so leave two thirds more room; try a golden
+  spiral (1/phi = 0.618) as the curve, and the letters' own widths as the ruler.

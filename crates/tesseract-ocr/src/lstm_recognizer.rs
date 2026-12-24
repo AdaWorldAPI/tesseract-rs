@@ -286,12 +286,15 @@ fn neighbour_lines(
     let above = others().filter(|o| o - y > near).min_by(f32::total_cmp);
     // Slanted rows: the distances hold, the heights are at the row's own middle.
     let rise = row.line_m() * (left + right) as f32 / 2.0;
+    // The strip is one rectangle, so its limits are those at the row's lower and
+    // at its higher end. Limits from the middle would cut off its own letters.
+    let tilt = (row.line_m() * (right - left) as f32 / 2.0).abs();
     NeighbourLines {
         near,
         baseline: y + rise,
         waist: y + x_height + rise,
-        floor: below.map_or(f32::MIN, |o| o + x_height + rise),
-        ceiling: above.map_or(f32::MAX, |o| o + rise),
+        floor: below.map_or(f32::MIN, |o| o + x_height + rise - tilt),
+        ceiling: above.map_or(f32::MAX, |o| o + rise + tilt),
     }
 }
 
@@ -952,7 +955,10 @@ impl LstmRecognizer {
                 if let Some(reach) = reach {
                     for &(nl, nb, nr, nt) in &block.noise {
                         let vcenter = (nb + nt) as f32 / 2.0;
-                        if vcenter < bottom || vcenter > top {
+                        // Down to where descenders reach, also on a line without
+                        // any: a comma hangs below the letters.
+                        let descent = row.line_m() * nl as f32 + row.parallel_c() + row.descdrop;
+                        if vcenter < bottom.min(descent.max(lines.floor)) || vcenter > top {
                             continue;
                         }
                         let dist = if nr < left {
@@ -3033,5 +3039,20 @@ mod neighbour_line_tests {
         ];
         assert_eq!(neighbour_lines(&rows, &rows[1]).ceiling, 54.0);
         assert_eq!(neighbour_lines(&rows, &rows[3]).ceiling, f32::MAX);
+    }
+
+    /// On a slanted page a line keeps its own letters at both ends.
+    /// Disable: `tilt` = 0.
+    #[test]
+    fn the_limits_of_a_slanted_line_leave_its_ends() {
+        let rows = [80.0, 60.0, 40.0].map(|c| {
+            let mut slanted = row(c, 8, 632);
+            slanted.set_line(1.0 / 16.0, c, 0.0);
+            slanted
+        });
+        let lines = neighbour_lines(&rows, &rows[1]);
+        // Baseline 60.5 on the left, x-height line 109.5 on the right.
+        assert!(lines.floor < 60.5 && lines.ceiling > 109.5, "{lines:?}");
+        assert_eq!((lines.floor, lines.ceiling), (50.5, 119.5));
     }
 }

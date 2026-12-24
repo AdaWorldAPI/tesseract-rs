@@ -809,13 +809,14 @@ fn ink_runs(inked: &[bool]) -> usize {
 fn axis_cuts(
     inked: &[bool],
     min_gap_frac: f32,
+    min_gap_px: usize,
     min_region_px: usize,
     allow_gutter_fallback: bool,
 ) -> Option<(usize, Vec<usize>)> {
     let extent = inked.len();
     let first = inked.iter().position(|&b| b)?;
     let last = inked.iter().rposition(|&b| b)?;
-    let gap_min = (min_gap_frac * extent as f32).ceil().max(1.0) as usize;
+    let gap_min = ((min_gap_frac * extent as f32).ceil().max(1.0) as usize).max(min_gap_px);
 
     // (a): every interior empty run. Scanning only `first..=last` makes every
     // run found interior by construction.
@@ -949,15 +950,12 @@ fn heading_cut(
     row: &[bool],
     params: &XyCutParams,
 ) -> Option<(usize, Vec<usize>)> {
-    let (gap, cuts) = axis_cuts(row, params.min_gap_frac, 1, false)?;
-    if gap < params.min_row_gap_px {
-        return None;
-    }
+    let (gap, cuts) = axis_cuts(row, params.min_gap_frac, params.min_row_gap_px, 1, false)?;
     let has_columns = |rest: PageRect| {
         let lines = ink_runs(&row_ink_profile(binary, w, rest, params));
         let col = column_ink_profile(binary, w, rest, params);
         lines >= GUTTER_MIN_LINES
-            && axis_cuts(&col, params.min_gap_frac, params.min_region_px, true).is_some()
+            && axis_cuts(&col, params.min_gap_frac, 0, params.min_region_px, true).is_some()
     };
     let below = |cut: usize| PageRect {
         top: rect.top + cut,
@@ -1048,15 +1046,21 @@ fn split_rect_inner(
     let vcut = axis_cuts(
         &col,
         params.min_gap_frac,
+        0,
         params.min_region_px,
         ink_runs(&row) >= GUTTER_MIN_LINES,
     );
-    let hcut = axis_cuts(&row, params.min_gap_frac, params.min_region_px, false)
-        .filter(|&(gap, _)| gap >= params.min_row_gap_px)
-        .or_else(|| {
-            let none = vcut.is_none();
-            none.then(|| heading_cut(binary, w, rect, &row, params))?
-        });
+    let hcut = axis_cuts(
+        &row,
+        params.min_gap_frac,
+        params.min_row_gap_px,
+        params.min_region_px,
+        false,
+    )
+    .or_else(|| {
+        let none = vcut.is_none();
+        none.then(|| heading_cut(binary, w, rect, &row, params))?
+    });
 
     // Choose the axis with the thickest valid valley; tie → vertical.
     let choose_vertical = match (
@@ -1883,7 +1887,7 @@ mod text_size_tests {
     #[test]
     fn a_blank_margin_does_not_hide_the_columns() {
         let columns: Vec<_> = (0..7).map(|i| (8 + 233 * i, 8 + 233 * i + 220)).collect();
-        let cuts = axis_cuts(&profile(1873, &columns), 0.015, 24, true).expect("cut");
+        let cuts = axis_cuts(&profile(1873, &columns), 0.015, 0, 24, true).expect("cut");
         assert_eq!(cuts.1.len(), 6);
     }
 
@@ -1893,9 +1897,9 @@ mod text_size_tests {
     #[test]
     fn word_gaps_in_line_are_no_columns() {
         let uneven = [(0, 40), (45, 160), (165, 260)];
-        assert_eq!(axis_cuts(&profile(400, &uneven), 0.015, 24, true), None);
+        assert_eq!(axis_cuts(&profile(400, &uneven), 0.015, 0, 24, true), None);
         let one = [(0, 110), (115, 240), (245, 257)];
-        assert_eq!(axis_cuts(&profile(400, &one), 0.015, 24, true), None);
+        assert_eq!(axis_cuts(&profile(400, &one), 0.015, 0, 24, true), None);
     }
 
     /// `n` ink boxes of `size` px and `specks` single dots on a blank page.
@@ -1923,5 +1927,16 @@ mod text_size_tests {
         assert_eq!(height(boxes(100, 5, 10)), Some(5));
         assert_eq!(height(boxes(100, 5, 100)), None);
         assert_eq!(height(boxes(100, 12, 400)), Some(12));
+    }
+
+    /// Between two paragraphs a wide gap is cut; the gap of an ordinary line in
+    /// the same column is not, whatever else is cut.
+    /// Disable: leave `min_gap_px` out of `gap_min`.
+    #[test]
+    fn a_wide_gap_does_not_admit_a_narrow_one() {
+        let rows = profile(320, &[(0, 90), (110, 200), (230, 320)]);
+        let cuts = |min| axis_cuts(&rows, 0.015, min, 24, false);
+        assert_eq!(cuts(22), Some((30, vec![215])));
+        assert_eq!(cuts(0), Some((30, vec![100, 215])));
     }
 }

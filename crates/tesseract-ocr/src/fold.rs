@@ -448,3 +448,28 @@ pub fn flatten_fold(grey: &[u8], fold: Fold) -> (Vec<u8>, usize, FoldStep) {
     };
     (out[top * w..bottom * w].to_vec(), bottom - top, step)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A photo filled to its corners: flattening moves ink past the old edge,
+    /// up or down, and the canvas must have room for all of it.
+    /// Disable: `margin` = 2 in [`flatten_fold`].
+    #[test]
+    fn a_full_page_has_room_to_unfold() {
+        let (w, h) = (200, 300);
+        for shift in [40.0, -40.0] {
+            for spread in [30.0, -30.0] {
+                let mut fold = Fold::for_test(w, h, shift);
+                fold.spread = spread;
+                let (out, _, _) = flatten_fold(&vec![0; w * h], fold);
+                // The bent edge column, whose rows are stretched by the spread.
+                let edge = out.iter().skip(w - 1).step_by(w);
+                let ink = edge.filter(|&&v| v < 128).count() as f64;
+                let whole = h as f64 / (1.0 + spread / h as f64);
+                assert!((ink - whole).abs() < 3.0, "{shift} {spread}: {ink}");
+            }
+        }
+    }
+}

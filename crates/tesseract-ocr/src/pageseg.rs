@@ -440,7 +440,9 @@ impl TableDecision {
 
 /// How many glyph heights long a printed rule is at least. The 100 px of
 /// `o100.1` are absolute: on a large or blurred scan a word whose letters touch
-/// is that long too (measured: up to 9 glyph heights).
+/// is that long too (measured: up to 9 glyph heights). The price: a narrow table
+/// with only shorter horizontal rules and fewer than three vertical ones is read
+/// like ordinary text.
 const RULE_MIN_GLYPHS: usize = 15;
 
 /// The table-classification threshold — leptonica requires 2 of the 4
