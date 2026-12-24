@@ -126,6 +126,10 @@ pub async fn retry_held(
 /// Directory in `BLOB_DIR` holding one empty file per pending S3 delete.
 pub const DELETE_INTENTS: &str = ".s3-deletes";
 
+/// Directory in `BLOB_DIR` holding one empty file per document whose row changed
+/// after it was copied to S3.
+pub const COPY_INTENTS: &str = ".s3-copies";
+
 /// How many times a copy starts over when the document changed under it.
 const COPY_ROUNDS: usize = 3;
 
@@ -1080,7 +1084,8 @@ impl Replica {
     /// a local original that S3 does not hold. The second case is a document
     /// stored before originals were kept, whose original was attached later by
     /// a re-upload; its record then still says `has_original: false`, and
-    /// copying it again uploads the original and rewrites the record.
+    /// copying it again uploads the original and rewrites the record. Also the
+    /// documents [`Self::record_copy_intent`] noted as changed.
     async fn pending(
         &self,
         store: &LanceStore,
@@ -1094,7 +1099,7 @@ impl Replica {
             local_hashes
                 .into_iter()
                 .filter(|h| {
-                    if !recorded.contains(h) {
+                    if !recorded.contains(h) || b.root().join(COPY_INTENTS).join(h).exists() {
                         return true;
                     }
                     !originals.contains(h)
@@ -1173,8 +1178,6 @@ impl Replica {
                     .await
                     .map_err(local)?;
             }
-            let copied_at = row.ingested_at_unix_ms;
-            let copied_name = row.filename.clone();
             let record = DocumentRecord {
                 schema: RECORD_SCHEMA.to_string(),
                 content_sha256_hex: hash.to_string(),
@@ -1192,17 +1195,25 @@ impl Replica {
             let k = self.record_key(hash);
             blocking(move || s.put(&k, &body, "application/json")).await?;
 
-            let now = {
-                let _held = lock.clone().lock_owned().await;
-                store.get(hash).await.map_err(local)?
-            };
-            match now {
-                Some(r) if r.ingested_at_unix_ms == copied_at && r.filename == copied_name => {
+            let held = lock.clone().lock_owned().await;
+            match store.get(hash).await.map_err(local)? {
+                Some(r)
+                    if r.ingested_at_unix_ms == record.ingested_at_unix_ms
+                        && r.filename == record.filename
+                        && r.doc_ir_json == record.doc_ir_json
+                        && r.spo_json == record.spo_json
+                        && r.recalled_json == record.recalled_json =>
+                {
+                    // Under the lock a new reading is written under, so an
+                    // intent noted for one is never removed here.
+                    remove_if_present(&blobs.root().join(COPY_INTENTS).join(hash))?;
                     return Ok(true);
                 }
-                // Deleted and uploaded again meanwhile: copy the new row.
-                Some(_) => continue,
+                // Read again, or deleted and uploaded again, meanwhile: copy
+                // the new row, now or on the next pass.
+                Some(_) => Self::record_copy_intent(blobs, hash)?,
                 None => {
+                    drop(held);
                     // The copy is being removed, so is its placement.
                     if let Err(e) = store.meta().drop_placement(hash, Tier::S3).await {
                         eprintln!("replica: {hash}: placement not dropped: {e}");
@@ -1223,6 +1234,25 @@ impl Replica {
         )))
     }
 
+    /// Record that the row of `hash` changed and its S3 record must be written
+    /// again. The intent is a file under [`COPY_INTENTS`] in `blobs`, so it
+    /// survives a failed copy and a restart; a finished copy removes it.
+    ///
+    /// # Errors
+    /// [`ReplicaError::Local`] when the intent cannot be written.
+    pub fn record_copy_intent(blobs: &BlobStore, hash: &str) -> Result<(), ReplicaError> {
+        Self::record_intent(blobs, COPY_INTENTS, hash)
+    }
+
+    fn record_intent(blobs: &BlobStore, kind: &str, hash: &str) -> Result<(), ReplicaError> {
+        if ContentSha256::from_hex(hash).is_none() {
+            return Err(ReplicaError::Invalid(format!("hash {hash}")));
+        }
+        let dir = blobs.root().join(kind);
+        std::fs::create_dir_all(&dir).map_err(local)?;
+        std::fs::write(dir.join(hash), b"").map_err(local)
+    }
+
     /// Record that `hash` was deleted locally and must be removed from S3.
     /// The intent is a file under [`DELETE_INTENTS`] in `blobs`, so it survives
     /// a failed S3 delete and a restart; the replicator retries it on every
@@ -1232,12 +1262,7 @@ impl Replica {
     /// # Errors
     /// [`ReplicaError::Local`] when the intent cannot be written.
     pub fn record_delete_intent(blobs: &BlobStore, hash: &str) -> Result<(), ReplicaError> {
-        if ContentSha256::from_hex(hash).is_none() {
-            return Err(ReplicaError::Invalid(format!("hash {hash}")));
-        }
-        let dir = blobs.root().join(DELETE_INTENTS);
-        std::fs::create_dir_all(&dir).map_err(local)?;
-        std::fs::write(dir.join(hash), b"").map_err(local)
+        Self::record_intent(blobs, DELETE_INTENTS, hash)
     }
 
     /// The hashes with a pending S3 delete.
@@ -2063,6 +2088,58 @@ mod tests {
             serde_json::from_slice(&bucket.get(&r.record_key(&a)).expect("record")).expect("json");
         assert_eq!(rec.filename.as_deref(), Some("new.png"));
         assert_eq!(rec.ingested_at_unix_ms, 2);
+    }
+
+    /// A document read again after its copy (same name and time, new text) gets
+    /// a new record: while the copy runs, and by the replicator after a failure.
+    /// Disable: compare name and time only, or drop the `COPY_INTENTS` check in
+    /// `pending`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_reading_replaces_the_s3_record() {
+        let bucket = Arc::new(MemoryStore::default());
+        let r = replica(&bucket);
+        let src = local().await;
+        let a = add(&src, b"read twice", "a.png", 1, true).await;
+        let reread = |confidence: u32| {
+            let (src, a) = (&src, &a);
+            async move {
+                let row = src.store.get(a).await.expect("get").expect("row");
+                let mut ir = row.doc_ir().expect("ir");
+                ir.pages[0].regions[0].text = Some(format!("reading {confidence}"));
+                Replica::record_copy_intent(&src.blobs, a).expect("intent");
+                let key = ContentSha256::from_hex(a).expect("hash");
+                src.store
+                    .put(&key, Some("a.png"), confidence, false, &ir, 1, None)
+                    .await
+                    .expect("put");
+            }
+        };
+        let copied = || {
+            let body = bucket.get(&r.record_key(&a)).expect("record");
+            let rec: DocumentRecord = serde_json::from_slice(&body).expect("json");
+            rec.mean_confidence
+        };
+        bucket.put_delay_ms.store(200, Ordering::SeqCst);
+        let l = lock();
+        let copy = r.upload_document(&src.store, &src.blobs, &a, l.clone());
+        let during = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _held = l.clone().lock_owned().await;
+            reread(71).await;
+        };
+        let (done, ()) = tokio::join!(copy, during);
+        assert!(done.expect("copy"));
+        assert_eq!(copied(), 71);
+        assert_eq!(r.backlog(&src.store, &src.blobs).await.expect("backlog"), 0);
+
+        bucket.put_delay_ms.store(0, Ordering::SeqCst);
+        reread(72).await;
+        assert_eq!(copied(), 71, "not copied yet");
+        r.replicate(&src.store, &src.blobs, &no_lock)
+            .await
+            .expect("replicate");
+        assert_eq!(copied(), 72);
+        assert_eq!(r.backlog(&src.store, &src.blobs).await.expect("backlog"), 0);
     }
 
     /// A pending S3 delete survives a failure (and so a restart: it is a file)

@@ -81,7 +81,8 @@ The **Codegraph** column gives what the compiler facts show for our handler:
 | Share link | the "Share links" card: create (file, expiry), list, delete | ◐ see `/share-links` |
 | More like this | "More like this" link on the document page → `/documents?more_like=<hash>` | ◐ lists the documents sharing the most distinctive words of this one, most similar first: the 25 terms with the highest term frequency times inverse document frequency, English and German stopwords removed (Tantivy's more-like-this query over the plain text field). The document itself is never listed; the list's filters and sort order still apply and the search text is ignored. A document the caller may not see, a trashed one and an unknown hash show the same "No such document." |
 | Print, email | — | ✗ |
-| Edit PDF, rotate, split, merge, remove password, reprocess | — | ✗ |
+| Reprocess | `POST …/read-again` | ✅ "Read the text again": the kept original is recognized again, in German or English as chosen, as a task on `/tasks`. Text, facts, word suggestions and the search entry are replaced; name, dates, metadata, notes and customer stay, and no rule or workflow runs. Recorded in the history. Needs the kept original |
+| Edit PDF, rotate, split, merge, remove password | — | ✗ |
 
 ## Document list actions
 

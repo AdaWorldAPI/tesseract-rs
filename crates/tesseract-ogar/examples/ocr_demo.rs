@@ -107,7 +107,9 @@ fn main() {
         })
         .expect("execute recognize_document")
     {
-        OcrResponse::DocumentOut { doc_json, fields } => {
+        OcrResponse::DocumentOut {
+            doc_json, fields, ..
+        } => {
             println!("doc.v1 JSON (structure + classified regions + quality):");
             println!("{doc_json}");
             println!("\nharvested fields ({}):", fields.len());

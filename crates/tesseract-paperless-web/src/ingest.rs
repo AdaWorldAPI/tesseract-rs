@@ -31,13 +31,14 @@ use tesseract_ogar::{
 };
 use tesseract_paperless::archive_meta::Collection;
 use tesseract_paperless::blobs::{BlobError, PutOutcome};
-use tesseract_paperless::kv::{mint_document_root, preflight, MatchedOn, Verdict};
+use tesseract_paperless::kv::{mint_document_root, preflight, ContentSha256, MatchedOn, Verdict};
 use tesseract_paperless::search::SearchError;
-use tesseract_paperless::store::StoreError;
+use tesseract_paperless::store::{DocumentRow, StoreError};
 use tesseract_paperless::word_truth::{self, Weighed};
 
 use crate::customers::Scope;
 use crate::decode::decode_grey;
+use crate::replica::Replica;
 use crate::state::{AppState, EnglishWords, OcrLang};
 
 /// Most pages one PDF upload may have. A policy pin that bounds the
@@ -228,9 +229,6 @@ pub async fn ingest_into(
     scope: &Scope,
     lang: OcrLang,
 ) -> Result<IngestOutcome, IngestError> {
-    // The recognizer for the document's language; German falls back to
-    // English when the German model is not installed.
-    let lang = state.executor_for(lang).1;
     let (hash, verdict) = preflight(&bytes, &state.store);
     let hex = format!("{hash:?}");
 
@@ -306,68 +304,10 @@ pub async fn ingest_into(
         drop(held);
     }
 
-    // S-2 cleared: pay for recognition now, off the async runtime, bounded by
-    // the shared permit pool so a burst of uploads can't oversubscribe CPU.
-    let permit = state
-        .recognize_permits
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| IngestError::Task("server is shutting down".to_string()))?;
-    // A Word file is read, not recognized: decided from the bytes, with the
-    // file name only telling the two zip-based formats apart when the bytes
-    // alone do not.
-    let word = word_kind(&bytes, filename.as_deref());
-    let st = state.clone();
-    let (bytes, doc_json, spo_json, triple_count, recalled_json) =
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let executor = st.executor_for(lang).0;
-            // The deepnsm vocabulary is the English COCA list and its parser reads
-            // English word order, so facts are extracted from English documents
-            // only. A German document is archived without them, not with English
-            // misreadings of German sentences. `None` (no deepnsm vocabulary
-            // loaded, or a German document) skips extraction; it is not a failed
-            // ingest.
-            let english = st
-                .reasoner
-                .as_ref()
-                .filter(|_| lang == OcrLang::Eng)
-                .map(|reasoner| English {
-                    reasoner,
-                    words: st.words.as_ref(),
-                });
-            let recognized = if is_pdf(&bytes) {
-                recognize_pdf(executor, english, &bytes)?
-            } else if let Some(kind) = word {
-                read_word(kind, &bytes)?
-            } else {
-                recognize_image(executor, english, &bytes)?
-            };
-            Ok::<_, IngestError>((
-                bytes,
-                recognized.doc_json,
-                recognized.spo_json,
-                recognized.triple_count,
-                recognized.recalled_json,
-            ))
-        })
-        .await
-        .map_err(|e| IngestError::Task(e.to_string()))??;
-
-    let (mean_confidence, low_confidence) = quality_from_doc_json(&doc_json);
-    let mime: &str = match word {
-        Some(kind) => kind.mime(),
-        None => mime,
-    };
-    let mut ir: DocIr = ogar_from_docv1::from_doc_v1(&doc_json, *hash.as_bytes(), mime)
-        .map_err(IngestError::Convert)?;
-    if word.is_some() {
-        // Read from the file's own text, not recognized from pixels.
-        ir.source = ogar_doc_ir::Provenance::Dom;
-    }
-    let page_count = ir.pages.len();
-    let spo_extraction_ran = state.reasoner.is_some() && lang == OcrLang::Eng;
+    // S-2 cleared: pay for recognition now.
+    let (bytes, reading) =
+        read_document(state, &hash, bytes, filename.as_deref(), mime, lang).await?;
+    let page_count = reading.ir.pages.len();
 
     let ingested_at_unix_ms = now_unix_ms();
 
@@ -453,12 +393,12 @@ pub async fn ingest_into(
         .put_recalled(
             &hash,
             filename.as_deref(),
-            mean_confidence,
-            low_confidence,
-            &ir,
+            reading.mean_confidence,
+            reading.low_confidence,
+            &reading.ir,
             ingested_at_unix_ms,
-            spo_json.as_deref(),
-            recalled_json.as_deref(),
+            reading.spo_json.as_deref(),
+            reading.recalled_json.as_deref(),
         )
         .await
         .map_err(IngestError::Store)?;
@@ -472,7 +412,7 @@ pub async fn ingest_into(
     // here rather than threaded through `put`'s return value, since it is a
     // cheap linear walk over `ir` and keeps `LanceStore`'s API from having to
     // know a search index exists at all.
-    let text_for_search = tesseract_paperless::render::plain_text(&ir);
+    let text_for_search = tesseract_paperless::render::plain_text(&reading.ir);
     let text_for_s8 = text_for_search.clone();
     let display_name = filename.clone().unwrap_or_default();
     let st = state.clone();
@@ -507,11 +447,185 @@ pub async fn ingest_into(
         hash_hex: hex,
         document_guid: guid.0.to_bytes(),
         page_count,
+        mean_confidence: reading.mean_confidence,
+        low_confidence: reading.low_confidence,
+        triple_count: reading.triple_count,
+        spo_extraction_ran: reading.spo_extraction_ran,
+    })
+}
+
+/// What reading a document's bytes gave: everything its archive row says about
+/// the content.
+struct Reading {
+    ir: DocIr,
+    /// Mean word confidence, 0..=100.
+    mean_confidence: u32,
+    low_confidence: bool,
+    spo_json: Option<String>,
+    triple_count: usize,
+    /// Whether facts were looked for at all.
+    spo_extraction_ran: bool,
+    recalled_json: Option<String>,
+}
+
+/// Read a document: recognize an image or PDF, take the text of a Word file.
+/// `mime` is what the row says unless the bytes are a Word file. Hands `bytes`
+/// back.
+async fn read_document(
+    state: &Arc<AppState>,
+    hash: &ContentSha256,
+    bytes: Vec<u8>,
+    filename: Option<&str>,
+    mime: &str,
+    lang: OcrLang,
+) -> Result<(Vec<u8>, Reading), IngestError> {
+    // The recognizer for the document's language; German falls back to
+    // English when the German model is not installed.
+    let lang = state.executor_for(lang).1;
+    // Off the async runtime, bounded by the shared permit pool so a burst of uploads can't oversubscribe CPU.
+    let permit = state
+        .recognize_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| IngestError::Task("server is shutting down".to_string()))?;
+    // A Word file is read, not recognized: decided from the bytes, with the
+    // file name only telling the two zip-based formats apart when the bytes
+    // alone do not.
+    let word = word_kind(&bytes, filename);
+    let st = state.clone();
+    let (bytes, doc_json, spo_json, triple_count, recalled_json) =
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let executor = st.executor_for(lang).0;
+            // The deepnsm vocabulary is the English COCA list and its parser reads
+            // English word order, so facts are extracted from English documents
+            // only. A German document is archived without them, not with English
+            // misreadings of German sentences. `None` (no deepnsm vocabulary
+            // loaded, or a German document) skips extraction; it is not a failed
+            // ingest.
+            let english = st
+                .reasoner
+                .as_ref()
+                .filter(|_| lang == OcrLang::Eng)
+                .map(|reasoner| English {
+                    reasoner,
+                    words: st.words.as_ref(),
+                });
+            let recognized = if is_pdf(&bytes) {
+                recognize_pdf(executor, english, &bytes)?
+            } else if let Some(kind) = word {
+                read_word(kind, &bytes)?
+            } else {
+                recognize_image(executor, english, &bytes)?
+            };
+            Ok::<_, IngestError>((
+                bytes,
+                recognized.doc_json,
+                recognized.spo_json,
+                recognized.triple_count,
+                recognized.recalled_json,
+            ))
+        })
+        .await
+        .map_err(|e| IngestError::Task(e.to_string()))??;
+
+    let (mean_confidence, low_confidence) = quality_from_doc_json(&doc_json);
+    let mime: &str = match word {
+        Some(kind) => kind.mime(),
+        None => mime,
+    };
+    let mut ir: DocIr = ogar_from_docv1::from_doc_v1(&doc_json, *hash.as_bytes(), mime)
+        .map_err(IngestError::Convert)?;
+    if word.is_some() {
+        // Read from the file's own text, not recognized from pixels.
+        ir.source = ogar_doc_ir::Provenance::Dom;
+    }
+    let reading = Reading {
+        ir,
         mean_confidence,
         low_confidence,
+        spo_json,
         triple_count,
-        spo_extraction_ran,
+        spo_extraction_ran: state.reasoner.is_some() && lang == OcrLang::Eng,
+        recalled_json,
+    };
+    Ok((bytes, reading))
+}
+
+/// Write `reading` into the document's row and the search index, keeping its
+/// name and the time it was archived. The caller holds the document's hash lock
+/// and has checked under it that the document may be changed.
+async fn store_reading(
+    state: &Arc<AppState>,
+    hash: &ContentSha256,
+    reading: &Reading,
+) -> Result<(), IngestError> {
+    let hex = format!("{hash:?}");
+    let row = state
+        .store
+        .get(&hex)
+        .await
+        .map_err(IngestError::Store)?
+        .ok_or(IngestError::Hidden)?;
+    // The S3 record is about to be out of date. Noted first, so that a failed
+    // copy is made up for by the replicator, also after a restart.
+    Replica::record_copy_intent(&state.blobs, &hex)
+        .map_err(|e| IngestError::Task(e.to_string()))?;
+    state
+        .store
+        .put_recalled(
+            hash,
+            row.filename.as_deref(),
+            reading.mean_confidence,
+            reading.low_confidence,
+            &reading.ir,
+            row.ingested_at_unix_ms,
+            reading.spo_json.as_deref(),
+            reading.recalled_json.as_deref(),
+        )
+        .await
+        .map_err(IngestError::Store)?;
+    let text = tesseract_paperless::render::plain_text(&reading.ir);
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        st.search
+            .index_document(&hex, row.filename.as_deref().unwrap_or_default(), &text)
     })
+    .await
+    .map_err(|e| IngestError::Task(e.to_string()))?
+    .map_err(IngestError::Search)
+}
+
+/// Read an archived document again from its original `bytes` and replace what
+/// the archive holds of its content: text, facts and word suggestions. Its
+/// name, dates, metadata, notes and customer stay, and no rule or workflow
+/// runs.
+///
+/// `lock` takes the document's hash lock once the reading is there and checks
+/// that the document may still be changed; its error is the caller's refusal.
+///
+/// # Errors
+/// [`IngestError`] when the reading or a write fails; before the write the
+/// document is unchanged.
+pub async fn read_again<G, F>(
+    state: &Arc<AppState>,
+    hash: &ContentSha256,
+    bytes: Vec<u8>,
+    row: &DocumentRow,
+    lang: OcrLang,
+    lock: impl FnOnce() -> F,
+) -> Result<(), IngestError>
+where
+    F: std::future::Future<Output = Option<G>>,
+{
+    let (_, reading) =
+        read_document(state, hash, bytes, row.filename.as_deref(), &row.mime, lang).await?;
+    let held = lock().await.ok_or(IngestError::Hidden)?;
+    let stored = store_reading(state, hash, &reading).await;
+    drop(held);
+    state.replicate_document(&format!("{hash:?}"));
+    stored
 }
 
 /// [`ingest_for_customer`] without a customer, as tests call it.
@@ -687,8 +801,7 @@ fn recall_words(
 }
 
 /// Put `to` where page `number` of `doc` has `from` at `place` (original
-/// raster). The document pass and the word pass read a page separately, so this
-/// changes nothing unless exactly one word there says the same.
+/// raster). Changes nothing unless exactly one word there says that.
 fn replace_word(
     doc: &mut Value,
     number: usize,
@@ -742,14 +855,13 @@ fn recognize_page(
     let (page, pw, ph) = straightened
         .as_ref()
         .map_or((grey, w, h), |s| (s.grey.as_slice(), s.w, s.h));
-    let mut doc_json = recognize_raster(executor, page, pw, ph)?;
+    let (mut doc_json, words) = recognize_raster(executor, page, pw, ph)?;
     if let Some(s) = &straightened {
         doc_json = restore_frame(s, &doc_json, w, h)?;
     }
     if english.is_none() {
         return Ok((doc_json, None));
     }
-    let words = raster_words(executor, page, pw, ph)?;
     let in_fold = straightened.as_ref().map_or_else(HashMap::new, |s| {
         let boxes = words.lines.iter().flat_map(|l| &l.words);
         boxes
@@ -823,13 +935,14 @@ fn bbox_of(v: &Value) -> Option<[f64; 4]> {
 }
 
 /// One `RecognizeDocument` call over a grey raster, returning its `doc.v1`
-/// JSON (always a single page).
+/// JSON (always a single page) and the page it was rendered from, for the memory
+/// of [`recall_words`] and the [`facts`].
 fn recognize_raster(
     executor: &OcrExecutor,
     grey: &[u8],
     w: usize,
     h: usize,
-) -> Result<String, IngestError> {
+) -> Result<(String, tesseract_ogar::DocPage), IngestError> {
     match executor.execute(OcrRequest::RecognizeDocument {
         grey,
         width: w,
@@ -839,37 +952,10 @@ fn recognize_raster(
         binarize: BinarizeMode::default(),
         ruled_tables: true,
     }) {
-        Ok(OcrResponse::DocumentOut { doc_json, .. }) => Ok(doc_json),
+        Ok(OcrResponse::DocumentOut { doc_json, page, .. }) => Ok((doc_json, page)),
         Ok(_) => unreachable!("RecognizeDocument always returns DocumentOut"),
         Err(e) => Err(IngestError::Recognize(e)),
     }
-}
-
-/// The words of one grey raster, for the memory of [`recall_words`] and the
-/// [`facts`]. A second recognition pass: `RecognizePageWords` gives typed words,
-/// `RecognizeDocument` a serialized `doc.v1` string.
-fn raster_words(
-    executor: &OcrExecutor,
-    grey: &[u8],
-    w: usize,
-    h: usize,
-) -> Result<tesseract_ogar::DocPage, IngestError> {
-    let words = match executor.execute(OcrRequest::RecognizePageWords {
-        grey,
-        width: w,
-        height: h,
-        with_dict: true,
-    }) {
-        Ok(OcrResponse::LineWordsOut(lines)) => lines,
-        Ok(_) => unreachable!("RecognizePageWords always returns LineWordsOut"),
-        Err(e) => return Err(IngestError::Recognize(e)),
-    };
-    Ok(tesseract_ogar::DocPage::from_line_words(
-        &words,
-        executor.charset(),
-        w as u32,
-        h as u32,
-    ))
 }
 
 /// Recognize a PDF upload page by page into one combined `doc.v1` document.
@@ -1526,7 +1612,7 @@ pub(crate) mod tests {
             tesseract_ogar::parse_pgm(&bytes).expect("PGM")
         };
         let (grey, w, h) = page("pages/page_01.pgm");
-        let json = recognize_raster(&executor, &grey, w, h).expect("recognized");
+        let (json, _) = recognize_raster(&executor, &grey, w, h).expect("recognized");
         let straight = ink_under_words(&json, &grey, w, h);
 
         // 2.5 degrees goes through deskew; at 5 degrees leptonica's confidence
@@ -1546,7 +1632,7 @@ pub(crate) mod tests {
             assert_eq!(doc["pages"][0]["height"], h);
             let mapped = ink_under_words(&json, &grey, w, h);
 
-            let raw = recognize_raster(&executor, &s.grey, s.w, s.h).expect("recognized");
+            let (raw, _) = recognize_raster(&executor, &s.grey, s.w, s.h).expect("recognized");
             let unmapped = ink_under_words(&raw, &grey, w, h);
             eprintln!("{name}: straight {straight:.3} mapped {mapped:.3} unmapped {unmapped:.3}");
             assert!(

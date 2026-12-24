@@ -34,8 +34,8 @@ use tesseract_paperless::store::DocumentRow;
 use crate::auth::Caller;
 use crate::customers::Scope;
 use crate::fetch::fetch_image_url;
-use crate::ingest::{ingest_for_customer, now_unix_ms, IngestError, IngestOutcome};
-use crate::state::{AppState, AutoSlot};
+use crate::ingest::{ingest_for_customer, now_unix_ms, read_again, IngestError, IngestOutcome};
+use crate::state::{AppState, AutoSlot, OcrLang};
 use crate::tasks::{Task, TaskStatus};
 
 /// Gives every page template access to the deployment's branding
@@ -187,6 +187,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/documents/:hash/preview", get(document_preview))
         .route("/documents/:hash/archive.pdf", get(document_archive_pdf))
         .route("/documents/:hash/delete", post(document_delete))
+        .route("/documents/:hash/read-again", post(document_read_again))
         .route("/trash", get(trash_page))
         .route("/trash/empty", post(trash_empty))
         .route("/trash/:hash/restore", post(trash_restore))
@@ -2083,6 +2084,9 @@ struct DocumentDetailTemplate {
     /// Whether the uploaded original is kept (false for documents stored
     /// before the original-file store).
     has_original: bool,
+    /// Facts were looked for, which only an English reading does: the language
+    /// preselected for reading the document again.
+    read_in_english: bool,
     /// Whether the preview image can be shown: always when the original is
     /// kept, except for a PDF whose first page has no image to show.
     preview_available: bool,
@@ -2206,6 +2210,7 @@ fn history_label(a: HistoryAction) -> &'static str {
         HistoryAction::NoteDeleted => "Note deleted",
         HistoryAction::Trashed => "Moved to the trash",
         HistoryAction::Restored => "Restored from the trash",
+        HistoryAction::ReadAgain => "Read again",
     }
 }
 
@@ -2411,6 +2416,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         suggestions_note: None,
         from_inbox: false,
         has_original: false,
+        read_in_english: false,
         preview_available: false,
         customer: None,
         customer_choices: None,
@@ -2718,6 +2724,7 @@ async fn document_detail_page(
         recalled,
         from_inbox,
         has_original,
+        read_in_english: row.spo_json.is_some(),
         preview_available,
         customer,
         customer_choices: scope.choices(),
@@ -3317,6 +3324,73 @@ async fn document_delete(
     record(&state, caller.as_ref(), &hash, HistoryAction::Trashed, "").await;
     state.replicate_metadata();
     Ok(Redirect::to("/documents"))
+}
+
+#[derive(serde::Deserialize)]
+struct ReadAgainForm {
+    ocr_lang: String,
+}
+
+/// Read a document again from its original (paperless-ngx's "Reprocess"), as a
+/// task like an upload: its page forwards to the document when it is done. Who
+/// may do it is checked before the reading and, under the document's lock,
+/// before the result is written.
+async fn document_read_again(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Path(hash): Path<String>,
+    Form(form): Form<ReadAgainForm>,
+) -> Result<Redirect, Response> {
+    let Some(lang) = OcrLang::parse(&form.ocr_lang) else {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "the document language must be deu or eng",
+        ));
+    };
+    let (row, bytes) = load_original(&state, caller.as_ref(), &hash).await?;
+    let key = ContentSha256::from_hex(&hash)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no document with this hash"))?;
+    let customer = state
+        .store
+        .meta()
+        .customer_of(&hash)
+        .await
+        .map_err(|e| store_fail(&e))?;
+    let id = state.tasks.start(
+        row.filename.clone().unwrap_or_else(|| hash.clone()),
+        customer,
+        now_unix_ms(),
+    );
+    let scope = scope_of(&state, caller.as_ref());
+    tokio::spawn(async move {
+        let lock = || async {
+            lock_visible(&state, &scope, &hash, Lifecycle::Live)
+                .await
+                .ok()
+        };
+        let status = match read_again(&state, &key, bytes, &row, lang, lock).await {
+            Ok(()) => {
+                record(
+                    &state,
+                    caller.as_ref(),
+                    &hash,
+                    HistoryAction::ReadAgain,
+                    lang.as_str(),
+                )
+                .await;
+                state.replicate_metadata();
+                TaskStatus::Stored { hash }
+            }
+            Err(IngestError::Hidden) => TaskStatus::Failed {
+                message: "the document is no longer in the archive".into(),
+            },
+            Err(e) => TaskStatus::Failed {
+                message: format!("reading the document again failed: {e}"),
+            },
+        };
+        state.tasks.finish(id, status, now_unix_ms());
+    });
+    Ok(Redirect::to(&format!("/tasks/{id}")))
 }
 
 /// Take a document out of the trash and open it.
@@ -6429,6 +6503,119 @@ mod tests {
 
     fn blob_path(h: &Harness, hash: &str) -> std::path::PathBuf {
         h.state.blobs.root().join(&hash[..2]).join(hash)
+    }
+
+    /// Seed a document whose archived text is not what its original (the
+    /// corpus page) says; returns its hash.
+    async fn seed_misread(h: &Harness) -> String {
+        let bytes = page_bytes();
+        let hash = ContentSha256::of(&bytes);
+        h.state.blobs.put(&hash, &bytes).expect("blob");
+        h.state
+            .store
+            .put(&hash, Some("p.pgm"), 90, false, &sample_ir(), 7, None)
+            .await
+            .expect("put");
+        let hex = format!("{hash:?}");
+        h.state
+            .search
+            .index_document(&hex, "p.pgm", "Stadtwerke Rechnung Strom")
+            .expect("index");
+        hex
+    }
+
+    async fn read_again_and_wait(h: &Harness, req: Request<Body>) -> TaskStatus {
+        let (status, location, body) = send(h, req).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let id = location.expect("location")["/tasks/".len()..]
+            .parse()
+            .expect("task id");
+        wait_for_task(h, id).await;
+        let task = h.state.tasks.get(id, &crate::customers::Scope::All);
+        task.expect("task").status
+    }
+
+    /// Reading a document again replaces its text, in the archive and in the
+    /// search, and nothing else.
+    /// Disable: drop the `put_recalled` or the `index_document` call in
+    /// `ingest::store_reading`, or archive the new reading as of now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reading_again_replaces_the_text_and_keeps_the_rest() {
+        let h = harness().await;
+        let hash = seed_misread(&h).await;
+        let meta = h.state.store.meta();
+        let tag = meta
+            .create_definition(MetaKind::Tag, "Strom", 1)
+            .await
+            .expect("tag");
+        meta.assign(&hash, MetaKind::Tag, tag.definition_id, Source::Manual, 1)
+            .await
+            .expect("assign");
+        let uri = format!("/documents/{hash}/read-again");
+        let (_, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert!(page.contains(&uri), "the page offers it");
+        let (status, _, _) = send(&h, post_form(&uri, "ocr_lang=fra")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let status = read_again_and_wait(&h, post_form(&uri, "ocr_lang=eng")).await;
+        assert_eq!(status, TaskStatus::Stored { hash: hash.clone() });
+        let row = h.state.store.get(&hash).await.expect("get").expect("row");
+        let text = row.text().expect("text");
+        assert!(text.contains("The old clock"), "{text}");
+        assert!(!text.contains("Stadtwerke"), "{text}");
+        assert_eq!(
+            (row.filename.as_deref(), row.ingested_at_unix_ms),
+            (Some("p.pgm"), 7)
+        );
+        assert_eq!(meta.assignments_for(&hash).await.expect("tags").len(), 1);
+        let hits = |q: &str| h.state.search.search(q, 5).expect("search").hits.len();
+        assert_eq!((hits("clock"), hits("Stadtwerke")), (1, 0));
+        let (_, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
+        assert!(page.contains("Neu gelesen"), "recorded in the history");
+    }
+
+    /// Only a caller who sees the document may have it read again, and that is
+    /// checked again before the new text is written; without an original there
+    /// is nothing to read.
+    /// Disable: replace the `lock_visible` in `document_read_again`'s task by
+    /// the bare lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reading_again_is_refused_to_others_and_after_a_move() {
+        let h = harness_with(Some(POLICY)).await;
+        let hash = seed_misread(&h).await;
+        let meta = h.state.store.meta();
+        meta.set_customer(&hash, Some("K01"), 1).await.expect("k01");
+        let req = |hash: &str, role: &str| {
+            let uri = format!("/documents/{hash}/read-again");
+            as_role(post_form(&uri, "ocr_lang=eng"), role)
+        };
+        let (status, _, _) = send(&h, req(&hash, "paperless.k02")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let bare = seed(&h, b"no original").await;
+        meta.set_customer(&bare, Some("K01"), 1).await.expect("k01");
+        let (status, _, _) = send(&h, req(&bare, "paperless.k01")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Held from before the reading ends until the document has moved.
+        let (status, location, _) = send(&h, req(&hash, "paperless.k01")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let key = ContentSha256::from_hex(&hash).expect("hash");
+        let held = h.state.hash_lock(&key).lock_owned().await;
+        meta.set_customer(&hash, Some("K02"), 2)
+            .await
+            .expect("move");
+        drop(held);
+        let id = location.expect("location")["/tasks/".len()..]
+            .parse()
+            .expect("task id");
+        wait_for_task(&h, id).await;
+        let task = h.state.tasks.get(id, &crate::customers::Scope::All);
+        assert!(matches!(
+            task.expect("task").status,
+            TaskStatus::Failed { .. }
+        ));
+        let row = h.state.store.get(&hash).await.expect("get").expect("row");
+        assert!(row.text().expect("text").contains("Stadtwerke"));
     }
 
     /// Slice B: upload then download returns the exact bytes, as an attachment

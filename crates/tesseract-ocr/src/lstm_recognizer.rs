@@ -146,6 +146,8 @@ pub struct DocumentOptions {
 pub struct Document {
     /// The rendered `doc.v1` JSON document (structure + classified regions).
     pub json: String,
+    /// The recognized page `json` was rendered from.
+    pub page: crate::structured::DocPage,
     /// The harvested typed fields (empty when no harvest profile was given).
     pub fields: Vec<crate::structured::HarvestedField>,
     /// Total recognized words across all lines.
@@ -1031,6 +1033,66 @@ impl LstmRecognizer {
         dict: Option<&DictLite>,
         binarize_mode: BinarizeMode,
     ) -> Result<Vec<crate::renderer::LineWords>, RecognizerError> {
+        self.read_rows(&self.makerow_row_crops(grey, w, h, binarize_mode), dict)
+            .map(|lines| lines.into_iter().flatten().collect())
+    }
+
+    /// Read every row, on as many threads as the machine offers: a row starts
+    /// from its own freshly seeded randomizer and shares only the read-only
+    /// model, so the result does not depend on the thread count. One entry per
+    /// row, in order; `None` for a row without words.
+    fn read_rows(
+        &self,
+        rows: &[MakerowRowCrop],
+        dict: Option<&DictLite>,
+    ) -> Result<Vec<Option<crate::renderer::LineWords>>, RecognizerError> {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        self.read_rows_on(cores, rows, dict)
+    }
+
+    fn read_rows_on(
+        &self,
+        threads: usize,
+        rows: &[MakerowRowCrop],
+        dict: Option<&DictLite>,
+    ) -> Result<Vec<Option<crate::renderer::LineWords>>, RecognizerError> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(row) = rows.get(i) else {
+                    return done;
+                };
+                done.push((i, self.read_row(row, dict)));
+            }
+        };
+        let helpers = threads.min(rows.len()).saturating_sub(1);
+        let mut read = std::thread::scope(|scope| {
+            // A thread the system refuses is simply not there to help.
+            let started: Vec<_> = (0..helpers)
+                .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect();
+            let mut read = work();
+            for helper in started {
+                match helper.join() {
+                    Ok(part) => read.extend(part),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            read
+        });
+        read.sort_unstable_by_key(|&(i, _)| i);
+        read.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// Recognize one row; `None` when it is too small to scale or holds no
+    /// words.
+    fn read_row(
+        &self,
+        row: &MakerowRowCrop,
+        dict: Option<&DictLite>,
+    ) -> Result<Option<crate::renderer::LineWords>, RecognizerError> {
         // Same target height prepare_grid derives (lstm_recognizer.rs:244-247).
         let target_h = self
             .network
@@ -1048,52 +1110,47 @@ impl LstmRecognizer {
         // compresses every word box toward the line's left edge by exactly
         // that factor while leaving the TEXT correct.
         let x_scale = self.network.x_scale_factor().max(1) as f32;
-        let crops = self.makerow_row_crops(grey, w, h, binarize_mode);
-        let mut out: Vec<crate::renderer::LineWords> = Vec::with_capacity(crops.len());
-        for row in &crops {
-            // PrepareLSTMInputs min-size gate (input.cpp:92-96): a crop too
-            // small to scale is unrecognizable — RecognizeLine skips it, so we
-            // push nothing (the word analogue of the string path's empty-text
-            // skip).
-            let Some((grid, mut rng)) = self.prepare_grid(&row.crop, row.band_w, row.band_h) else {
-                continue;
-            };
-            let outputs = self.network.forward(&grid, &mut rng)?;
-            if outputs.int_mode() {
-                return Err(RecognizerError::Network(NetError::Forward(
-                    "recognize_page_makerow_words_with_mode expects softmax float logits (int-mode output)",
-                )));
-            }
-            let simple = self.network.simple_text_output();
-            let logits: Vec<&[f32]> = (0..outputs.width()).map(|t| outputs.f(t)).collect();
-            let scale_factor = x_scale * (row.band_h as f32 / target_h as f32);
-            let words = if let Some(dict) = dict.cloned() {
-                let mut beam = RecodeBeamSearch::new_with_dict(
-                    &self.recoder,
-                    self.null_char,
-                    simple,
-                    dict,
-                    self.charset.clone(),
-                );
-                beam.decode_with_dict(&logits, K_DICT_RATIO, K_CERT_OFFSET, K_WORST_DICT_CERT);
-                beam.extract_best_path_as_words(row.line_box, scale_factor, &self.charset)
-            } else {
-                let mut beam = RecodeBeamSearch::new(&self.recoder, self.null_char, simple);
-                beam.decode(&logits, 1.0, 0.0);
-                beam.extract_best_path_as_words(row.line_box, scale_factor, &self.charset)
-            };
-            // Mirror the string path's `if !text.is_empty()`: a row that decodes
-            // to no words contributes nothing.
-            if words.is_empty() {
-                continue;
-            }
-            out.push(crate::renderer::LineWords {
-                words,
-                line_box: row.line_box,
-                metrics: Some(row.metrics),
-            });
+        // PrepareLSTMInputs min-size gate (input.cpp:92-96): a crop too
+        // small to scale is unrecognizable — RecognizeLine skips it, so we
+        // push nothing (the word analogue of the string path's empty-text
+        // skip).
+        let Some((grid, mut rng)) = self.prepare_grid(&row.crop, row.band_w, row.band_h) else {
+            return Ok(None);
+        };
+        let outputs = self.network.forward(&grid, &mut rng)?;
+        if outputs.int_mode() {
+            return Err(RecognizerError::Network(NetError::Forward(
+                "recognize_page_makerow_words_with_mode expects softmax float logits (int-mode output)",
+            )));
         }
-        Ok(out)
+        let simple = self.network.simple_text_output();
+        let logits: Vec<&[f32]> = (0..outputs.width()).map(|t| outputs.f(t)).collect();
+        let scale_factor = x_scale * (row.band_h as f32 / target_h as f32);
+        let words = if let Some(dict) = dict.cloned() {
+            let mut beam = RecodeBeamSearch::new_with_dict(
+                &self.recoder,
+                self.null_char,
+                simple,
+                dict,
+                self.charset.clone(),
+            );
+            beam.decode_with_dict(&logits, K_DICT_RATIO, K_CERT_OFFSET, K_WORST_DICT_CERT);
+            beam.extract_best_path_as_words(row.line_box, scale_factor, &self.charset)
+        } else {
+            let mut beam = RecodeBeamSearch::new(&self.recoder, self.null_char, simple);
+            beam.decode(&logits, 1.0, 0.0);
+            beam.extract_best_path_as_words(row.line_box, scale_factor, &self.charset)
+        };
+        // Mirror the string path's `if !text.is_empty()`: a row that decodes
+        // to no words contributes nothing.
+        if words.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::renderer::LineWords {
+            words,
+            line_box: row.line_box,
+            metrics: Some(row.metrics),
+        }))
     }
 
     /// **Multi-column reading order** — consumer-side composition (NOT a
@@ -1202,7 +1259,11 @@ impl LstmRecognizer {
         // GetRectImage's kImagePadding (imagedata.h:39) — the same slack the
         // per-row crops get, so a block's edge glyphs keep their context.
         const PAD: usize = 4;
-        let mut out: Vec<crate::renderer::LineWords> = Vec::new();
+        // Every block's rows are found first and read together: most blocks hold
+        // too few rows to keep more than one thread busy.
+        let mut rows: Vec<MakerowRowCrop> = Vec::new();
+        // Per block: its shift into page space and the end of its rows.
+        let mut found: Vec<(i32, i32, usize)> = Vec::new();
         for blk in blocks {
             let left = blk.left.saturating_sub(PAD);
             let top = blk.top.saturating_sub(PAD);
@@ -1217,11 +1278,7 @@ impl LstmRecognizer {
                 crop.extend_from_slice(&grey[y * w + left..y * w + right]);
             }
 
-            let lines =
-                self.recognize_page_makerow_words_with_mode(&crop, cw, ch, dict, binarize_mode)?;
-            if lines.is_empty() {
-                any_block_empty = true;
-            }
+            rows.extend(self.makerow_row_crops(&crop, cw, ch, binarize_mode));
 
             // Crop space → page space. x shifts by the crop's left edge; the
             // bottom-up y frames relate by dy = page_h - crop_bottom (a crop
@@ -1229,7 +1286,15 @@ impl LstmRecognizer {
             // i.e. page y-up `h - top - ch + yc = yc + (h - bottom)`).
             let dx = left as i32;
             let dy = (h - bottom) as i32;
-            for mut line in lines {
+            found.push((dx, dy, rows.len()));
+        }
+
+        let mut lines = self.read_rows(&rows, dict)?.into_iter();
+        let mut out: Vec<crate::renderer::LineWords> = Vec::new();
+        let mut start = 0;
+        for (dx, dy, end) in found {
+            let before = out.len();
+            for mut line in lines.by_ref().take(end - start).flatten() {
                 let (l, b, r, t) = line.line_box;
                 line.line_box = (l + dx, b + dy, r + dx, t + dy);
                 for word in &mut line.words {
@@ -1245,6 +1310,8 @@ impl LstmRecognizer {
                 }
                 out.push(line);
             }
+            start = end;
+            any_block_empty |= out.len() == before;
         }
 
         // No-content-loss guard: a block that recognized to NOTHING is either
@@ -1542,6 +1609,7 @@ impl LstmRecognizer {
         let drop_caps = crate::dropcap::count_page_drop_caps(&binary, w, h);
         Ok(Document {
             json,
+            page,
             fields,
             word_count,
             line_count,
@@ -2179,6 +2247,26 @@ mod makerow_page_tests {
              (a 3x-compressed mapping lands near 33%)",
             worst * 100.0
         );
+    }
+
+    /// The rows of a page read by one thread and by several are the same, in
+    /// the same order. Disable: drop the sort in `read_rows_on`.
+    #[test]
+    fn rows_read_in_parallel_equal_rows_read_in_turn() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+        let read = |n: &str| std::fs::read(corpus.join(n)).expect(n);
+        let uni = String::from_utf8(read("model/eng.lstm-unicharset")).expect("text");
+        let (lstm, rec) = (read("model/eng.lstm"), read("model/eng.lstm-recoder"));
+        let r = LstmRecognizer::from_components(&lstm, &uni, &rec).expect("model");
+        let (grey, w, h) = crate::image_input::parse_pgm(&read("pages/page_01.pgm")).expect("page");
+        let rows = r.makerow_row_crops(&grey, w, h, BinarizeMode::default());
+        assert!(rows.len() > 4, "enough rows to share out: {}", rows.len());
+        let one = r.read_rows_on(1, &rows, None).expect("read");
+        assert!(one.iter().flatten().count() > 4);
+        for threads in [3, 64] {
+            let many = r.read_rows_on(threads, &rows, None).expect("read");
+            assert_eq!(format!("{one:?}"), format!("{many:?}"), "{threads} threads");
+        }
     }
 
     #[test]

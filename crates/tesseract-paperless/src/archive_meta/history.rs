@@ -54,10 +54,12 @@ pub enum HistoryAction {
     Trashed,
     /// The document was taken out of the trash.
     Restored,
+    /// The document's text was read again from its original.
+    ReadAgain,
 }
 
 impl HistoryAction {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Created,
         Self::DetailsChanged,
         Self::Assigned,
@@ -70,6 +72,7 @@ impl HistoryAction {
         Self::NoteDeleted,
         Self::Trashed,
         Self::Restored,
+        Self::ReadAgain,
     ];
 
     /// The stored spelling.
@@ -88,6 +91,7 @@ impl HistoryAction {
             Self::NoteDeleted => "note_deleted",
             Self::Trashed => "trashed",
             Self::Restored => "restored",
+            Self::ReadAgain => "read_again",
         }
     }
 

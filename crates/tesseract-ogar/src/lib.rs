@@ -423,6 +423,10 @@ pub enum OcrResponse {
     DocumentOut {
         /// The rendered `tesseract-rs/doc.v1` JSON.
         doc_json: String,
+        /// The recognized page `doc_json` was rendered from, for a caller that
+        /// also reads the words ([`crate::sentences`], [`crate::recall`]): no
+        /// second recognition needed. Not part of OGAR's declared `produces`.
+        page: DocPage,
         /// The harvested typed fields (empty when no harvest ran).
         fields: Vec<HarvestedField>,
     },
@@ -866,7 +870,9 @@ impl OcrExecutor {
             } => {
                 let dict = if with_dict { self.dict.as_ref() } else { None };
                 let specs = harvest_specs(harvest_profile)?;
-                let Document { json, fields, .. } = self
+                let Document {
+                    json, page, fields, ..
+                } = self
                     .recognizer
                     .recognize_document_with_options(
                         grey,
@@ -883,6 +889,7 @@ impl OcrExecutor {
                     .map_err(OcrExecError::Recognizer)?;
                 Ok(OcrResponse::DocumentOut {
                     doc_json: json,
+                    page,
                     fields,
                 })
             }
