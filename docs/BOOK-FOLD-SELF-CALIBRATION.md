@@ -73,7 +73,7 @@ two tables is the merge.
 | F05 alphabet from another page of the same book | works at 24 px and in mild folds, poor at 16 px / 78 (2.9 % found of 23.5 %) |
 | F06 integers | lambda in Codec9's 8 bits moves a pixel by at most 0.08 px |
 | F07 per line instead of per page | not measured |
-| F08 real failures | bound side unambiguous on 22 of 23 folded pages. Fewer than about 30 glyphs give nonsense: demand 200. Real folds, ligatures, pictures in the fold, two alphabets on one page: not measured |
+| F08 real failures | the bound side scored highest on 13 of 13 folded pages tried from both sides. Fewer than about 30 glyphs give nonsense: demand 200. Real folds, ligatures, pictures in the fold, two alphabets on one page: not measured |
 
 Ablation: width over height alone is useless (spread 0.3 per glyph, as large as
 the signal). Compared with its own letter shape a glyph is good to 0.05 to 0.12.
@@ -90,13 +90,14 @@ Mean error with the bend removed perfectly:
 | curve | largest x error, % of width | mean character error % |
 |---|---|---|
 | log-linear | 6.9 | 2.0 |
-| free power | 6.2 | 1.8 |
+| free power | 6.2 | 1.9 |
 | circle | 6.0 | 1.9 |
-| exponential | 5.5 | 1.8 |
+| exponential | 5.5 | 1.9 |
 | **golden spiral** | **5.5** | **1.7** |
-| clothoid | 5.5 | 1.6 |
+| clothoid | 5.5 | 1.7 |
 
-The last four are within the noise of this set. The curve is not the lever; any
+The last three are within the noise of this set. A log-square curve was fitted too
+(6.2 % x error) but not read. The curve is not the lever; any
 two-parameter bend will do. The pages were made with a circle and an exponential,
 so neither may be called the law of real books. Elastica and splines were not run.
 
