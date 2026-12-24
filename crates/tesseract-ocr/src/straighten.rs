@@ -1,7 +1,8 @@
-//! Page straightening without cropping: book fold, rotation, then trapezoid,
+//! Page straightening without cropping: book fold (bend, then squeeze), rotation,
+//! then trapezoid,
 //! plus the map back to the pixels the page came from.
 //!
-//! **NOT a Tesseract transcode.** It composes [`crate::fold`],
+//! **NOT a Tesseract transcode.** It composes [`crate::fold`], [`crate::squeeze`],
 //! [`crate::deskew`] (whose leaves are byte-parity with leptonica) and
 //! [`crate::rectify`]. Leptonica rotates on
 //! a canvas of the page's own size, so text near an edge can leave it and is
@@ -18,6 +19,7 @@ use crate::deskew::{deskew_general, rotate_am_gray};
 use crate::fold::{detect_fold, flatten_fold, Fold, FoldStep};
 use crate::rectify::{auto_rectify_traced, ShearStep};
 use crate::shadow::lift_shadow;
+use crate::squeeze::{detect_squeeze, widen, Squeeze, SqueezeStep};
 
 /// Samples per box edge in [`Straightened::box_to_source`].
 const EDGE_STEPS: usize = 8;
@@ -46,6 +48,7 @@ pub struct Straightened {
     /// The columns whose shadow was lifted.
     lit: Option<std::ops::Range<usize>>,
     fold: Option<FoldStep>,
+    squeeze: Option<SqueezeStep>,
     rotation: Option<RotationStep>,
     shears: Vec<ShearStep>,
 }
@@ -66,13 +69,21 @@ impl Straightened {
             .lit
             .as_ref()
             .is_some_and(|c| (c.start as f64..c.end as f64).contains(&x));
-        shaded || self.fold().is_some_and(|f| f.bends_at(x))
+        shaded
+            || self.fold().is_some_and(|f| f.bends_at(x))
+            || self.squeeze.as_ref().is_some_and(|s| s.narrows_at(x))
     }
 
     /// The book fold that was taken out, with the side the page is bound on.
     #[must_use]
     pub fn fold(&self) -> Option<Fold> {
         self.fold.map(|s| s.fold)
+    }
+
+    /// The squeeze toward the binding that was taken out.
+    #[must_use]
+    pub fn squeeze(&self) -> Option<Squeeze> {
+        self.squeeze.as_ref().map(|s| s.squeeze)
     }
 
     /// Whether the page was rotated.
@@ -93,7 +104,17 @@ impl Straightened {
     pub fn to_source(&self, x: f64, y: f64) -> (f64, f64) {
         let y = self.shears.iter().rev().fold(y, |y, s| s.to_source_y(x, y));
         let (x, y) = self.unrotate(x, y);
+        let x = self.squeeze.as_ref().map_or(x, |s| s.to_source_x(x));
         (x, self.fold.map_or(y, |s| s.to_source_y(x, y)))
+    }
+
+    /// Whether any step ran, so `grey` holds the page.
+    fn changed(&self) -> bool {
+        self.lit()
+            || self.fold.is_some()
+            || self.squeeze.is_some()
+            || self.deskewed()
+            || self.rectified()
     }
 
     /// Undo the rotation step.
@@ -139,7 +160,7 @@ impl Straightened {
 }
 
 /// Straighten a page: rotation when `deskew`; the fold's shadow and bend
-/// (first) and trapezoid (last) when `rectify`. `None` when nothing changed, so the caller keeps its own buffer.
+/// and squeeze (first) and trapezoid (last) when `rectify`. `None` when nothing changed, so the caller keeps its own buffer.
 #[must_use]
 pub fn straighten(
     grey: &[u8],
@@ -155,6 +176,7 @@ pub fn straighten(
         source: (w, h),
         lit: None,
         fold: None,
+        squeeze: None,
         rotation: None,
         shears: Vec::new(),
     };
@@ -170,13 +192,17 @@ pub fn straighten(
             page.h = oh;
             page.fold = Some(step);
         }
+        let input = if page.changed() { &page.grey } else { grey };
+        let side = page.fold().map(|f| f.side);
+        if let Some(squeeze) = detect_squeeze(input, page.w, page.h, side) {
+            let (out, ow, step) = widen(input, page.w, page.h, squeeze);
+            page.grey = out;
+            page.w = ow;
+            page.squeeze = Some(step);
+        }
     }
     if deskew {
-        let input = if page.lit.is_some() || page.fold.is_some() {
-            &page.grey
-        } else {
-            grey
-        };
+        let input = if page.changed() { &page.grey } else { grey };
         if let Some((out, ow, oh, step)) = rotate_uncropped(input, page.w, page.h) {
             page.grey = out;
             (page.w, page.h) = (ow, oh);
@@ -184,16 +210,14 @@ pub fn straighten(
         }
     }
     if rectify {
-        let changed = page.lit.is_some() || page.fold.is_some() || page.deskewed();
-        let input = if changed { &page.grey } else { grey };
+        let input = if page.changed() { &page.grey } else { grey };
         if let Some((out, oh, shears)) = auto_rectify_traced(input, page.w, page.h) {
             page.grey = out;
             page.h = oh;
             page.shears = shears;
         }
     }
-    let changed = page.lit.is_some() || page.fold.is_some() || page.deskewed() || page.rectified();
-    changed.then_some(page)
+    page.changed().then_some(page)
 }
 
 /// Detect the skew as leptonica does and rotate on a canvas large enough to
@@ -375,6 +399,7 @@ mod tests {
             source: (400, 300),
             lit: None,
             fold: Some(flatten_fold(&blank, Fold::for_test(400, 300, -60.0)).2),
+            squeeze: None,
             rotation: Some(RotationStep {
                 angle: -0.1,
                 pad: (0, 0),
@@ -399,6 +424,7 @@ mod tests {
             source: (400, 300),
             lit: Some(330..400),
             fold: None,
+            squeeze: None,
             rotation: None,
             shears: Vec::new(),
         };

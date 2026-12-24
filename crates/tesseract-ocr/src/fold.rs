@@ -17,7 +17,7 @@
 //! [`crate::rectify`] fits. The bend also says which side the binding is on:
 //! [`Fold::side`] is evidence, not only something to flatten.
 //!
-//! Not corrected: the text's horizontal narrowing near the binding.
+//! The text's horizontal narrowing near the binding is [`crate::squeeze`]'s part.
 
 use crate::xy_cut::binarize_page_escalating;
 

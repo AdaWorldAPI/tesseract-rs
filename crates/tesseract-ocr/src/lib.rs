@@ -39,6 +39,8 @@ pub mod renderer;
 pub mod seedfill;
 mod segment;
 pub mod shadow;
+/// Letters narrowed toward a book's binding, measured by the page itself.
+pub mod squeeze;
 pub mod stats;
 pub mod straighten;
 pub mod structured;

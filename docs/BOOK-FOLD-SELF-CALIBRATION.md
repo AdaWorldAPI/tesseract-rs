@@ -1,7 +1,8 @@
 # The page as its own ruler: undoing a book fold's squeeze from the letters
 
-Status: probe results of 2026-12-24. Nothing here is built yet. All pages with a
-fold are **synthetic**; no photo of a real book has been measured.
+Status: probe results of 2026-12-24. Step 1 of section 7 is built:
+`tesseract_ocr::squeeze`, run by `straighten`. Numbers in sections 2 to 6 are the
+probe's, a script; section 8 has the built code's.
 
 **Question:** can a printed page serve as its own calibration target, so that a
 fold's squeeze is recovered as a small logarithmic carrier and used by OCR
@@ -126,3 +127,30 @@ so neither may be called the law of real books. Elastica and splines were not ru
 
 Rejected: a new carrier type, a font classifier, choosing the correction by the
 recognizer's own confidence (it is highest where it is wrong).
+
+## 8. As built
+
+The 36 pages of section 2, straightened and read by the built code, mean character
+error 2.1 % (before: 4.9 %; probe: 2.5 %):
+
+| | 55 degrees | 70 | 78 |
+|---|---|---|---|
+| 12 px | 0.9 | 3.2 | 8.2 |
+| 16 px | 0.1 | 0.8 | 3.8 |
+| 24 px | 0.1 | 0.3 | 1.6 |
+
+Five other typefaces, ten folded pages: 4.4 % to 1.0 %. Their ten flat pages, all
+committed corpus pages, a 300 dpi report and a 2745x4445 book page: no squeeze
+found, nothing changed.
+
+**Two real book scans** (leptonica's dewarping samples, German print of about 1530,
+bound left, not committed): both found, bound side right, lines straight and
+letters even across the page. Words read: 103 to 117 and 69 to 141; the typeface
+is not one the model knows, so there is no error rate. The second page's line ends
+now carry junk: the dark paper edge is taken for ink. That is the threshold's
+fault, not the geometry's, and open.
+
+A page of a cookbook photographed at 3264x2448 is widened by 1.7 %; no ground
+truth.
+
+Time: straightening a folded 1000x1300 page takes 0.5 to 0.7 s in all.
