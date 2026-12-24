@@ -390,6 +390,9 @@ pub fn get_regions_binary(binary: &[u8], w: usize, h: usize) -> Option<Regions> 
 pub struct TableDecision {
     /// `nhb` — horizontal black lines (`o100.1 + c1.4` components).
     pub nhb: usize,
+    /// Whether at least two of them are long enough to be printed rules rather
+    /// than letters that touch ([`RULE_MIN_GLYPHS`]).
+    pub printed_hb: bool,
     /// `nvb` — vertical black lines (`o1.100 + c4.1` components).
     pub nvb: usize,
     /// `nvw` — long vertical whitespace corridors (width ≥ 5 after `r1 + o1.100`).
@@ -400,8 +403,8 @@ pub struct TableDecision {
 }
 
 impl TableDecision {
-    /// Whether either of the two RULED conditions carried — `nhb > 1` or
-    /// `nvb > 2`, the exact pair of the four that counts printed black lines.
+    /// Whether either of the two RULED conditions carried — `nhb > 1` (with
+    /// lines that are really rules, `printed_hb`) or `nvb > 2`, the exact pair of the four that counts printed black lines.
     ///
     /// This splits the score by RELIABILITY, which the bare `score >=
     /// TABLE_SCORE_THRESHOLD` test cannot express. The four conditions are not
@@ -431,9 +434,14 @@ impl TableDecision {
     /// leptonica's `pixDecideIfTable`.
     #[must_use]
     pub fn has_ruled_evidence(&self) -> bool {
-        self.nhb > 1 || self.nvb > 2
+        self.printed_hb || self.nvb > 2
     }
 }
+
+/// How many glyph heights long a printed rule is at least. The 100 px of
+/// `o100.1` are absolute: on a large or blurred scan a word whose letters touch
+/// is that long too (measured: up to 9 glyph heights).
+const RULE_MIN_GLYPHS: usize = 15;
 
 /// The table-classification threshold — leptonica requires 2 of the 4
 /// conditions (`pageseg.c`, `pixDecideIfTable`).
@@ -444,6 +452,8 @@ pub const TABLE_SCORE_THRESHOLD: i32 = 2;
 struct BorderAnalysis {
     /// `nhb` — horizontal black lines (`o100.1 + c1.4` components).
     nhb: usize,
+    /// Width of the second longest of them, 0 with fewer than two.
+    second_hb: usize,
     /// `nvb` — vertical black lines (`o1.100 + c4.1` components).
     nvb: usize,
     /// The region with both rule families subtracted (`pix1 - (pix3 | pix5)`).
@@ -475,7 +485,13 @@ fn border_analysis(binary: &[u8], w: usize, h: usize) -> Option<BorderAnalysis> 
     // Horizontal + vertical black lines (dims preserved — no reduce/expand op).
     let (pix2, _, _) = morph_sequence(binary, w, h, "o100.1 + c1.4")?;
     let (pix4, _, _) = morph_sequence(binary, w, h, "o1.100 + c4.1")?;
-    let nhb = conn_comp_bb(&pix2, w, h, 8).len();
+    let mut hb: Vec<usize> = conn_comp_bb(&pix2, w, h, 8)
+        .iter()
+        .map(|c| c.w as usize)
+        .collect();
+    let nhb = hb.len();
+    hb.sort_unstable_by(|a, b| b.cmp(a));
+    let second_hb = hb.get(1).copied().unwrap_or(0);
     let nvb = conn_comp_bb(&pix4, w, h, 8).len();
 
     // Seedfill each line mask back through the region, OR, and subtract to
@@ -483,7 +499,12 @@ fn border_analysis(binary: &[u8], w: usize, h: usize) -> Option<BorderAnalysis> 
     let pix3 = seedfill_binary(&pix2, w, h, binary, w, h, 8)?;
     let pix5 = seedfill_binary(&pix4, w, h, binary, w, h, 8)?;
     let delined = subtract(binary, &or(&pix3, &pix5));
-    Some(BorderAnalysis { nhb, nvb, delined })
+    Some(BorderAnalysis {
+        nhb,
+        second_hb,
+        nvb,
+        delined,
+    })
 }
 
 /// Remove printed borders (table borders, form underlines, heading rules) from
@@ -663,12 +684,19 @@ pub fn decide_if_table(binary: &[u8], w: usize, h: usize) -> TableDecision {
     assert_eq!(binary.len(), w * h, "binary buffer length must be w * h");
     let empty = TableDecision {
         nhb: 0,
+        printed_hb: false,
         nvb: 0,
         nvw: 0,
         score: 0,
     };
 
-    let Some(BorderAnalysis { nhb, nvb, delined }) = border_analysis(binary, w, h) else {
+    let Some(BorderAnalysis {
+        nhb,
+        second_hb,
+        nvb,
+        delined,
+    }) = border_analysis(binary, w, h)
+    else {
         return empty;
     };
 
@@ -709,8 +737,11 @@ pub fn decide_if_table(binary: &[u8], w: usize, h: usize) -> TableDecision {
     if nvw > 6 {
         score += 1;
     }
+    let printed_hb = second_hb > 0
+        && second_hb >= RULE_MIN_GLYPHS * crate::xy_cut::text_height(binary, w, h, 5).unwrap_or(0);
     TableDecision {
         nhb,
+        printed_hb,
         nvb,
         nvw,
         score,
@@ -1432,5 +1463,39 @@ mod tests {
         assert!(generate_halftone_mask(&buf, 99, 200).is_none());
         let buf = vec![255u8; 200 * 99];
         assert!(generate_halftone_mask(&buf, 200, 99).is_none());
+    }
+}
+
+#[cfg(test)]
+mod printed_rule_tests {
+    use super::*;
+
+    /// Rows of 20 px letters with `runs` horizontal lines `len` px long.
+    fn page(len: usize, runs: usize) -> TableDecision {
+        let (w, h) = (900, 600);
+        let mut p = vec![255u8; w * h];
+        for i in 0..200 {
+            let (x0, y0) = (10 + i % 40 * 22, 10 + i / 40 * 60);
+            for y in y0..y0 + 20 {
+                p[y * w + x0..y * w + x0 + 4].fill(0);
+            }
+        }
+        for r in 0..runs {
+            for y in 400 + r * 40..402 + r * 40 {
+                p[y * w + 10..y * w + 10 + len].fill(0);
+            }
+        }
+        decide_if_table(&p, w, h)
+    }
+
+    /// On a large scan a word whose letters touch is over 100 px long. It counts
+    /// for leptonica's score, but it is no printed rule.
+    /// Disable: `RULE_MIN_GLYPHS` = 0.
+    #[test]
+    fn touching_letters_are_no_printed_rules() {
+        let (words, rules) = (page(170, 4), page(800, 4));
+        assert_eq!((words.nhb, rules.nhb), (4, 4));
+        assert!(!words.printed_hb && !words.has_ruled_evidence());
+        assert!(rules.printed_hb && rules.has_ruled_evidence());
     }
 }

@@ -212,6 +212,63 @@ pub struct LstmRecognizer {
     pub recoder: UnicharCompress,
 }
 
+/// Where one text line ends and its neighbours begin, in the block's units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NeighbourLines {
+    /// This row's baseline and x-height line.
+    baseline: f32,
+    waist: f32,
+    /// The x-height line of the row below.
+    floor: f32,
+    /// The baseline of the row above.
+    ceiling: f32,
+}
+
+impl NeighbourLines {
+    /// Whether a blob `(left, bottom, right, top)` is letters of this line, also
+    /// when they touch the next one's. It lies across the middle of the line, is
+    /// wide, unlike a drop cap or a table's vertical rule, and at most three
+    /// lines high, unlike a table's frame.
+    fn shares(&self, (left, bottom, right, top): (i32, i32, i32, i32)) -> bool {
+        let (x_height, height) = (self.waist - self.baseline, top - bottom);
+        right - left > 2 * height
+            && height as f32 <= 5.0 * x_height
+            && bottom as f32 <= self.baseline + x_height / 4.0
+            && top as f32 >= self.waist - x_height / 4.0
+    }
+}
+
+/// The lines above and below `row`. Rows closer than 0.6 of the usual line
+/// distance are parts of the same line, not neighbours.
+fn neighbour_lines(
+    rows: &[crate::textline::ToRow],
+    row: &crate::textline::ToRow,
+) -> NeighbourLines {
+    let mut lines: Vec<f32> = rows
+        .iter()
+        .map(crate::textline::ToRow::parallel_c)
+        .collect();
+    lines.sort_by(f32::total_cmp);
+    let mut steps: Vec<f32> = lines.windows(2).map(|p| p[1] - p[0]).collect();
+    steps.sort_by(f32::total_cmp);
+    let pitch = steps.get(steps.len() / 2).copied().unwrap_or(0.0);
+    let x_height = row.xheight.min(pitch / 2.0);
+    let y = row.parallel_c();
+    let near = 0.6 * pitch;
+    let below = lines.iter().rev().find(|&&o| y - o > near.max(1.0));
+    let above = lines.iter().find(|&&o| o - y > near.max(1.0));
+    // Slanted rows: the distances hold, the heights are at the row's own middle.
+    let mid = row.blobs.iter().map(|b| b.0).min().unwrap_or(0)
+        + row.blobs.iter().map(|b| b.2).max().unwrap_or(0);
+    let rise = row.line_m() * mid as f32 / 2.0;
+    NeighbourLines {
+        baseline: y + rise,
+        waist: y + x_height + rise,
+        floor: below.map_or(f32::MIN, |o| o + x_height + rise),
+        ceiling: above.map_or(f32::MAX, |o| o + rise),
+    }
+}
+
 /// Half the average CENTRE-TO-CENTRE distance between a row's blobs — the
 /// yardstick that decides whether a blob `filter_blobs` rejected as noise is
 /// nonetheless plainly part of this line (see the call site in
@@ -802,6 +859,7 @@ impl LstmRecognizer {
         // wave 3's `compute_block_xheight`. The recognizer input is then the
         // proven prescale+FromPix path, exactly as `RecognizeLine` does.
         const K_IMAGE_PADDING: i32 = 4;
+        let unit = block.unit.max(1) as f32;
         // Shape-qualified drop caps, computed ONCE against the page's own blob
         // population (never per row — the population is a page property).
         let caps = crate::dropcap::detect_drop_caps(&block.large, &block.blobs);
@@ -821,6 +879,19 @@ impl LstmRecognizer {
                 bottom = bottom.min(b as f32);
                 top = top.max(t as f32);
             }
+            // On a blurred page the ink of two lines touches. Such a blob belongs
+            // to one row, or to none when it is too large, but both lines run
+            // through it, and neither may reach into the other.
+            let lines = neighbour_lines(&block.rows, row);
+            let row_ink = block.rows.iter().flat_map(|o| &o.blobs);
+            for &(l, b, r, t) in row_ink.chain(&block.large) {
+                if lines.shares((l, b, r, t)) {
+                    left = left.min(l);
+                    right = right.max(r);
+                }
+            }
+            bottom = bottom.max(lines.floor);
+            top = top.min(lines.ceiling);
 
             // ── "must-consider" noise re-admission ────────────────────────
             // `filter_blobs` rejects any component shorter than
@@ -910,13 +981,17 @@ impl LstmRecognizer {
             if baseline + row.xheight + row.ascrise > top {
                 top = baseline + row.xheight + row.ascrise;
             }
+            bottom = bottom.max(lines.floor);
+            top = top.min(lines.ceiling);
             // GetRectImage: pad 4 all sides, clip to the image (x AND y),
-            // then flip y-up → raster rows for the crop.
-            let img_left = (left - K_IMAGE_PADDING).max(0) as usize;
-            let img_right = ((right + K_IMAGE_PADDING) as usize).min(w);
-            let img_top = ((h as f32 - (top + K_IMAGE_PADDING as f32)).floor()).max(0.0) as usize;
-            let img_bottom =
-                ((h as f32 - (bottom - K_IMAGE_PADDING as f32)).ceil()).min(h as f32) as usize;
+            // then flip y-up → raster rows for the crop. The pad is in the
+            // block's units too: 4 px would reach into the next small line.
+            let px = |v: f32| v / unit;
+            let pad = K_IMAGE_PADDING as f32;
+            let img_left = px((left as f32 - pad).max(0.0)).floor() as usize;
+            let img_right = (px(right as f32 + pad).ceil() as usize).min(w);
+            let img_top = ((h as f32 - px(top + pad)).floor()).max(0.0) as usize;
+            let img_bottom = ((h as f32 - px(bottom - pad)).ceil()).min(h as f32) as usize;
             if img_bottom <= img_top || img_right <= img_left {
                 continue;
             }
@@ -945,10 +1020,10 @@ impl LstmRecognizer {
                 band_h,
                 line_box,
                 metrics: crate::renderer::LineMetrics {
-                    xheight: row.xheight,
-                    ascrise: row.ascrise,
-                    descdrop: row.descdrop,
-                    baseline,
+                    xheight: px(row.xheight),
+                    ascrise: px(row.ascrise),
+                    descdrop: px(row.descdrop),
+                    baseline: px(baseline),
                 },
             });
         }
@@ -2854,5 +2929,38 @@ mod noise_readmit_tests {
     fn a_row_with_too_few_blobs_yields_no_reach() {
         assert!(noise_readmit_reach(&[]).is_none());
         assert!(noise_readmit_reach(&[(10, 20)]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod neighbour_line_tests {
+    use super::*;
+    use crate::textline::ToRow;
+
+    /// Three lines 18 px apart with an x-height of 10: a line ends where its
+    /// neighbours begin, and a blob of two touching lines counts for both.
+    /// Disable: `shares` returns false or drops a condition, or `floor`/`ceiling` are unbounded.
+    #[test]
+    fn touching_lines_share_their_blob_but_not_their_height() {
+        let rows: Vec<ToRow> = [36.0, 18.0, 0.0]
+            .iter()
+            .map(|&y| {
+                let mut row = ToRow::default();
+                row.blobs = vec![(0, y as i32, 20, y as i32 + 10)];
+                row.xheight = 10.0;
+                row.set_parallel_line(0.0, y, 0.0);
+                row
+            })
+            .collect();
+        let [top, middle, bottom] = [0, 1, 2].map(|i| neighbour_lines(&rows, &rows[i]));
+        assert_eq!((middle.floor, middle.ceiling), (9.0, 36.0));
+        assert_eq!((top.ceiling, bottom.floor), (f32::MAX, f32::MIN));
+        // Ink over the two upper lines.
+        let two = (0, 18, 200, 46);
+        assert!(top.shares(two) && middle.shares(two) && !bottom.shares(two));
+        // A descender of the top line, a vertical rule, a table's frame.
+        for other in [(0, 30, 200, 46), (0, 0, 3, 46), (0, -400, 900, 100)] {
+            assert!(!middle.shares(other), "{other:?}");
+        }
     }
 }

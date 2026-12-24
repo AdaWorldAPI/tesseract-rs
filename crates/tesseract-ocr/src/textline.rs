@@ -1091,11 +1091,14 @@ impl ToRow {
 /// categories collapse to a single flat pool here.
 #[derive(Debug, Clone, Default)]
 pub struct ToBlockCtx {
+    /// Units per page pixel in every coordinate here (0 counts as 1).
+    pub unit: i32,
     /// The unassigned blob pool (stands in for `blobs`/`underlines`/
     /// `noise_blobs`/`small_blobs`/`large_blobs` combined -- see module
     /// doc).
     pub blobs: Vec<(i32, i32, i32, i32)>,
-    /// Blobs `filter_blobs` rejected as noise (`TO_BLOCK::noise_blobs`),
+    /// Blobs `filter_blobs` rejected as noise or as small and solid
+    /// (`TO_BLOCK::noise_blobs`, `small_blobs`),
     /// `(left, bottom, right, top)` in y-up page space. RETAINED rather than
     /// dropped so a row crop can re-admit the ones that are plainly part of a
     /// line — see `LstmRecognizer::makerow_row_crops`'s half-average-distance

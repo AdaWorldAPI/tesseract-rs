@@ -55,7 +55,9 @@
 use crate::binarize::{sauvola_binarize, singh_binarize, wolf_binarize, LocalBinarization};
 use crate::blob_filter::filter_blobs;
 use crate::conncomp::conn_comp_areas;
-use crate::textline::{compute_block_xheight, make_initial_textrows, make_rows, ToBlockCtx};
+use crate::textline::{
+    compute_block_xheight, fit_parallel_lms, make_initial_textrows, make_rows, ToBlockCtx, ToRow,
+};
 use crate::threshold::{otsu_threshold_gray, threshold_rect_to_binary};
 use crate::xy_cut::BinarizeMode;
 
@@ -122,12 +124,21 @@ fn local_adaptive_for_segmentation(
 }
 
 /// Binarize (mode-selectable, see [`binarize_page_for_segmentation`]) +
+/// How many units a pixel counts for in the line finder: 1 from a median glyph
+/// height of 8 px on, otherwise enough to make the glyphs 16 units high.
+fn measure_unit(text_height: Option<usize>) -> i32 {
+    match text_height {
+        Some(t @ 1..=7) => 16_usize.div_ceil(t) as i32,
+        _ => 1,
+    }
+}
+
 /// 8-connected components + the noise/size partition — shared by both
 /// [`segment_rows_with_mode`] and [`segment_rows_independent_with_mode`].
 /// Returns a `ToBlockCtx` seeded with the surviving blob pool and
 /// `filter_blobs`' line-size estimate, ready for either `make_rows` or
 /// `make_initial_textrows`.
-fn seed_block(grey: &[u8], w: usize, h: usize, mode: BinarizeMode) -> ToBlockCtx {
+fn seed_block(grey: &[u8], w: usize, h: usize, mode: BinarizeMode, small_text: bool) -> ToBlockCtx {
     // P2: binarize the whole page under the selected mode (foreground = 0
     // per the crate's grey-image convention).
     let binary = binarize_page_for_segmentation(grey, w, h, mode);
@@ -140,14 +151,34 @@ fn seed_block(grey: &[u8], w: usize, h: usize, mode: BinarizeMode) -> ToBlockCtx
         c.bb.y = h as i32 - (c.bb.y + c.bb.h);
     }
 
+    // The line finder's sizes are absolute: under 7 px is noise, an x-height is
+    // at least 10. On small text that drops the letters and makes a line three
+    // lines high, so it measures the boxes `unit` times larger. The page's
+    // pixels stay as they are.
+    let unit = if small_text {
+        measure_unit(crate::xy_cut::text_height(&binary, w, h, 5))
+    } else {
+        1
+    };
+    for c in &mut components {
+        c.bb.x *= unit;
+        c.bb.y *= unit;
+        c.bb.w *= unit;
+        c.bb.h *= unit;
+        c.pixel_count *= unit * unit;
+    }
+
     // 3F₂ leaf 2: noise partition + the line-size seed.
     let filtered = filter_blobs(&components);
 
     ToBlockCtx {
+        unit,
         blobs: filtered.blobs,
         // Retained, NOT dropped — see ToBlockCtx::noise. `make_rows` still
         // only ever sees `blobs`, so segmentation itself is unchanged.
-        noise: filtered.noise,
+        // On a large scan a full stop is over the noise size and lands in
+        // `small`; it needs the same second look.
+        noise: [filtered.noise, filtered.small].concat(),
         // Likewise retained — this is the one line where `.large` used to die.
         large: filtered.large,
         block_left: 0,
@@ -171,11 +202,33 @@ pub(crate) fn segment_rows_with_mode(
     h: usize,
     mode: BinarizeMode,
 ) -> ToBlockCtx {
-    let mut blocks = [seed_block(grey, w, h, mode)];
+    let mut blocks = [seed_block(grey, w, h, mode, true)];
     let page_m = make_rows(&mut blocks);
     let [mut block] = blocks;
+    // `make_rows` can open a row in its last pass, after the fit. Its baseline
+    // is still 0, and its line would reach down to the bottom of the page.
+    for row in &mut block.rows {
+        if !baseline_in_ink(row) {
+            fit_parallel_lms(page_m, row);
+        }
+    }
     compute_block_xheight(&mut block, page_m, 0.0);
     block
+}
+
+/// Whether the row's baseline runs through or next to its own ink.
+fn baseline_in_ink(row: &ToRow) -> bool {
+    let (Some(l), Some(b), Some(r), Some(t)) = (
+        row.blobs.iter().map(|q| q.0).min(),
+        row.blobs.iter().map(|q| q.1).min(),
+        row.blobs.iter().map(|q| q.2).max(),
+        row.blobs.iter().map(|q| q.3).max(),
+    ) else {
+        return true;
+    };
+    let y = row.line_m() * (l + r) as f32 / 2.0 + row.parallel_c();
+    let slack = (t - b) as f32;
+    (b as f32 - slack..=t as f32).contains(&y)
 }
 
 /// Stops at `make_initial_textrows` — each row keeps its OWN independent LMS
@@ -206,7 +259,7 @@ pub(crate) fn segment_rows_independent_with_mode(
     h: usize,
     mode: BinarizeMode,
 ) -> ToBlockCtx {
-    let mut block = seed_block(grey, w, h, mode);
+    let mut block = seed_block(grey, w, h, mode, false);
     make_initial_textrows(&mut block);
     block
 }
@@ -329,5 +382,23 @@ mod tests {
         assert_eq!(plain.block_left, with_mode.block_left);
         assert_eq!(plain.baseline_offset, with_mode.baseline_offset);
         assert_eq!(plain.key_row, with_mode.key_row);
+    }
+}
+
+#[cfg(test)]
+mod late_row_tests {
+    use super::*;
+
+    /// A row opened after the fit has baseline 0, far below its ink; a fitted
+    /// one runs through it, also next to its own descenders.
+    /// Disable: `baseline_in_ink` returns true.
+    #[test]
+    fn an_unfitted_row_is_told_by_its_baseline() {
+        let mut row = ToRow::default();
+        row.blobs = vec![(10, 96, 30, 110), (34, 92, 60, 106)];
+        assert!(!baseline_in_ink(&row));
+        fit_parallel_lms(0.0, &mut row);
+        assert!(baseline_in_ink(&row));
+        assert!((92.0..=96.0).contains(&row.parallel_c()));
     }
 }

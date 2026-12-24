@@ -5136,3 +5136,42 @@ frequencies from the readable text. `tesseract_paperless::word_truth` does that.
   document. Admission to the archive is `PAPERLESS_OIDC_ROLES` (`auth.rs`).
 - The contract and kernel crates come from git here, not by path: `ogar-rbac` takes
   them from git, and the types must be the same ones.
+
+## ★ The layout follows the text size, so large scans and small print read (2026-12-24)
+
+Reported on a 15-block resolution test sheet (bitfactory.io, `testset_resolution`):
+paperless read it as garbage. The demo did too, and so did every version since July.
+The faults were in the layout, all of them absolute pixel sizes; the network read the
+right strips well. **The page is never resized for this.**
+
+- **Regions:** a region was anything over 24 px. On a 300 dpi scan that is one line,
+  which was split off and cut at its word or letter gaps. `XyCutParams::for_text`
+  raises it to 2.2 glyph heights; a cut across the page needs a blank strip of three
+  quarters of one.
+- **Columns:** the gutter fallback measures the inked span, not the page, needs two
+  gutters, and even columns.
+- **Small print:** glyphs under 8 px are measured in larger units by the line finder
+  (`ToBlockCtx::unit`), whose sizes are absolute (noise < 7 px, x-height >= 10).
+  Paper grain is told from print by its share of specks (46 % and up against 13 %).
+- **Rows:** a row `make_rows` opens after the fit had baseline 0 and reached down to
+  the page's bottom. Where blurred lines touch, a row takes the whole width of the
+  shared blob but stays between its neighbours (`NeighbourLines`).
+- **Stops and hyphens:** on a large scan they are "small", not "noise", and were
+  dropped. A real 2745x4445 page got all its line-end hyphens and stops back.
+- **Tables:** touching letters over 100 px long were printed rules. A rule is now at
+  least 15 glyph heights (`TableDecision::printed_hb`); leptonica's score is unchanged.
+
+Character errors on the unresized original, English: 28 % to 10 % over all 15 blocks;
+blocks 1-12 are at 1-3 %, block 13 at 6 %, block 14 at 39 % (a person: about 63 %).
+The shrunken 1024x278 copy: 61 % to 14 %.
+
+Measured and left out: Lanczos for the scaling of each line to the network's height
+changed nothing (block 12: 6.2 % to 6.5 %). Lanczos on the whole page did help the
+small copy before these fixes, because lines were found better.
+
+Open:
+
+- `straighten` resamples up to three times, partly nearest neighbour, and takes 20 s
+  and more on a 9-megapixel page. Lines should be cut from the original once.
+- The memory (`recall`) only questions words in a book's fold.
+- A textured cover or a page lying on its side is still read as nonsense.
