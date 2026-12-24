@@ -31,11 +31,20 @@ struct Levels {
     tile: usize,
 }
 
+/// A page with its fold shadow lifted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lifted {
+    /// The page, same size.
+    pub grey: Vec<u8>,
+    /// The columns that lay in shadow.
+    pub columns: std::ops::Range<usize>,
+}
+
 /// Lift the shadow along the bound edge. `None` when there is none, when it is
 /// too wide, or when both edges are dark (a vignette): the page is then left
 /// exactly as it is.
 #[must_use]
-pub fn lift_shadow(grey: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+pub fn lift_shadow(grey: &[u8], w: usize, h: usize) -> Option<Lifted> {
     if w < TILES * 4 || h < TILES {
         return None;
     }
@@ -97,7 +106,12 @@ pub fn lift_shadow(grey: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
             out[y * w + x] = (v + (lifted - v) * share).round().clamp(0.0, 255.0) as u8;
         }
     }
-    Some(out)
+    let columns = if left > 0 {
+        0..(left * levels.tile).min(w)
+    } else {
+        (levels.cols - right) * levels.tile..w
+    };
+    Some(Lifted { grey: out, columns })
 }
 
 /// The two tiles around pixel `p` and the way between their centres. Past the
@@ -216,7 +230,14 @@ mod tests {
     #[test]
     fn a_fold_shadow_is_lifted_and_the_lit_part_is_untouched() {
         let shaded = page(|u| 1.0 - 0.5 * ((u - 0.8) / 0.2).max(0.0));
-        let lifted = lift_shadow(&shaded, W, H).expect("a shadow");
+        let Lifted {
+            grey: lifted,
+            columns,
+        } = lift_shadow(&shaded, W, H).expect("a shadow");
+        assert!(
+            columns.end == W && (380..460).contains(&columns.start),
+            "{columns:?}"
+        );
         let (before, after) = (contrast(&shaded, 465..485), contrast(&lifted, 465..485));
         assert!(after > 1.4 * before, "contrast {before} -> {after}");
         let lit = |p: &[u8]| {

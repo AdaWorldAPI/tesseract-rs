@@ -83,6 +83,12 @@ pub mod correction;
 /// Words the fold left half legible, recalled from the rest of the text.
 pub mod recall;
 
+/// Whether English case and direction marking rules a recalled word out.
+pub mod case_frame;
+
+/// How well a word's part of speech fits its place, as this text uses them.
+pub mod word_class;
+
 /// Every OCR capability this crate's [`OcrExecutor::execute`] handles, in the
 /// same order as [`ogar_vocab::ocr_actions::OCR_ACTION_NAMES`] — this
 /// crate's half of the exhaustiveness fuse (see the module docs).
@@ -149,6 +155,8 @@ pub use tesseract_ocr::{decode_image, ImageDecodeError};
 /// [`tesseract_ocr::BinarizeMode`] for the full algorithm documentation.
 pub use tesseract_ocr::BinarizeMode;
 
+/// The lines and words a [`DocPage`] is made of.
+pub use tesseract_ocr::structured::{DocLine, DocWord};
 /// The typed page a [`crate::sentences`]/[`crate::reasoning`] caller builds
 /// from [`OcrRequest::RecognizePageWords`]'s `LineWords` output — re-exported
 /// so a consumer reaches [`DocPage::from_line_words`] through this executor
@@ -717,6 +725,39 @@ impl OcrExecutor {
     #[must_use]
     pub fn charset(&self) -> &tesseract_core::CharSet {
         &self.recognizer.charset
+    }
+
+    /// Whether the model's own dictionary (its word DAWG, far larger than a
+    /// list of common words) holds `word`, as written or lowercased. `false`
+    /// without a dictionary.
+    #[must_use]
+    pub fn knows_word(&self, word: &str) -> bool {
+        self.in_dictionary(word) || self.in_dictionary(&word.to_lowercase())
+    }
+
+    fn in_dictionary(&self, word: &str) -> bool {
+        use lance_graph_contract::dawg::PermuterType;
+        let Some(dict) = &self.dict else {
+            return false;
+        };
+        let charset = self.charset();
+        let ids: Option<Vec<u32>> = word
+            .chars()
+            .map(|c| charset.unichar_to_id(c.encode_utf8(&mut [0; 4])))
+            .collect();
+        let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
+            return false;
+        };
+        let mut at = dict.default_dawgs(false);
+        let mut found = (PermuterType::NoPerm, false);
+        for (i, &id) in ids.iter().enumerate() {
+            let last = i + 1 == ids.len();
+            let (next, kind, ends) =
+                dict.def_letter_is_okay(&at, charset, id, last, PermuterType::NoPerm);
+            at = next;
+            found = (kind, ends);
+        }
+        found == (PermuterType::SystemDawgPerm, true)
     }
 
     /// Execute one [`OcrRequest`], dispatching to the matching proven

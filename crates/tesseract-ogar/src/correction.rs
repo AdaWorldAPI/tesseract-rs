@@ -277,7 +277,7 @@ pub struct Correction {
 /// Characters, not bytes: the German words this is most useful for carry
 /// multi-byte `ä ö ü ß`, and a byte-wise distance would count one substituted
 /// umlaut as two edits and blow the budget on a correct answer.
-fn levenshtein_within(a: &[char], b: &[char], budget: usize) -> Option<usize> {
+pub(crate) fn levenshtein_within(a: &[char], b: &[char], budget: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > budget {
         return None;
     }

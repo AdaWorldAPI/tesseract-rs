@@ -29,7 +29,9 @@ use std::collections::HashMap;
 
 use tesseract_ocr::structured::{DocPage, DocWord};
 
-use crate::correction::{match_case, split_core, Lexicon};
+use crate::case_frame::{objection, Objection};
+use crate::correction::{levenshtein_within, match_case, split_core, Lexicon};
+use crate::word_class::{TextClasses, WordClasses, BOUNDARY};
 
 /// Confidence from which a word is learned.
 const LEARN_CONF: f32 = 97.0;
@@ -48,6 +50,8 @@ const LEAD: f64 = 0.4;
 pub struct TextMemory {
     words: HashMap<String, u32>,
     pairs: HashMap<(String, String), u32>,
+    /// The readable stretches in order, with [`BOUNDARY`] between phrases.
+    runs: Vec<Vec<String>>,
     total: u32,
 }
 
@@ -61,13 +65,45 @@ impl TextMemory {
     /// Learn from a page, skipping the words `doubtful` marks (the fold zone)
     /// and every word not read with confidence.
     pub fn learn(&mut self, page: &DocPage, doubtful: impl Fn(&DocWord) -> bool) {
+        let words = page.lines.iter().flat_map(|l| &l.words);
+        self.learn_tokens(words.map(|w| {
+            if w.conf >= LEARN_CONF && !doubtful(w) {
+                &w.text
+            } else {
+                ""
+            }
+        }));
+    }
+
+    /// Learn from text that was not recognized but is given, such as a PDF
+    /// page's own text.
+    pub fn learn_text(&mut self, text: &str) {
+        self.learn_tokens(text.split_whitespace());
+    }
+
+    /// The parts of speech as this text uses them.
+    #[must_use]
+    pub fn classes<'a>(&self, english: &'a WordClasses) -> TextClasses<'a> {
+        english.adapt(&self.runs)
+    }
+
+    /// Learn tokens in their order; an empty one breaks the order.
+    fn learn_tokens<'t>(&mut self, tokens: impl Iterator<Item = &'t str>) {
         let mut last: Option<String> = None;
-        for word in page.lines.iter().flat_map(|l| &l.words) {
-            let core = key(&word.text);
-            let known = !core.is_empty() && word.conf >= LEARN_CONF && !doubtful(word);
-            if !known {
+        let mut run = vec![BOUNDARY.to_string()];
+        for token in tokens {
+            let core = key(token);
+            if core.is_empty() {
                 last = None;
+                self.runs.push(std::mem::take(&mut run));
                 continue;
+            }
+            if starts_phrase(token) && run.last().is_some_and(|w| w != BOUNDARY) {
+                run.push(BOUNDARY.to_string());
+            }
+            run.push(core.clone());
+            if ends_phrase(token) {
+                run.push(BOUNDARY.to_string());
             }
             *self.words.entry(core.clone()).or_default() += 1;
             self.total += 1;
@@ -76,6 +112,9 @@ impl TextMemory {
             }
             last = Some(core);
         }
+        self.runs.push(run);
+        // A single token says nothing about order.
+        self.runs.retain(|r| r.len() > 1);
     }
 
     /// How often the text used `word`.
@@ -109,6 +148,39 @@ pub struct Recalled {
     pub seen_in_text: u32,
     /// How far it leads the next best explanation. Larger is surer.
     pub lead: f64,
+    /// How often the readable text puts this word next to these neighbours
+    /// (before and after counted separately).
+    pub sightings: u32,
+    /// How often it puts any word there that this ink could be. The share
+    /// `sightings / lookalikes` is how one-sided the text's own evidence is.
+    pub lookalikes: u32,
+    /// The words it stands between: lowercase, empty when illegible, and
+    /// [`BOUNDARY`] where a mark or the text's end stands instead.
+    pub before: String,
+    /// See [`Self::before`].
+    pub after: String,
+    /// Why English grammar rules this word out here, if it does.
+    pub objection: Option<Objection>,
+}
+
+impl Recalled {
+    /// How well the word's part of speech fits its place (see
+    /// [`TextClasses::fit`]).
+    #[must_use]
+    pub fn class_fit(&self, classes: &TextClasses<'_>) -> f64 {
+        classes.fit(&self.before, &key(&self.to), &self.after)
+    }
+
+    /// Whether to believe this about a word a large dictionary (such as
+    /// [`crate::OcrExecutor::knows_word`]) holds. Such a word may well be
+    /// right, but large dictionaries hold misspellings too, so it is only
+    /// questioned when it is one letter away from a word of this very text.
+    #[must_use]
+    pub fn outweighs_a_dictionary(&self) -> bool {
+        let letters = |s: &str| key(s).chars().collect::<Vec<char>>();
+        self.seen_in_text > 0
+            && levenshtein_within(&letters(&self.from), &letters(&self.to), 1).is_some()
+    }
 }
 
 /// The comparable form of a token: its letters, lowercased.
@@ -166,20 +238,59 @@ pub fn recall(
             about: if fit.is_some() { about } else { Vec::new() },
             fit,
         };
-        let Some((to, lead)) = best(seen, read.conf, known, &near, memory, words) else {
+        let left = joined(i.checked_sub(1).map(|j| flat[j].2), Some(read), before);
+        let right = joined(Some(read), flat.get(i + 1).map(|(_, _, d)| *d), after);
+        let Some(Best {
+            word: to,
+            lead,
+            sightings,
+            lookalikes,
+        }) = best(seen, read.conf, known, &near, memory, words)
+        else {
             continue;
         };
+        // Marks no text carries there are misread ink too.
+        let stray =
+            |c: &char| c.is_alphanumeric() || ".,;:!?'\"()-\u{201c}\u{201d}\u{2019}".contains(*c);
         let (pre, core, post) = split_core(&read.text);
+        let clean = |s: &str| s.chars().filter(stray).collect::<String>();
         out.push(Recalled {
             line,
             word,
             from: read.text.clone(),
-            to: format!("{pre}{}{post}", match_case(core, &to)),
+            to: format!("{}{}{}", clean(pre), match_case(core, &to), clean(post)),
             seen_in_text: memory.count(&to),
             lead,
+            sightings,
+            lookalikes,
+            objection: objection(&left, &to, &right),
+            before: left,
+            after: right,
         });
     }
     out
+}
+
+/// The word `neighbour` between `left` and `right`, or [`BOUNDARY`] when a mark
+/// between the two (or the text's end) separates them: grammar does not reach
+/// across a comma or a full stop.
+fn joined(left: Option<&DocWord>, right: Option<&DocWord>, neighbour: &str) -> String {
+    let (Some(left), Some(right)) = (left, right) else {
+        return BOUNDARY.to_string();
+    };
+    if ends_phrase(&left.text) || starts_phrase(&right.text) {
+        BOUNDARY.to_string()
+    } else {
+        neighbour.to_string()
+    }
+}
+
+fn ends_phrase(token: &str) -> bool {
+    token.ends_with(|c: char| ".,;:!?\")\u{201d}".contains(c))
+}
+
+fn starts_phrase(token: &str) -> bool {
+    token.starts_with(|c: char| "\"(\u{201c}\u{2018}".contains(c))
 }
 
 struct Neighbours<'a> {
@@ -213,6 +324,14 @@ impl Neighbours<'_> {
     }
 }
 
+/// What [`best`] found: see the fields of the same name on [`Recalled`].
+struct Best {
+    word: String,
+    lead: f64,
+    sightings: u32,
+    lookalikes: u32,
+}
+
 /// The likeliest word behind `seen` and its lead, or `None` when what was read
 /// stands or two words explain it about equally.
 fn best(
@@ -222,7 +341,7 @@ fn best(
     near: &Neighbours<'_>,
     memory: &TextMemory,
     words: &Lexicon,
-) -> Option<(String, f64)> {
+) -> Option<Best> {
     let read: Vec<char> = seen.chars().collect();
     let n = read.len();
     let own_words = memory.words.keys().filter(|w| !words.contains(w));
@@ -233,6 +352,8 @@ fn best(
     );
     let mut first = (f64::NEG_INFINITY, "");
     let mut second = f64::NEG_INFINITY;
+    let here = |w: &str| memory.pair(near.before, w) + memory.pair(w, near.after);
+    let mut lookalikes = 0;
     for word in candidates {
         let chars: Vec<char> = word.chars().collect();
         let d = blur_distance(&read, &chars);
@@ -243,9 +364,11 @@ fn best(
         } else {
             0.34 * longest as f64
         };
-        if d > limit {
+        // ... and the text itself must use so short a word.
+        if d > limit || (longest <= 3 && memory.count(word) == 0) {
             continue;
         }
+        lookalikes += here(word);
         let score = PRIOR * near.prior(word, words.share(word), memory) - LETTER * d;
         if score > first.0 {
             second = first.0;
@@ -263,7 +386,12 @@ fn best(
             -3.0
         };
     let lead = first.0 - second.max(stands);
-    (!first.1.is_empty() && first.1 != seen && lead > LEAD).then(|| (first.1.to_string(), lead))
+    (!first.1.is_empty() && first.1 != seen && lead > LEAD).then(|| Best {
+        word: first.1.to_string(),
+        lead,
+        sightings: here(first.1),
+        lookalikes,
+    })
 }
 
 /// How common `word` is in the list: its own share, or that of the word it is a
@@ -460,7 +588,10 @@ mod tests {
 
     #[test]
     fn the_word_list_helps_where_the_text_is_silent() {
-        assert_eq!(told(&page(&[&[("cats", 99.0), ("amd", 91.0)]])).len(), 1);
+        let got = told(&page(&[&[("the", 99.0), ("bamk\u{2122}", 91.0)]]));
+        assert_eq!(got, [("bamk\u{2122}".to_string(), "bank".to_string())]);
+        // Too short for the list alone.
+        assert_eq!(told(&page(&[&[("cats", 99.0), ("amd", 91.0)]])), []);
     }
 
     /// Every one of these was once "repaired" into a commoner word.
@@ -511,6 +642,49 @@ mod tests {
                 Some(want),
                 "after {before}"
             );
+        }
+    }
+
+    #[test]
+    fn a_dictionary_word_is_questioned_only_one_letter_from_the_text() {
+        let said = |from: &str, to: &str, seen_in_text| Recalled {
+            line: 0,
+            word: 0,
+            from: from.to_string(),
+            to: to.to_string(),
+            seen_in_text,
+            lead: 2.0,
+            sightings: 0,
+            lookalikes: 0,
+            before: String::new(),
+            after: String::new(),
+            objection: None,
+        };
+        assert!(said("litte,", "little,", 5).outweighs_a_dictionary());
+        assert!(!said("licking", "making", 5).outweighs_a_dictionary());
+        assert!(!said("litte", "little", 0).outweighs_a_dictionary());
+    }
+
+    /// Words COCA lacks but the model's dictionary holds; misreadings are not in
+    /// it.
+    #[test]
+    fn the_models_own_dictionary_knows_uncommon_words() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/model");
+        let p = |n: &str| root.join(format!("eng.lstm{n}"));
+        let ex = crate::OcrExecutor::from_data_paths(
+            &p(""),
+            &p("-unicharset"),
+            &p("-recoder"),
+            Some(&p("-word-dawg")),
+            Some(&p("-punc-dawg")),
+            Some(&p("-number-dawg")),
+        )
+        .expect("the committed model loads");
+        for word in ["licking", "Licking", "rabbit", "the"] {
+            assert!(ex.knows_word(word), "{word}");
+        }
+        for word in ["rabiilt", "begam", "abewt", "thimk", "lickin#", ""] {
+            assert!(!ex.knows_word(word), "{word}");
         }
     }
 }

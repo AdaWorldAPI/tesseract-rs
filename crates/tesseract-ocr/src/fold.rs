@@ -70,6 +70,12 @@ impl Fold {
         y + (self.shift + self.spread * v) * self.bend(x)
     }
 
+    /// Whether the paper bends noticeably at source column `x`: at least a tenth
+    /// of the way to the depth at the edge.
+    pub(crate) fn bends_at(&self, x: f64) -> bool {
+        (0.0..=self.w as f64).contains(&x) && self.bend(x) >= 0.1
+    }
+
     /// The largest displacement anywhere on the page.
     #[must_use]
     pub fn depth(&self) -> f64 {

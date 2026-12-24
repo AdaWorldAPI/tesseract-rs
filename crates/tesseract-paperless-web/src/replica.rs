@@ -171,6 +171,9 @@ pub struct DocumentRecord {
     pub low_confidence: bool,
     pub doc_ir_json: String,
     pub spo_json: Option<String>,
+    /// Absent in records written before suggestions existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recalled_json: Option<String>,
     pub has_original: bool,
 }
 
@@ -1181,6 +1184,7 @@ impl Replica {
                 low_confidence: row.low_confidence,
                 doc_ir_json: row.doc_ir_json,
                 spo_json: row.spo_json,
+                recalled_json: row.recalled_json,
                 has_original,
             };
             let body = serde_json::to_vec(&record).map_err(local)?;
@@ -1546,7 +1550,7 @@ async fn restore_with(
             append_line(&retry_restored_path, &hash)?;
         }
         store
-            .put(
+            .put_recalled(
                 &key,
                 record.filename.as_deref(),
                 record.mean_confidence,
@@ -1554,6 +1558,7 @@ async fn restore_with(
                 &ir,
                 record.ingested_at_unix_ms,
                 record.spo_json.as_deref(),
+                record.recalled_json.as_deref(),
             )
             .await
             .map_err(local)?;

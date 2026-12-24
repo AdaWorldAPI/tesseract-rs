@@ -110,3 +110,8 @@ pub mod token;
 /// own docs for the full design and its honestly-stated limits.
 #[cfg(all(feature = "ocr", feature = "token"))]
 pub mod consistency;
+
+/// What a recalled word is worth: its `CausalEdge64` belief, and whether to
+/// accept, suggest or drop it.
+#[cfg(all(feature = "ocr", feature = "auto-match"))]
+pub mod word_truth;

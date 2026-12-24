@@ -229,6 +229,10 @@ jobs:
     - name: Test (paperless, auto-match)
       working-directory: tesseract-rs
       run: cargo test -p tesseract-paperless --features auto-match --verbose
+    # `word_truth` needs both features.
+    - name: Test (paperless, ocr+auto-match word_truth)
+      working-directory: tesseract-rs
+      run: cargo test --release -p tesseract-paperless --features ocr,auto-match --lib word_truth
     - name: Clippy (paperless, auto-match)
       working-directory: tesseract-rs
       run: cargo clippy -p tesseract-paperless --features auto-match --all-targets -- -D warnings
