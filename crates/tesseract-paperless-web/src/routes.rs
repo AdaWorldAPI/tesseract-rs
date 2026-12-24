@@ -6574,6 +6574,21 @@ mod tests {
         assert!(page.contains("Neu gelesen"), "recorded in the history");
     }
 
+    /// If the search index cannot be written, the document keeps its old text.
+    /// Disable: drop the second `put_recalled` in `ingest::store_reading`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_index_write_leaves_the_document_unchanged() {
+        let h = harness().await;
+        let hash = seed_misread(&h).await;
+        std::fs::remove_dir_all(h._dirs.1.path()).expect("take the index away");
+        let uri = format!("/documents/{hash}/read-again");
+        let status = read_again_and_wait(&h, post_form(&uri, "ocr_lang=eng")).await;
+        assert!(matches!(status, TaskStatus::Failed { .. }), "{status:?}");
+        let row = h.state.store.get(&hash).await.expect("get").expect("row");
+        assert!(row.text().expect("text").contains("Stadtwerke"));
+        assert_eq!((row.mean_confidence, row.ingested_at_unix_ms), (90, 7));
+    }
+
     /// Only a caller who sees the document may have it read again, and that is
     /// checked again before the new text is written; without an original there
     /// is nothing to read.

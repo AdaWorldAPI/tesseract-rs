@@ -1200,6 +1200,8 @@ impl Replica {
                 Some(r)
                     if r.ingested_at_unix_ms == record.ingested_at_unix_ms
                         && r.filename == record.filename
+                        && r.mean_confidence == record.mean_confidence
+                        && r.low_confidence == record.low_confidence
                         && r.doc_ir_json == record.doc_ir_json
                         && r.spo_json == record.spo_json
                         && r.recalled_json == record.recalled_json =>
@@ -2104,8 +2106,8 @@ mod tests {
             let (src, a) = (&src, &a);
             async move {
                 let row = src.store.get(a).await.expect("get").expect("row");
-                let mut ir = row.doc_ir().expect("ir");
-                ir.pages[0].regions[0].text = Some(format!("reading {confidence}"));
+                // Only the confidence differs: the least a new reading changes.
+                let ir = row.doc_ir().expect("ir");
                 Replica::record_copy_intent(&src.blobs, a).expect("intent");
                 let key = ContentSha256::from_hex(a).expect("hash");
                 src.store

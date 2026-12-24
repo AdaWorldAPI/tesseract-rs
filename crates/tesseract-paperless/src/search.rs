@@ -508,7 +508,11 @@ impl SearchIndex {
             }
             writer.add_document(d)?;
         }
-        writer.commit()?;
+        if let Err(e) = writer.commit() {
+            // Or the next document's commit would bring this one's changes in.
+            let _ = writer.rollback();
+            return Err(e.into());
+        }
         drop(writer);
         #[cfg(test)]
         self.commits
