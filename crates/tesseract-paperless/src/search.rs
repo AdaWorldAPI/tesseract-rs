@@ -80,6 +80,7 @@
 //! it is not protecting the writer's internal state from concurrent reads.
 
 use std::path::Path;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -342,10 +343,15 @@ pub struct SearchIndex {
     reader: IndexReader,
     /// A batch is committed but the reader could not be reloaded yet; the next
     /// search does it ([`Self::searcher`]).
-    stale: AtomicBool,
+    stale: Mutex<bool>,
     rebuilt: bool,
     #[cfg(test)]
     reload_fails: AtomicBool,
+    /// Held by a test to keep a reload running; the count says one has begun.
+    #[cfg(test)]
+    reload_gate: Mutex<()>,
+    #[cfg(test)]
+    reloads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     commits: std::sync::atomic::AtomicUsize,
 }
@@ -417,10 +423,14 @@ impl SearchIndex {
             fields,
             writer: Mutex::new(Some(writer)),
             reader,
-            stale: AtomicBool::new(false),
+            stale: Mutex::new(false),
             rebuilt,
             #[cfg(test)]
             reload_fails: AtomicBool::new(false),
+            #[cfg(test)]
+            reload_gate: Mutex::new(()),
+            #[cfg(test)]
+            reloads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             commits: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -517,7 +527,7 @@ impl SearchIndex {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The batch is in the index now, so it did not fail, whatever becomes
         // of the reader: an error here would tell the caller to undo it.
-        self.stale.store(true, Ordering::Release);
+        *self.stale() = true;
         if let Err(e) = self.searcher() {
             eprintln!("search index: reload failed, repeated at the next search: {e}");
         }
@@ -530,19 +540,30 @@ impl SearchIndex {
     /// [`SearchError::Tantivy`] when the reader is behind and cannot be
     /// reloaded; an outdated result is never returned instead.
     fn searcher(&self) -> Result<tantivy::Searcher, SearchError> {
-        if self.stale.swap(false, Ordering::AcqRel) {
-            if let Err(e) = self.reload() {
-                self.stale.store(true, Ordering::Release);
-                return Err(e.into());
-            }
+        // Held over the reload, so a search that starts meanwhile waits for it
+        // instead of answering from before the batch.
+        let mut stale = self.stale();
+        if *stale {
+            self.reload()?;
+            *stale = false;
         }
         Ok(self.reader.searcher())
     }
 
+    fn stale(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.stale
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn reload(&self) -> tantivy::Result<()> {
         #[cfg(test)]
-        if self.reload_fails.load(Ordering::Relaxed) {
-            return Err(tantivy::TantivyError::SystemError("test".into()));
+        {
+            self.reloads.fetch_add(1, Ordering::SeqCst);
+            let _gate = self.reload_gate.lock();
+            if self.reload_fails.load(Ordering::Relaxed) {
+                return Err(tantivy::TantivyError::SystemError("test".into()));
+            }
         }
         self.reader.reload()
     }
@@ -1257,8 +1278,8 @@ mod tests {
     /// A batch whose reload fails is still written: it succeeds, searching says
     /// it cannot answer instead of answering from before it, and the next
     /// search that can reload finds it.
-    /// Disable: return the reload error from `apply_batch`, or do not set
-    /// `stale` again in `searcher`.
+    /// Disable: return the reload error from `apply_batch`, or clear `stale`
+    /// before the reload in `searcher`.
     #[test]
     fn a_failed_reload_is_repeated_at_the_next_search() {
         let (_dir, idx) = index();
@@ -1269,5 +1290,33 @@ mod tests {
         assert!(idx.indexed_hashes().is_err());
         idx.reload_fails.store(false, Ordering::Relaxed);
         assert_eq!(idx.search("apple", 10).expect("search").hits.len(), 1);
+    }
+
+    /// A search that starts while another one repeats a failed reload waits for
+    /// it, instead of answering from before the batch.
+    /// Disable: release the `stale` lock before the reload in `searcher`.
+    #[test]
+    fn a_search_waits_for_a_reload_in_progress() {
+        let (_dir, idx) = index();
+        idx.reload_fails.store(true, Ordering::Relaxed);
+        idx.index_document("a", "a.png", "first apple")
+            .expect("committed");
+        idx.reload_fails.store(false, Ordering::Relaxed);
+        let begun = idx.reloads.load(Ordering::SeqCst);
+        let gate = idx.reload_gate.lock().expect("gate");
+        std::thread::scope(|s| {
+            let hits = || idx.search("apple", 10).map(|r| r.hits.len());
+            let first = s.spawn(hits);
+            while idx.reloads.load(Ordering::SeqCst) == begun {
+                assert!(!first.is_finished(), "searched without a reload");
+                std::thread::yield_now();
+            }
+            let second = s.spawn(hits);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!second.is_finished(), "answered during the reload");
+            drop(gate);
+            assert_eq!(first.join().expect("first").expect("search"), 1);
+            assert_eq!(second.join().expect("second").expect("search"), 1);
+        });
     }
 }
