@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use tesseract_ogar::correction::Lexicon;
 use tesseract_ogar::reasoning::SentenceReasoner;
+use tesseract_ogar::word_class::WordClasses;
 use tesseract_ogar::OcrExecutor;
 use tesseract_paperless::auto_match::AutoMatchParams;
 use tesseract_paperless::auto_model::{index_tokenizer, AutoModel, MineInputs};
@@ -33,6 +35,23 @@ pub const REPLICA_PERMITS: usize = 4;
 
 /// How many locks [`AppState::hash_lock`] spreads hashes over.
 pub const HASH_LOCK_STRIPES: usize = 64;
+
+/// COCA as a word list and as parts of speech.
+pub struct EnglishWords {
+    /// The words and how common they are.
+    pub list: Lexicon,
+    /// What each can be: noun, verb, ...
+    pub classes: WordClasses,
+}
+
+impl EnglishWords {
+    fn load(dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            list: Lexicon::from_deepnsm_vocab_dir(dir)?,
+            classes: WordClasses::from_deepnsm_vocab_dir(dir).map_err(|e| e.to_string())?,
+        })
+    }
+}
 
 /// The archive's tissue, loaded once at startup and shared.
 pub struct AppState {
@@ -79,7 +98,7 @@ pub struct AppState {
     pub reasoner: Option<SentenceReasoner>,
     /// The same vocabulary as a word list, for recalling words a book's fold
     /// left half legible (`tesseract_ogar::recall`). English, like the facts.
-    pub words: Option<tesseract_ogar::correction::Lexicon>,
+    pub words: Option<EnglishWords>,
     /// Bounds concurrent CPU-bound recognitions, same reasoning as
     /// `tesseract-ocr-web::AppState::recognize_permits`.
     pub recognize_permits: Arc<Semaphore>,
@@ -334,7 +353,7 @@ impl AppState {
         };
 
         let words = reasoner.as_ref().and_then(|_| {
-            tesseract_ogar::correction::Lexicon::from_deepnsm_vocab_dir(deepnsm_vocab_dir)
+            EnglishWords::load(deepnsm_vocab_dir)
                 .map_err(|e| {
                     eprintln!("tesseract-paperless-web: no word list ({e}), no word suggestions");
                 })

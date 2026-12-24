@@ -5040,6 +5040,8 @@ paperless and the web demo (with "rectify" on) already use them.
   memory for the unreadable, with COCA as the dictionary. Learns words and word
   order from the confident part, backs them with COCA, returns SUGGESTIONS with
   what was read and never changes the page. Numbers are in its module docs.
+- **Superseded in part 2026-12-24:** strong ones are now put into the text; see
+  the next section.
 - **Paperless shows them as suggestions (operator, 2026-12-23).** The archived
   text stays what was read. `ingest::recalled_to_json` learns from every page of
   the document and only questions words lying in the fold
@@ -5064,3 +5066,30 @@ Honest limits:
 - The narrowing of letters toward the binding is not undone, and a double-page
   scan with the fold in the middle is not handled.
 - COCA is English. German text needs a German word list.
+
+## ★ Words from the fold are weighed, and the sure ones corrected (2026-12-24)
+
+Operator: automate the proposed words with a frequency and confidence, check them
+with DeepNSM-v2 and dative/accusative direction, re-estimate COCA's part-of-speech
+frequencies from the readable text. `tesseract_paperless::word_truth` does that.
+
+- **Belief:** a `CausalEdge64` with F/C from `lance-graph-arm-discovery`: how often
+  and how one-sidedly the readable text puts this word next to these neighbours.
+- **Part of speech:** `tesseract_ogar::word_class`, COCA's shares re-estimated on the
+  readable text (Baum-Welch). It helps on unseen text.
+- **Case and direction:** `tesseract_ogar::case_frame` is a veto only. English marks
+  too little to decide more. Two false alarms in 14,918 word triples of *Alice*.
+- **Accepted** (probability 0.97, five letters or more, more than an ending
+  changed): written into the stored text at the word's own place, what was read
+  stays in `recalled_json` (`applied`), shown under "Corrected words". From 0.6:
+  "Suggested words". Below: dropped.
+- **Measured, 168 pages, four text sets:** the module docs carry the table. On the
+  two sets not used for fitting: 76 of 83 accepted words exactly right, the others
+  lack an ending; suggestions 77% right (before: 53%). No correct word changed.
+- **Tried without gain:** DeepNSM-v2 / CAM-PQ 96 meaning (nearby lines, triple
+  partners, words in the same place), "the sentence closes a triple", "the sentence
+  still needs a verb", the -8..+7 window, a stronger reverse reading (the word after
+  already counts). Do not re-file these without another codebook.
+- **A rule fitted on one book looked perfect (18 of 18) and was 57 of 61, then 46 of
+  53 on fresh texts.** Judge changes here on text the rule has never seen.
+- Still true: synthetic folds only, English only, one page at a time.

@@ -83,6 +83,12 @@ pub mod correction;
 /// Words the fold left half legible, recalled from the rest of the text.
 pub mod recall;
 
+/// Whether English case and direction marking rules a recalled word out.
+pub mod case_frame;
+
+/// How well a word's part of speech fits its place, as this text uses them.
+pub mod word_class;
+
 /// Every OCR capability this crate's [`OcrExecutor::execute`] handles, in the
 /// same order as [`ogar_vocab::ocr_actions::OCR_ACTION_NAMES`] — this
 /// crate's half of the exhaustiveness fuse (see the module docs).

@@ -1930,7 +1930,7 @@ struct TripleView {
     object: String,
 }
 
-/// One suggestion for a word a book's fold left half legible.
+/// One word a book's fold left half legible, corrected or only suggested.
 #[derive(Debug, Clone, PartialEq)]
 struct RecalledView {
     page: u64,
@@ -1939,23 +1939,32 @@ struct RecalledView {
     line: String,
     /// The document itself uses the word elsewhere.
     seen: bool,
+    /// The stored text already has it.
+    applied: bool,
 }
 
-/// Suggestions leading by less than this are not shown: below it more were
-/// wrong than right (see `tesseract_ogar::recall`).
+/// Words stored before they were weighed (`tesseract_paperless::word_truth`)
+/// carry only their lead; below this more were wrong than right.
 const SHOWN_LEAD: f64 = 1.2;
 
 /// Parse [`tesseract_paperless::store::DocumentRow::recalled_json`] (written by
-/// `ingest::recalled_to_json`), surest first within a page. Malformed JSON shows
+/// `ingest::recall_words`), surest first within a page. Malformed JSON shows
 /// nothing, like [`parse_spo_triples`].
 fn parse_recalled(json: &str) -> Vec<RecalledView> {
     let Ok(serde_json::Value::Array(mut all)) = serde_json::from_str(json) else {
         return Vec::new();
     };
-    let lead = |v: &serde_json::Value| v["lead"].as_f64().unwrap_or(0.0);
+    let rank = |v: &serde_json::Value| {
+        let lead = v["lead"].as_f64().filter(|&l| l >= SHOWN_LEAD);
+        v["sure"].as_f64().or(lead)
+    };
     let page = |v: &serde_json::Value| v["page"].as_u64().unwrap_or(0);
-    all.retain(|v| lead(v) >= SHOWN_LEAD);
-    all.sort_by(|a, b| page(a).cmp(&page(b)).then(lead(b).total_cmp(&lead(a))));
+    all.retain(|v| rank(v).is_some());
+    all.sort_by(|a, b| {
+        page(a)
+            .cmp(&page(b))
+            .then(rank(b).unwrap_or(0.0).total_cmp(&rank(a).unwrap_or(0.0)))
+    });
     let text = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
     all.iter()
         .map(|v| RecalledView {
@@ -1964,6 +1973,7 @@ fn parse_recalled(json: &str) -> Vec<RecalledView> {
             suggestion: text(v, "suggestion"),
             line: text(v, "line"),
             seen: v["seen_in_text"].as_u64().unwrap_or(0) > 0,
+            applied: v["applied"] == true,
         })
         .filter(|v| !v.suggestion.is_empty())
         .collect()
@@ -2057,6 +2067,7 @@ struct DocumentDetailTemplate {
     regions: Vec<RegionView>,
     fields: Vec<(String, String)>,
     triples: Vec<TripleView>,
+    corrected: Vec<RecalledView>,
     recalled: Vec<RecalledView>,
     /// Current assignments and assignable definitions, one group per kind.
     groups: Vec<KindGroup>,
@@ -2392,6 +2403,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         regions: Vec::new(),
         fields: Vec::new(),
         triples: Vec::new(),
+        corrected: Vec::new(),
         recalled: Vec::new(),
         groups: Vec::new(),
         reviewed: false,
@@ -2664,6 +2676,13 @@ async fn document_detail_page(
         has_original
     };
 
+    let (corrected, recalled) = row
+        .recalled_json
+        .as_deref()
+        .map(parse_recalled)
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|r| r.applied);
     render(&DocumentDetailTemplate {
         groups: kind_groups(&defs, &assigns),
         reviewed,
@@ -2695,11 +2714,8 @@ async fn document_detail_page(
         regions,
         fields,
         triples,
-        recalled: row
-            .recalled_json
-            .as_deref()
-            .map(parse_recalled)
-            .unwrap_or_default(),
+        corrected,
+        recalled,
         from_inbox,
         has_original,
         preview_available,
@@ -6235,14 +6251,23 @@ mod tests {
             {"page":2,"line":"the bam","read":"bam","suggestion":"bank","seen_in_text":0,"lead":3.0},
             {"page":1,"line":"a gol","read":"gol","suggestion":"got","seen_in_text":2,"lead":0.6},
             {"page":1,"line":"x begam","read":"begam","suggestion":"began","seen_in_text":4,"lead":1.8},
-            {"page":1,"line":"x abowt","read":"abowt","suggestion":"about","seen_in_text":9,"lead":3.1}
+            {"page":3,"line":"x abowt","read":"abowt","suggestion":"about","seen_in_text":9,"sure":0.7},
+            {"page":3,"line":"the hct","read":"hct","suggestion":"hat","seen_in_text":9,"sure":0.98,"applied":true}
         ]"#;
-        let shown: Vec<(u64, String, bool)> = parse_recalled(json)
+        let shown: Vec<(u64, String, bool, bool)> = parse_recalled(json)
             .into_iter()
-            .map(|v| (v.page, v.suggestion, v.seen))
+            .map(|v| (v.page, v.suggestion, v.seen, v.applied))
             .collect();
-        let want = [(1, "about", true), (1, "began", true), (2, "bank", false)];
-        assert_eq!(shown, want.map(|(p, s, seen)| (p, s.to_string(), seen)));
+        let want = [
+            (1, "began", true, false),
+            (2, "bank", false, false),
+            (3, "hat", true, true),
+            (3, "about", true, false),
+        ];
+        assert_eq!(
+            shown,
+            want.map(|(p, s, seen, done)| (p, s.to_string(), seen, done))
+        );
         assert!(parse_recalled("nonsense").is_empty() && parse_recalled("{}").is_empty());
     }
 

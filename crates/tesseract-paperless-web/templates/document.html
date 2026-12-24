@@ -392,6 +392,22 @@
   </div>
   {% endif %}
 
+  {% if !corrected.is_empty() %}
+  <div class="card">
+    <h2>{{ self.t("Corrected words") }}</h2>
+    <p class="note">{{ self.t("Hard to read in the fold of the book. The rest of the document makes these words all but certain, so the text above uses them. On the left is what was read; an ending may still be missing.") }}</p>
+    <ul class="recalled">
+      {% for r in corrected %}
+      <li>
+        <span>{{ r.read }}</span> → <strong>{{ r.suggestion }}</strong>
+        <span class="where">{{ self.t("Page") }} {{ r.page }}</span>
+        <span class="line">{{ r.line }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
   {% if !recalled.is_empty() %}
   <div class="card">
     <h2>{{ self.t("Suggested words") }}</h2>
