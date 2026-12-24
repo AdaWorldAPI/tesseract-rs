@@ -205,8 +205,8 @@ const MAX_GRAIN_PX: usize = 7;
 /// with fewer than `min_glyphs` of them, or when they are paper grain. `binary` has 0 for ink.
 pub(crate) fn text_height(binary: &[u8], w: usize, h: usize, min_glyphs: usize) -> Option<usize> {
     let boxes = conn_comp_bb(binary, w, h, 8);
-    // Not specks, and not rules or merged lines.
-    let glyph = |cw: i32, ch: i32| ch >= 3 && cw <= 4 * ch;
+    // Not specks, not rules or merged lines, and not a barcode's bars.
+    let glyph = |cw: i32, ch: i32| ch >= 3 && cw <= 4 * ch && ch <= 20 * cw;
     let mut heights: Vec<usize> = boxes
         .iter()
         .filter(|c| glyph(c.w, c.h))
@@ -1938,5 +1938,29 @@ mod text_size_tests {
         let cuts = |min| axis_cuts(&rows, 0.015, min, 24, false);
         assert_eq!(cuts(22), Some((30, vec![215])));
         assert_eq!(cuts(0), Some((30, vec![100, 215])));
+    }
+
+    /// A barcode beside a little text does not set the text size: its bars
+    /// outnumber the letters here two to one.
+    /// Disable: drop `ch <= 20 * cw` in [`text_height`].
+    #[test]
+    fn a_barcode_does_not_set_the_text_height() {
+        let (w, h) = (600, 300);
+        let mut ink = vec![255u8; w * h];
+        let mut fill = |x: usize, y: usize, bw: usize, bh: usize| {
+            for row in y..y + bh {
+                ink[row * w + x..row * w + x + bw].fill(0);
+            }
+        };
+        (0..40).for_each(|i| fill(10 + 4 * i, 10, 2, 200));
+        for i in 0..20 {
+            fill(
+                [220, 400][i / 10] + 12 * (i % 5),
+                20 + 40 * (i / 5 % 2),
+                10,
+                10,
+            );
+        }
+        assert_eq!(text_height(&ink, w, h, MIN_GLYPHS), Some(10));
     }
 }
