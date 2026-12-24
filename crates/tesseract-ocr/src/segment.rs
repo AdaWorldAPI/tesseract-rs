@@ -56,7 +56,7 @@ use crate::binarize::{sauvola_binarize, singh_binarize, wolf_binarize, LocalBina
 use crate::blob_filter::filter_blobs;
 use crate::conncomp::conn_comp_areas;
 use crate::textline::{
-    compute_block_xheight, fit_parallel_lms, make_initial_textrows, make_rows, ToBlockCtx, ToRow,
+    compute_block_xheight, fit_parallel_lms, make_initial_textrows, make_rows, ToBlockCtx,
 };
 use crate::threshold::{otsu_threshold_gray, threshold_rect_to_binary};
 use crate::xy_cut::BinarizeMode;
@@ -123,7 +123,6 @@ fn local_adaptive_for_segmentation(
         .collect()
 }
 
-/// Binarize (mode-selectable, see [`binarize_page_for_segmentation`]) +
 /// How many units a pixel counts for in the line finder: 1 from a median glyph
 /// height of 8 px on, otherwise enough to make the glyphs 16 units high.
 fn measure_unit(text_height: Option<usize>) -> i32 {
@@ -133,6 +132,7 @@ fn measure_unit(text_height: Option<usize>) -> i32 {
     }
 }
 
+/// Binarize (mode-selectable, see [`binarize_page_for_segmentation`]) +
 /// 8-connected components + the noise/size partition — shared by both
 /// [`segment_rows_with_mode`] and [`segment_rows_independent_with_mode`].
 /// Returns a `ToBlockCtx` seeded with the surviving blob pool and
@@ -205,30 +205,19 @@ pub(crate) fn segment_rows_with_mode(
     let mut blocks = [seed_block(grey, w, h, mode, true)];
     let page_m = make_rows(&mut blocks);
     let [mut block] = blocks;
-    // `make_rows` can open a row in its last pass, after the fit. Its baseline
-    // is still 0, and its line would reach down to the bottom of the page.
-    for row in &mut block.rows {
-        if !baseline_in_ink(row) {
-            fit_parallel_lms(page_m, row);
-        }
-    }
+    fit_late_rows(&mut block, page_m);
     compute_block_xheight(&mut block, page_m, 0.0);
     block
 }
 
-/// Whether the row's baseline runs through or next to its own ink.
-fn baseline_in_ink(row: &ToRow) -> bool {
-    let (Some(l), Some(b), Some(r), Some(t)) = (
-        row.blobs.iter().map(|q| q.0).min(),
-        row.blobs.iter().map(|q| q.1).min(),
-        row.blobs.iter().map(|q| q.2).max(),
-        row.blobs.iter().map(|q| q.3).max(),
-    ) else {
-        return true;
-    };
-    let y = row.line_m() * (l + r) as f32 / 2.0 + row.parallel_c();
-    let slack = (t - b) as f32;
-    (b as f32 - slack..=t as f32).contains(&y)
+/// Fits the rows `make_rows` opens in its last pass, after its own fit. Their
+/// baseline is still 0, and the line would reach down to the bottom of the page.
+fn fit_late_rows(block: &mut ToBlockCtx, page_m: f32) {
+    for row in &mut block.rows {
+        if row.parallel_c() == 0.0 {
+            fit_parallel_lms(page_m, row);
+        }
+    }
 }
 
 /// Stops at `make_initial_textrows` — each row keeps its OWN independent LMS
@@ -388,17 +377,19 @@ mod tests {
 #[cfg(test)]
 mod late_row_tests {
     use super::*;
+    use crate::textline::ToRow;
 
-    /// A row opened after the fit has baseline 0, far below its ink; a fitted
-    /// one runs through it, also next to its own descenders.
-    /// Disable: `baseline_in_ink` returns true.
+    /// Also the lowest line of a page, whose ink is close to 0.
+    /// Disable: drop the `fit_parallel_lms` call.
     #[test]
-    fn an_unfitted_row_is_told_by_its_baseline() {
+    fn a_late_row_gets_a_baseline_at_its_ink() {
         let mut row = ToRow::default();
-        row.blobs = vec![(10, 96, 30, 110), (34, 92, 60, 106)];
-        assert!(!baseline_in_ink(&row));
-        fit_parallel_lms(0.0, &mut row);
-        assert!(baseline_in_ink(&row));
-        assert!((92.0..=96.0).contains(&row.parallel_c()));
+        row.blobs = vec![(10, 6, 30, 20), (34, 6, 60, 20)];
+        let mut block = ToBlockCtx {
+            rows: vec![row],
+            ..Default::default()
+        };
+        fit_late_rows(&mut block, 0.0);
+        assert_eq!(block.rows[0].parallel_c(), 6.0);
     }
 }

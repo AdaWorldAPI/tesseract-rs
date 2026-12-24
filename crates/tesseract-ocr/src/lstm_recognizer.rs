@@ -215,6 +215,8 @@ pub struct LstmRecognizer {
 /// Where one text line ends and its neighbours begin, in the block's units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct NeighbourLines {
+    /// Rows closer than this are parts of the same line.
+    near: f32,
     /// This row's baseline and x-height line.
     baseline: f32,
     waist: f32,
@@ -225,6 +227,20 @@ struct NeighbourLines {
 }
 
 impl NeighbourLines {
+    /// The horizontal spans of the ink `row` shares with its neighbours. Another
+    /// part of the same line is not a neighbour; it is read on its own.
+    fn shared_ink<'a>(
+        &'a self,
+        block: &'a crate::textline::ToBlockCtx,
+        row: &'a crate::textline::ToRow,
+    ) -> impl Iterator<Item = (i32, i32)> + 'a {
+        let other =
+            |o: &&crate::textline::ToRow| (o.parallel_c() - row.parallel_c()).abs() > self.near;
+        let ink = block.rows.iter().filter(other).flat_map(|o| &o.blobs);
+        let shared = ink.chain(&block.large).filter(|&&b| self.shares(b));
+        shared.map(|&(l, _, r, _)| (l, r))
+    }
+
     /// Whether a blob `(left, bottom, right, top)` is letters of this line, also
     /// when they touch the next one's. It lies across the middle of the line, is
     /// wide, unlike a drop cap or a table's vertical rule, and at most three
@@ -238,8 +254,9 @@ impl NeighbourLines {
     }
 }
 
-/// The lines above and below `row`. Rows closer than 0.6 of the usual line
-/// distance are parts of the same line, not neighbours.
+/// The lines above and below `row`, as far as they stand over or under it. Rows
+/// closer than 0.6 of the usual line distance are parts of the same line, not
+/// neighbours.
 fn neighbour_lines(
     rows: &[crate::textline::ToRow],
     row: &crate::textline::ToRow,
@@ -254,14 +271,23 @@ fn neighbour_lines(
     let pitch = steps.get(steps.len() / 2).copied().unwrap_or(0.0);
     let x_height = row.xheight.min(pitch / 2.0);
     let y = row.parallel_c();
-    let near = 0.6 * pitch;
-    let below = lines.iter().rev().find(|&&o| y - o > near.max(1.0));
-    let above = lines.iter().find(|&&o| o - y > near.max(1.0));
+    let near = (0.6 * pitch).max(1.0);
+    let span = |r: &crate::textline::ToRow| {
+        let left = r.blobs.iter().map(|b| b.0).min().unwrap_or(0);
+        (left, r.blobs.iter().map(|b| b.2).max().unwrap_or(0))
+    };
+    let (left, right) = span(row);
+    let beside = |r: &&crate::textline::ToRow| {
+        let (l, r) = span(r);
+        l < right && left < r
+    };
+    let others = || rows.iter().filter(beside).map(|r| r.parallel_c());
+    let below = others().filter(|o| y - o > near).max_by(f32::total_cmp);
+    let above = others().filter(|o| o - y > near).min_by(f32::total_cmp);
     // Slanted rows: the distances hold, the heights are at the row's own middle.
-    let mid = row.blobs.iter().map(|b| b.0).min().unwrap_or(0)
-        + row.blobs.iter().map(|b| b.2).max().unwrap_or(0);
-    let rise = row.line_m() * mid as f32 / 2.0;
+    let rise = row.line_m() * (left + right) as f32 / 2.0;
     NeighbourLines {
+        near,
         baseline: y + rise,
         waist: y + x_height + rise,
         floor: below.map_or(f32::MIN, |o| o + x_height + rise),
@@ -883,12 +909,9 @@ impl LstmRecognizer {
             // to one row, or to none when it is too large, but both lines run
             // through it, and neither may reach into the other.
             let lines = neighbour_lines(&block.rows, row);
-            let row_ink = block.rows.iter().flat_map(|o| &o.blobs);
-            for &(l, b, r, t) in row_ink.chain(&block.large) {
-                if lines.shares((l, b, r, t)) {
-                    left = left.min(l);
-                    right = right.max(r);
-                }
+            for (l, r) in lines.shared_ink(&block, row) {
+                left = left.min(l);
+                right = right.max(r);
             }
             bottom = bottom.max(lines.floor);
             top = top.min(lines.ceiling);
@@ -2962,5 +2985,53 @@ mod neighbour_line_tests {
         for other in [(0, 30, 200, 46), (0, 0, 3, 46), (0, -400, 900, 100)] {
             assert!(!middle.shares(other), "{other:?}");
         }
+    }
+
+    /// A row on `y` from `left` to `right`, x-height 10.
+    fn row(y: f32, left: i32, right: i32) -> ToRow {
+        let mut row = ToRow::default();
+        row.blobs = vec![(left, y as i32, right, y as i32 + 10)];
+        row.xheight = 10.0;
+        row.set_parallel_line(0.0, y, 0.0);
+        row
+    }
+
+    /// A line in two parts, with a word in each: neither covers the other.
+    /// Disable: drop the `near` filter in `shared_ink`.
+    #[test]
+    fn the_parts_of_a_line_are_not_read_twice() {
+        let mut block = crate::textline::ToBlockCtx {
+            rows: vec![
+                row(36.0, 0, 200),
+                row(19.0, 0, 80),
+                row(18.0, 100, 200),
+                row(0.0, 0, 200),
+            ],
+            ..Default::default()
+        };
+        let spans = |block: &crate::textline::ToBlockCtx| {
+            let row = &block.rows[1];
+            let lines = neighbour_lines(&block.rows, row);
+            lines.shared_ink(block, row).collect::<Vec<_>>()
+        };
+        assert_eq!(spans(&block), []);
+        // Ink of the line above that reaches down through this one is shared.
+        block.rows[0].blobs = vec![(0, 18, 150, 46)];
+        assert_eq!(spans(&block), [(0, 150)]);
+    }
+
+    /// A note in the margin, half a line higher, does not limit the line.
+    /// Disable: `beside` returns true.
+    #[test]
+    fn only_lines_above_and_below_limit_a_line() {
+        let rows = [
+            row(54.0, 0, 200),
+            row(36.0, 0, 200),
+            row(18.0, 0, 200),
+            row(48.0, 300, 340),
+            row(0.0, 0, 200),
+        ];
+        assert_eq!(neighbour_lines(&rows, &rows[1]).ceiling, 54.0);
+        assert_eq!(neighbour_lines(&rows, &rows[3]).ceiling, f32::MAX);
     }
 }

@@ -939,6 +939,44 @@ fn ink_bbox(binary: &[u8], w: usize, rect: PageRect) -> Option<PageRect> {
     })
 }
 
+/// The cut below a one-line heading, or above a one-line footer, of a rect that
+/// cannot be cut otherwise. One line is too little for a region of its own, but
+/// it covers the gutter, so it is split off when the lines beside it have columns.
+fn heading_cut(
+    binary: &[u8],
+    w: usize,
+    rect: PageRect,
+    row: &[bool],
+    params: &XyCutParams,
+) -> Option<(usize, Vec<usize>)> {
+    let (gap, cuts) = axis_cuts(row, params.min_gap_frac, 1, false)?;
+    if gap < params.min_row_gap_px {
+        return None;
+    }
+    let has_columns = |rest: PageRect| {
+        let lines = ink_runs(&row_ink_profile(binary, w, rest, params));
+        let col = column_ink_profile(binary, w, rest, params);
+        lines >= GUTTER_MIN_LINES
+            && axis_cuts(&col, params.min_gap_frac, params.min_region_px, true).is_some()
+    };
+    let below = |cut: usize| PageRect {
+        top: rect.top + cut,
+        ..rect
+    };
+    let above = |cut: usize| PageRect {
+        bottom: rect.top + cut,
+        ..rect
+    };
+    let (first, last) = (*cuts.first()?, *cuts.last()?);
+    if has_columns(below(first)) {
+        Some((gap, vec![first]))
+    } else if has_columns(above(last)) {
+        Some((gap, vec![last]))
+    } else {
+        None
+    }
+}
+
 /// The recursion core: cut `rect` at the thickest-valley axis, or emit it as a
 /// tightened leaf. Children are recursed in ascending cut-boundary order, giving
 /// the depth-first reading-order guarantee.
@@ -1014,7 +1052,11 @@ fn split_rect_inner(
         ink_runs(&row) >= GUTTER_MIN_LINES,
     );
     let hcut = axis_cuts(&row, params.min_gap_frac, params.min_region_px, false)
-        .filter(|&(gap, _)| gap >= params.min_row_gap_px);
+        .filter(|&(gap, _)| gap >= params.min_row_gap_px)
+        .or_else(|| {
+            let none = vcut.is_none();
+            none.then(|| heading_cut(binary, w, rect, &row, params))?
+        });
 
     // Choose the axis with the thickest valid valley; tie → vertical.
     let choose_vertical = match (

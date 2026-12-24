@@ -5148,6 +5148,8 @@ right strips well. **The page is never resized for this.**
   which was split off and cut at its word or letter gaps. `XyCutParams::for_text`
   raises it to 2.2 glyph heights; a cut across the page needs a blank strip of three
   quarters of one.
+  A one-line heading or footer is split off only when the lines beside it have
+  columns (`heading_cut`).
 - **Columns:** the gutter fallback measures the inked span, not the page, needs two
   gutters, and even columns.
 - **Small print:** glyphs under 8 px are measured in larger units by the line finder

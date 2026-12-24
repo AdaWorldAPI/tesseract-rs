@@ -69,3 +69,31 @@ fn a_page_half_as_large_still_reads() {
         truth.len()
     );
 }
+
+/// A heading over two columns, all at three times the corpus size. The heading
+/// is one line, too little for a region of its own, but it covers the gutter.
+/// Disable: `heading_cut` returns `None`.
+#[test]
+fn a_heading_over_two_columns_does_not_join_them() {
+    let (g, w, h) = page("page_07");
+    // The first line is the heading, the page itself each of the columns.
+    let blank = |y: usize| g[y * w..(y + 1) * w].iter().all(|&p| p > 200);
+    let top = (0..h).find(|&y| !blank(y)).expect("ink");
+    let end = (top..h).find(|&y| blank(y)).expect("a gap");
+    let (hw, head) = (2 * w, end + 20);
+    let mut two = vec![255u8; hw * (head + h)];
+    for y in top..end {
+        two[y * hw + 3 * w / 5..][..w].copy_from_slice(&g[y * w..][..w]);
+    }
+    for y in 0..h {
+        for x in [0, w] {
+            two[(head + y) * hw + x..][..w].copy_from_slice(&g[y * w..][..w]);
+        }
+    }
+    let big = (0..9 * two.len())
+        .map(|i| two[i / (3 * hw) / 3 * hw + i % (3 * hw) / 3])
+        .collect();
+    let got = words((big, 3 * hw, 3 * (head + h)));
+    let truth = truth("page_07");
+    assert!(got.ends_with(&[truth.clone(), truth].concat()), "{got:?}");
+}
