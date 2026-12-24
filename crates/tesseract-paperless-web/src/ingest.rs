@@ -554,7 +554,8 @@ async fn read_document(
 }
 
 /// Write `reading` into the document's row and the search index, keeping its
-/// name and the time it was archived. The caller holds the document's hash lock
+/// name and the time it was archived. If the index cannot be written, the row is
+/// put back, so a failure leaves the document as it was. The caller holds the document's hash lock
 /// and has checked under it that the document may be changed.
 async fn store_reading(
     state: &Arc<AppState>,
@@ -572,6 +573,7 @@ async fn store_reading(
     // copy is made up for by the replicator, also after a restart.
     Replica::record_copy_intent(&state.blobs, &hex)
         .map_err(|e| IngestError::Task(e.to_string()))?;
+    let before = row.doc_ir().map_err(|e| IngestError::Task(e.to_string()))?;
     state
         .store
         .put_recalled(
@@ -587,14 +589,29 @@ async fn store_reading(
         .await
         .map_err(IngestError::Store)?;
     let text = tesseract_paperless::render::plain_text(&reading.ir);
+    let name = row.filename.clone().unwrap_or_default();
     let st = state.clone();
-    tokio::task::spawn_blocking(move || {
-        st.search
-            .index_document(&hex, row.filename.as_deref().unwrap_or_default(), &text)
-    })
-    .await
-    .map_err(|e| IngestError::Task(e.to_string()))?
-    .map_err(IngestError::Search)
+    let indexed = tokio::task::spawn_blocking(move || st.search.index_document(&hex, &name, &text))
+        .await
+        .map_err(|e| IngestError::Task(e.to_string()))
+        .and_then(|r| r.map_err(IngestError::Search));
+    if indexed.is_err() {
+        state
+            .store
+            .put_recalled(
+                hash,
+                row.filename.as_deref(),
+                row.mean_confidence,
+                row.low_confidence,
+                &before,
+                row.ingested_at_unix_ms,
+                row.spo_json.as_deref(),
+                row.recalled_json.as_deref(),
+            )
+            .await
+            .map_err(IngestError::Store)?;
+    }
+    indexed
 }
 
 /// Read an archived document again from its original `bytes` and replace what
@@ -606,8 +623,8 @@ async fn store_reading(
 /// that the document may still be changed; its error is the caller's refusal.
 ///
 /// # Errors
-/// [`IngestError`] when the reading or a write fails; before the write the
-/// document is unchanged.
+/// [`IngestError`] when the reading or a write fails; the document is then
+/// unchanged, unless putting it back failed too ([`IngestError::Store`]).
 pub async fn read_again<G, F>(
     state: &Arc<AppState>,
     hash: &ContentSha256,

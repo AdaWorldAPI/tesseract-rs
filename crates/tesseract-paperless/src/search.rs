@@ -80,6 +80,8 @@
 //! it is not protecting the writer's internal state from concurrent reads.
 
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tantivy::collector::{DocSetCollector, TopDocs};
@@ -329,13 +331,27 @@ fn schema_and_fields() -> (Schema, Fields) {
     )
 }
 
+/// Memory the index writer may use before it writes a segment.
+const WRITER_MEMORY: usize = 50_000_000;
+
 /// An open, persistent full-text index.
 pub struct SearchIndex {
     index: Index,
     fields: Fields,
-    writer: Mutex<IndexWriter>,
+    /// `None` after a failed batch: the next one opens a new writer.
+    writer: Mutex<Option<IndexWriter>>,
     reader: IndexReader,
+    /// A batch is committed but the reader could not be reloaded yet; the next
+    /// search does it ([`Self::searcher`]).
+    stale: Mutex<bool>,
     rebuilt: bool,
+    #[cfg(test)]
+    reload_fails: AtomicBool,
+    /// Held by a test to keep a reload running; the count says one has begun.
+    #[cfg(test)]
+    reload_gate: Mutex<()>,
+    #[cfg(test)]
+    reloads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     commits: std::sync::atomic::AtomicUsize,
 }
@@ -387,7 +403,7 @@ impl SearchIndex {
                 .tokenizers()
                 .register(analyzer, stem_analyzer(language));
         }
-        let writer: IndexWriter = index.writer(50_000_000)?;
+        let writer: IndexWriter = index.writer(WRITER_MEMORY)?;
         // `Manual`, not `OnCommitWithDelay`: the delayed policy reloads the
         // reader ASYNCHRONOUSLY off a filesystem watcher, so a search that
         // runs immediately after `commit()` can race it and see the STALE
@@ -405,9 +421,16 @@ impl SearchIndex {
         Ok(Self {
             index,
             fields,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
             reader,
+            stale: Mutex::new(false),
             rebuilt,
+            #[cfg(test)]
+            reload_fails: AtomicBool::new(false),
+            #[cfg(test)]
+            reload_gate: Mutex::new(()),
+            #[cfg(test)]
+            reloads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             commits: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -445,7 +468,7 @@ impl SearchIndex {
     /// # Errors
     /// [`SearchError::Tantivy`] on a read failure.
     pub fn indexed_hashes(&self) -> Result<Vec<String>, SearchError> {
-        let searcher = self.reader.searcher();
+        let searcher = self.searcher()?;
         let addrs = searcher.search(&AllQuery, &DocSetCollector)?;
         let mut out = Vec::with_capacity(addrs.len());
         for addr in addrs {
@@ -486,10 +509,71 @@ impl SearchIndex {
         upserts: &[(&str, &str, &str)],
         deletes: &[&str],
     ) -> Result<(), SearchError> {
-        let mut writer = self
+        let mut slot = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut writer = match slot.take() {
+            Some(w) => w,
+            None => self.index.writer(WRITER_MEMORY)?,
+        };
+        // On failure the writer is dropped with everything it had queued, or
+        // the next batch's commit would bring this one's changes in.
+        self.stage_and_commit(&mut writer, upserts, deletes)?;
+        *slot = Some(writer);
+        drop(slot);
+        #[cfg(test)]
+        self.commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The batch is in the index now, so it did not fail, whatever becomes
+        // of the reader: an error here would tell the caller to undo it.
+        *self.stale() = true;
+        if let Err(e) = self.searcher() {
+            eprintln!("search index: reload failed, repeated at the next search: {e}");
+        }
+        Ok(())
+    }
+
+    /// A searcher that sees every committed batch.
+    ///
+    /// # Errors
+    /// [`SearchError::Tantivy`] when the reader is behind and cannot be
+    /// reloaded; an outdated result is never returned instead.
+    fn searcher(&self) -> Result<tantivy::Searcher, SearchError> {
+        // Held over the reload, so a search that starts meanwhile waits for it
+        // instead of answering from before the batch.
+        let mut stale = self.stale();
+        if *stale {
+            self.reload()?;
+            *stale = false;
+        }
+        Ok(self.reader.searcher())
+    }
+
+    fn stale(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.stale
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reload(&self) -> tantivy::Result<()> {
+        #[cfg(test)]
+        {
+            self.reloads.fetch_add(1, Ordering::SeqCst);
+            let _gate = self.reload_gate.lock();
+            if self.reload_fails.load(Ordering::Relaxed) {
+                return Err(tantivy::TantivyError::SystemError("test".into()));
+            }
+        }
+        self.reader.reload()
+    }
+
+    fn stage_and_commit(
+        &self,
+        writer: &mut IndexWriter,
+        upserts: &[(&str, &str, &str)],
+        deletes: &[&str],
+    ) -> Result<(), SearchError> {
         for hash_hex in deletes {
             writer.delete_term(Term::from_field_text(self.fields.hash, hash_hex));
         }
@@ -509,11 +593,6 @@ impl SearchIndex {
             writer.add_document(d)?;
         }
         writer.commit()?;
-        drop(writer);
-        #[cfg(test)]
-        self.commits
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.reader.reload()?;
         Ok(())
     }
 
@@ -542,7 +621,7 @@ impl SearchIndex {
     /// [`SearchError::Query`] if `query_str` does not parse;
     /// [`SearchError::Tantivy`] on a search failure.
     pub fn search(&self, query_str: &str, limit: usize) -> Result<SearchResults, SearchError> {
-        self.search_on(&self.reader.searcher(), query_str, limit)
+        self.search_on(&self.searcher()?, query_str, limit)
     }
 
     /// [`Self::search`] with no limit: every matching document, ranked. The
@@ -555,7 +634,7 @@ impl SearchIndex {
     /// # Errors
     /// As [`Self::search`].
     pub fn search_every_match(&self, query_str: &str) -> Result<SearchResults, SearchError> {
-        let searcher = self.reader.searcher();
+        let searcher = self.searcher()?;
         let limit = usize::try_from(searcher.num_docs())
             .unwrap_or(usize::MAX)
             .max(1);
@@ -580,7 +659,7 @@ impl SearchIndex {
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        let searcher = self.reader.searcher();
+        let searcher = self.searcher()?;
         let limit = usize::try_from(searcher.num_docs())
             .unwrap_or(usize::MAX)
             .max(1);
@@ -1139,7 +1218,8 @@ mod tests {
         assert_eq!(idx.tokenize_text(token).expect("tokenize"), [token]);
         let [en, de] = idx.fields.text_stem;
         {
-            let mut w = idx.writer.lock().expect("writer");
+            let mut slot = idx.writer.lock().expect("writer");
+            let w = slot.as_mut().expect("writer");
             w.add_document(doc!(
                 idx.fields.hash => "docA",
                 idx.fields.filename => "doc.pdf",
@@ -1171,5 +1251,72 @@ mod tests {
         assert!((a - 2.0 * 1.2f32.ln()).abs() < 1e-4, "A = {a}");
         // The extra equivalent lens raises B above A.
         assert!(b > a + 0.4, "A = {a}, B = {b}");
+    }
+
+    /// A failed batch leaves nothing behind: a later document's commit does not
+    /// bring it in, and indexing works again once the directory does.
+    /// Disable: keep the writer after a failure in `apply_batch`.
+    #[test]
+    fn a_failed_batch_leaves_nothing_for_the_next_commit() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let (dir, away) = (parent.path().join("index"), parent.path().join("away"));
+        let idx = SearchIndex::open_or_create(&dir).expect("open_or_create");
+        idx.index_document("a", "a.png", "first apple")
+            .expect("index");
+        std::fs::rename(&dir, &away).expect("take the directory away");
+        assert!(idx.index_document("b", "b.png", "second banana").is_err());
+        assert!(idx.index_document("a", "a.png", "other cherry").is_err());
+        std::fs::rename(&away, &dir).expect("bring it back");
+        idx.index_document("c", "c.png", "third damson")
+            .expect("indexing works again");
+        let mut held = idx.indexed_hashes().expect("hashes");
+        held.sort();
+        assert_eq!(held, ["a", "c"]);
+        assert_eq!(idx.search("apple", 10).expect("search").hits.len(), 1);
+    }
+
+    /// A batch whose reload fails is still written: it succeeds, searching says
+    /// it cannot answer instead of answering from before it, and the next
+    /// search that can reload finds it.
+    /// Disable: return the reload error from `apply_batch`, or clear `stale`
+    /// before the reload in `searcher`.
+    #[test]
+    fn a_failed_reload_is_repeated_at_the_next_search() {
+        let (_dir, idx) = index();
+        idx.reload_fails.store(true, Ordering::Relaxed);
+        idx.index_document("a", "a.png", "first apple")
+            .expect("committed");
+        assert!(idx.search("apple", 10).is_err());
+        assert!(idx.indexed_hashes().is_err());
+        idx.reload_fails.store(false, Ordering::Relaxed);
+        assert_eq!(idx.search("apple", 10).expect("search").hits.len(), 1);
+    }
+
+    /// A search that starts while another one repeats a failed reload waits for
+    /// it, instead of answering from before the batch.
+    /// Disable: release the `stale` lock before the reload in `searcher`.
+    #[test]
+    fn a_search_waits_for_a_reload_in_progress() {
+        let (_dir, idx) = index();
+        idx.reload_fails.store(true, Ordering::Relaxed);
+        idx.index_document("a", "a.png", "first apple")
+            .expect("committed");
+        idx.reload_fails.store(false, Ordering::Relaxed);
+        let begun = idx.reloads.load(Ordering::SeqCst);
+        let gate = idx.reload_gate.lock().expect("gate");
+        std::thread::scope(|s| {
+            let hits = || idx.search("apple", 10).map(|r| r.hits.len());
+            let first = s.spawn(hits);
+            while idx.reloads.load(Ordering::SeqCst) == begun {
+                assert!(!first.is_finished(), "searched without a reload");
+                std::thread::yield_now();
+            }
+            let second = s.spawn(hits);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!second.is_finished(), "answered during the reload");
+            drop(gate);
+            assert_eq!(first.join().expect("first").expect("search"), 1);
+            assert_eq!(second.join().expect("second").expect("search"), 1);
+        });
     }
 }

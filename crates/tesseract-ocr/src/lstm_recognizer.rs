@@ -21,6 +21,7 @@
 //! `!include_charsets` branch).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tesseract_core::{
     ids_to_text, DictLite, RecodeBeamSearch, RecoderError, UniCharSet, UniCharSetError,
@@ -1037,7 +1038,8 @@ impl LstmRecognizer {
             .map(|lines| lines.into_iter().flatten().collect())
     }
 
-    /// Read every row, on as many threads as the machine offers: a row starts
+    /// Read every row, on the threads the machine has to spare
+    /// ([`ReadingThreads`]): a row starts
     /// from its own freshly seeded randomizer and shares only the read-only
     /// model, so the result does not depend on the thread count. One entry per
     /// row, in order; `None` for a row without words.
@@ -1046,8 +1048,10 @@ impl LstmRecognizer {
         rows: &[MakerowRowCrop],
         dict: Option<&DictLite>,
     ) -> Result<Vec<Option<crate::renderer::LineWords>>, RecognizerError> {
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        self.read_rows_on(cores, rows, dict)
+        let threads = ReadingThreads::claim(&BUSY, cores, rows.len());
+        self.read_rows_on(threads.count, rows, dict)
     }
 
     fn read_rows_on(
@@ -1056,11 +1060,11 @@ impl LstmRecognizer {
         rows: &[MakerowRowCrop],
         dict: Option<&DictLite>,
     ) -> Result<Vec<Option<crate::renderer::LineWords>>, RecognizerError> {
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
         let work = || {
             let mut done = Vec::new();
             loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(row) = rows.get(i) else {
                     return done;
                 };
@@ -1922,6 +1926,32 @@ impl LstmRecognizer {
     }
 }
 
+/// The threads one page reading may use: the caller's own, plus helpers only
+/// while fewer than one thread per core is reading, over all pages being read in
+/// this process. Pages read at the same time share the cores instead of each
+/// taking all of them. Given back on drop.
+struct ReadingThreads<'a> {
+    busy: &'a AtomicUsize,
+    count: usize,
+}
+
+impl<'a> ReadingThreads<'a> {
+    fn claim(busy: &'a AtomicUsize, cores: usize, rows: usize) -> Self {
+        let mut count = 1;
+        let _ = busy.try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+            count = cores.saturating_sub(b).min(rows).max(1);
+            Some(b + count)
+        });
+        Self { busy, count }
+    }
+}
+
+impl Drop for ReadingThreads<'_> {
+    fn drop(&mut self) {
+        self.busy.fetch_sub(self.count, Ordering::Relaxed);
+    }
+}
+
 /// One recognizable row emitted by [`LstmRecognizer::makerow_row_crops`]: the
 /// padded typographic crop (raster grey, `band_h × band_w`) plus that row's
 /// bottom-up `TBOX` line box in PAGE space `(left, bottom, right, top)`. The
@@ -2247,6 +2277,27 @@ mod makerow_page_tests {
              (a 3x-compressed mapping lands near 33%)",
             worst * 100.0
         );
+    }
+
+    /// Pages read at the same time share the cores: only the first gets helpers,
+    /// and a finished page gives its threads back.
+    /// Disable: claim `cores.min(rows)` whatever is busy, or drop the `Drop`.
+    #[test]
+    fn pages_read_at_once_share_the_cores() {
+        let busy = AtomicUsize::new(0);
+        let first = ReadingThreads::claim(&busy, 4, 30);
+        let second = ReadingThreads::claim(&busy, 4, 30);
+        assert_eq!((first.count, second.count), (4, 1));
+        drop(first);
+        let third = ReadingThreads::claim(&busy, 4, 30);
+        assert_eq!(third.count, 3);
+        drop((second, third));
+        assert_eq!(
+            ReadingThreads::claim(&busy, 4, 2).count,
+            2,
+            "no more than rows"
+        );
+        assert_eq!(busy.load(Ordering::Relaxed), 0);
     }
 
     /// The rows of a page read by one thread and by several are the same, in
