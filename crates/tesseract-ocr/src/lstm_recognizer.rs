@@ -435,6 +435,37 @@ fn blank_rect(page: &mut [u8], ink: &[u8], w: usize, r: crate::xy_cut::PageRect)
     }
 }
 
+/// Takes the printed lines of the tables in `rects` off the page, whole, also
+/// where they reach beyond the table. All other lines stay. `stripped` is the
+/// page without any lines, as grey and as ink.
+fn without_lines_of(
+    rects: &[crate::xy_cut::PageRect],
+    (grey, binary): (&[u8], &[u8]),
+    stripped: (&[u8], &[u8]),
+    w: usize,
+    h: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let lines: Vec<u8> = binary
+        .iter()
+        .zip(stripped.1)
+        .map(|(&was, &is)| if was == 0 && is != 0 { 0 } else { 255 })
+        .collect();
+    let mut seed = vec![255u8; w * h];
+    for r in rects {
+        for y in r.top..r.bottom {
+            let row = y * w + r.left..y * w + r.right;
+            seed[row.clone()].copy_from_slice(&lines[row]);
+        }
+    }
+    let own = crate::seedfill::seedfill_binary(&seed, w, h, &lines, w, h, 8)?;
+    let (mut grey, mut binary) = (grey.to_vec(), binary.to_vec());
+    for i in (0..w * h).filter(|&i| own[i] == 0) {
+        grey[i] = stripped.0[i];
+        binary[i] = 255;
+    }
+    Some((grey, binary))
+}
+
 /// Whether any layout block of the page is a table with printed rules, judged
 /// on the original binarization (the table-aware cut keeps a ruled table whole,
 /// so its rules are counted in one block).
@@ -1655,12 +1686,14 @@ impl LstmRecognizer {
         // the cells are put back into rows. The rest of the page is laid out
         // and read without them.
         let mut tables = Vec::new();
-        let mut found_ruled = false;
+        let mut ruled_rects = Vec::new();
         for t in crate::table_grid::find_tables(&recog_binary, w, h) {
             let ruled = opts.strip_borders && is_ruled_table(&binary, w, h, t.rect);
             if let Some(rows) = self.read_table(recog_grey, w, h, dict, binarize_mode, &t, ruled)? {
+                if ruled {
+                    ruled_rects.push(t.rect);
+                }
                 tables.push((t, rows));
-                found_ruled |= ruled;
             }
         }
         let blank = |page: &[u8], ink: &[u8]| {
@@ -1672,16 +1705,23 @@ impl LstmRecognizer {
         };
         // A frame reaches beyond its cells. Once the cells are found its lines
         // have done their work, and left on the page they would make a table of
-        // the text around it.
-        let (rest_opts, lined_grey, lined_binary): (_, &[u8], &[u8]) = if found_ruled {
-            let no_borders = DocumentOptions {
-                strip_borders: false,
-                ruled_tables_only: false,
-                ..opts
-            };
-            (no_borders, recog_grey, &recog_binary)
-        } else {
-            (opts, grey, &binary)
+        // the text around it. The lines of any other table stay: they are what
+        // it is known by.
+        let own_lines_off = (!ruled_rects.is_empty())
+            .then(|| {
+                let stripped = (recog_grey, &recog_binary[..]);
+                without_lines_of(&ruled_rects, (grey, &binary), stripped, w, h)
+            })
+            .flatten();
+        let (rest_opts, lined_grey, lined_binary): (_, &[u8], &[u8]) = match &own_lines_off {
+            Some((grey, binary)) => {
+                let ruled_only = DocumentOptions {
+                    ruled_tables_only: true,
+                    ..opts
+                };
+                (ruled_only, grey, binary)
+            }
+            None => (opts, grey, &binary),
         };
         let without_tables = (!tables.is_empty()).then(|| {
             (

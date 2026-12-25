@@ -5232,6 +5232,10 @@ something, look with `git log -S` on an unshallowed clone.
   letterhead) or only wide ones (captions) need a column of values or printed lines
   (`FoundTable::unproven`).
 - A found ruled table takes its frame with it, or the text around becomes a "table".
+  Only its own lines go (`without_lines_of`); another table on the page is known by its.
+- A line belongs to the table that holds it before the text block around that table
+  (`build_regions`). Otherwise text above a table can take its label and its cells.
+- Columns that are all wide or filled like text need values or printed lines too.
 - A scanned line's soft grey edge is removed with it (`pageseg::EDGE`): a row looked
   at on its own saw it as ink. Not on pages whose dark side went black.
 - With Otsu, of 23 corpus pages only the ruled lab page changes; of seven archive scans

@@ -84,7 +84,7 @@ fn load() -> Option<(LstmRecognizer, Option<DictLite>)> {
     let lstm = std::fs::read(c.join("model/eng.lstm")).ok()?;
     let uni = std::fs::read_to_string(c.join("model/eng.lstm-unicharset")).ok()?;
     let rec = std::fs::read(c.join("model/eng.lstm-recoder")).ok()?;
-    let r = LstmRecognizer::from_components(&lstm, &uni, &rec).ok()?;
+    let r = LstmRecognizer::from_components(&lstm, &uni, &rec).expect("the model loads");
     let dict = match (
         std::fs::read(c.join("model/eng.lstm-word-dawg")),
         std::fs::read(c.join("model/eng.lstm-punc-dawg")),
@@ -108,8 +108,8 @@ fn recognize_fixture_opt(strip: bool) -> Option<serde_json::Value> {
         eprintln!("skipping: lab fixture absent (run corpus/gen/gen_lab_table.py)");
         return None;
     }
-    let bytes = std::fs::read(&p).ok()?;
-    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).ok()?;
+    let bytes = std::fs::read(&p).expect("the fixture is readable");
+    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).expect("the fixture is a PGM");
     let doc = r
         .recognize_document_with_options(
             &grey,
@@ -122,8 +122,8 @@ fn recognize_fixture_opt(strip: bool) -> Option<serde_json::Value> {
                 ..tesseract_ocr::DocumentOptions::default()
             },
         )
-        .ok()?;
-    serde_json::from_str(&doc.json).ok()
+        .expect("the fixture is recognized");
+    Some(serde_json::from_str(&doc.json).expect("doc.v1 is JSON"))
 }
 
 /// The NAIVE strip — applied to the grey page BEFORE calling in, which is
@@ -136,14 +136,14 @@ fn recognize_fixture_naive_strip() -> Option<serde_json::Value> {
     if !p.exists() {
         return None;
     }
-    let bytes = std::fs::read(&p).ok()?;
-    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).ok()?;
+    let bytes = std::fs::read(&p).expect("the fixture is readable");
+    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).expect("the fixture is a PGM");
     let grey = tesseract_ocr::strip_borders_page(&grey, w, h, tesseract_ocr::BinarizeMode::Otsu)
         .expect("strip_borders_page on the ruled fixture");
     let doc = r
         .recognize_document(&grey, w, h, dict.as_ref(), None)
-        .ok()?;
-    serde_json::from_str(&doc.json).ok()
+        .expect("the fixture is recognized");
+    Some(serde_json::from_str(&doc.json).expect("doc.v1 is JSON"))
 }
 
 /// The default (un-stripped) path — what every other test here measures.
@@ -379,6 +379,48 @@ fn a_table_without_printed_lines_is_read_cell_by_cell() {
 fn a_ruled_table_is_read_cell_by_cell() {
     if let Some(doc) = document_json("lab/lab_table_ruled.pgm", ruled_only()) {
         assert_cells_as_printed("ruled", &serde_json::from_str(&doc).unwrap());
+    }
+}
+
+/// A second printed table on the page keeps its label once the first one has been
+/// read: one too short for the finder is known by its lines, and one the finder
+/// took is not given to the text block around it.
+#[test]
+fn a_second_ruled_table_keeps_its_label() {
+    let Some((r, dict)) = load() else { return };
+    let p = corpus().join("lab/lab_table_ruled.pgm");
+    let bytes = std::fs::read(&p).expect("the fixture is readable");
+    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).expect("a PGM");
+    let ink = |y: usize| {
+        grey[y * w..(y + 1) * w]
+            .iter()
+            .filter(|&&p| p < 128)
+            .count()
+    };
+    // The printed lines across the page: top, under the head, bottom.
+    let lines: Vec<usize> = (1..h)
+        .filter(|&y| ink(y) > w / 2 && ink(y - 1) <= w / 2)
+        .collect();
+    assert_eq!(lines.len(), 3);
+    let row = (lines[2] - lines[0]) / 7;
+    for rows in [2, 7] {
+        let mut page = grey.clone();
+        page.resize(w * (h + 150), 255);
+        page.extend_from_slice(&grey[(lines[0] - 2) * w..(lines[0] + rows * row) * w]);
+        page.extend_from_slice(&grey[(lines[2] - 2) * w..(lines[2] + 6) * w]);
+        page.resize(page.len() + 60 * w, 255);
+        let height = page.len() / w;
+        let doc = r
+            .recognize_document_with_options(&page, w, height, dict.as_ref(), None, ruled_only())
+            .expect("the page is recognized");
+        let doc: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let regions = doc["pages"][0]["regions"].as_array().unwrap();
+        let found: Vec<_> = regions
+            .iter()
+            .filter(|r| r["type"] == "table")
+            .map(|r| r["rows"].as_u64().unwrap() as usize)
+            .collect();
+        assert_eq!(found, [7, rows]);
     }
 }
 

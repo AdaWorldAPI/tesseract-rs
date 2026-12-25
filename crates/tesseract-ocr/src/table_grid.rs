@@ -54,7 +54,7 @@ pub struct FoundTable {
     pub rows: Vec<(usize, usize)>,
     /// The spaces alone do not prove a table: there are two columns only, as in
     /// a letterhead, or every column is wide enough for text, as in a row of
-    /// captions. A column of values ([`holds_values`]) or printed lines do.
+    /// captions, or filled like text set in narrow columns. A column of values ([`holds_values`]) or printed lines do.
     pub unproven: bool,
 }
 
@@ -169,23 +169,29 @@ fn cell_in(row: &Row, col: Span) -> Option<Span> {
     Some((first.0, inside.next_back().map_or(first.1, |c| c.1)))
 }
 
+/// How much of `col` its cells fill, at the median.
+fn fill(rows: &[Row], col: Span) -> f32 {
+    let mut cells: Vec<usize> = rows
+        .iter()
+        .filter_map(|r| cell_in(r, col))
+        .map(|s| s.1 - s.0)
+        .collect();
+    cells.sort_unstable();
+    cells.get(cells.len() / 2).copied().unwrap_or(0) as f32 / (col.1 - col.0) as f32
+}
+
+/// Whether running text fits into `col`.
+fn is_wide(col: Span, text: f32) -> bool {
+    (col.1 - col.0) as f32 >= PROSE_WIDTH * text
+}
+
 /// Whether `cols` look like text set in columns: more than half of them are
 /// wide enough for running text and filled by it. (One of two may be: the long
 /// labels of a list, whose values are checked once they are read.)
 fn is_prose(rows: &[Row], cols: &[Span], text: f32) -> bool {
     let filled = cols
         .iter()
-        .filter(|c| {
-            let width = (c.1 - c.0) as f32;
-            let mut cells: Vec<usize> = rows
-                .iter()
-                .filter_map(|r| cell_in(r, **c))
-                .map(|s| s.1 - s.0)
-                .collect();
-            cells.sort_unstable();
-            let median = cells.get(cells.len() / 2).copied().unwrap_or(0) as f32;
-            width >= PROSE_WIDTH * text && median >= PROSE_FILL * width
-        })
+        .filter(|c| is_wide(**c, text) && fill(rows, **c) >= PROSE_FILL)
         .count();
     2 * filled > cols.len()
 }
@@ -281,7 +287,7 @@ pub fn find_tables(binary: &[u8], w: usize, h: usize) -> Vec<FoundTable> {
             unproven: cols.len() == 2
                 || cols
                     .iter()
-                    .all(|c| (c.1 - c.0) as f32 >= PROSE_WIDTH * text),
+                    .all(|&c| is_wide(c, text) || fill(&rows[i..j], c) >= PROSE_FILL),
         });
     }
     out.sort_by_key(|t| t.rect.top);
@@ -411,6 +417,17 @@ mod tests {
         ];
         assert!(find_tables(&page(&captions, 24), W, H)[0].unproven);
         assert!(!find_tables(&page(&LAB, 40), W, H)[0].unproven);
+    }
+
+    /// Text in columns too narrow for [`is_prose`] fills them all the same.
+    #[test]
+    fn text_in_narrow_columns_is_unproven() {
+        let line: &[(usize, usize)] = &[(40, 9), (220, 8), (400, 9)];
+        let short: &[(usize, usize)] = &[(40, 7), (220, 9), (400, 8)];
+        let rows = [line, short, line, short, line];
+        let found = find_tables(&page(&rows, 24), W, H);
+        assert_eq!(found[0].cols(), 3, "the spaces alone look like a table");
+        assert!(found[0].unproven);
     }
 
     #[test]
