@@ -27,7 +27,8 @@ use tesseract_ogar::reasoning::{SentenceBelief, SentenceReasoner};
 use tesseract_ogar::recall::{recall, Recalled, TextMemory};
 use tesseract_ogar::sentences::assemble_sentences;
 use tesseract_ogar::{
-    binarize_mode_for, straighten, OcrExecError, OcrExecutor, OcrRequest, OcrResponse, Straightened,
+    best_turn, binarize_mode_for, may_be_turned, straighten_turned, OcrExecError, OcrExecutor,
+    OcrRequest, OcrResponse, Straightened, Turn,
 };
 use tesseract_paperless::archive_meta::Collection;
 use tesseract_paperless::blobs::{BlobError, PutOutcome};
@@ -861,6 +862,9 @@ fn replace_word(
 /// `routes::placed_words`), so the stored boxes must stay in the original's
 /// frame. A page that needs neither correction is recognized as before, byte
 /// for byte.
+///
+/// A page with little readable text gets tried in the other three
+/// directions ([`upright`]); its boxes still lie on the original.
 fn recognize_page(
     executor: &OcrExecutor,
     english: Option<English<'_>>,
@@ -868,11 +872,21 @@ fn recognize_page(
     w: usize,
     h: usize,
 ) -> Result<(String, Option<EnglishPage>), IngestError> {
-    let straightened = straighten(grey, w, h, true, true);
-    let (page, pw, ph) = straightened
-        .as_ref()
-        .map_or((grey, w, h), |s| (s.grey.as_slice(), s.w, s.h));
-    let (mut doc_json, words) = recognize_raster(executor, page, pw, ph)?;
+    let read = |turn: Turn| {
+        let straightened = straighten_turned(grey, w, h, turn);
+        let (page, pw, ph) = straightened
+            .as_ref()
+            .map_or((grey, w, h), |s| (s.grey.as_slice(), s.w, s.h));
+        let (doc_json, words) = recognize_raster(executor, page, pw, ph)?;
+        Ok::<_, IngestError>((straightened, doc_json, words))
+    };
+    let (mut straightened, mut doc_json, mut words) = read(Turn::None)?;
+    if may_be_turned(&words) {
+        let turn = upright(executor, &words, grey, w, h)?;
+        if turn != Turn::None {
+            (straightened, doc_json, words) = read(turn)?;
+        }
+    }
     if let Some(s) = &straightened {
         doc_json = restore_frame(s, &doc_json, w, h)?;
     }
@@ -903,6 +917,32 @@ fn recognize_page(
     Ok((doc_json, Some(read)))
 }
 
+/// The direction a page has to be turned in to be read: tried on the
+/// page as it is, without straightening, which is enough to tell.
+fn upright(
+    executor: &OcrExecutor,
+    as_is: &tesseract_ogar::DocPage,
+    grey: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<Turn, IngestError> {
+    let tried = std::thread::scope(|scope| {
+        let runs = Turn::OTHERS.map(|turn| {
+            scope.spawn(move || {
+                let (page, w, h) = turn.apply(grey, w, h);
+                recognize_raster(executor, &page, w, h).map(|(_, words)| (turn, words))
+            })
+        });
+        runs.into_iter()
+            .map(|r| {
+                r.join()
+                    .unwrap_or_else(|_| Err(IngestError::Task("reading a turned page".into())))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    Ok(best_turn(as_is, &tried))
+}
+
 /// Rewrite a `doc.v1` JSON from the straightened page's frame into the
 /// original's: every `bbox`, every `baseline` (taken at its line's horizontal
 /// centre) and the page's own size.
@@ -931,6 +971,11 @@ fn restore_value(page: &Straightened, v: &mut Value) {
     match v {
         Value::Object(map) => {
             if let Some(b) = map.get("bbox").and_then(bbox_of) {
+                // On the original, the baseline of a page read sideways is not
+                // a height any more.
+                if page.turn().is_quarter() {
+                    map.remove("baseline");
+                }
                 if let Some(baseline) = map.get("baseline").and_then(Value::as_f64) {
                     let (_, y) = page.to_source((b[0] + b[2]) / 2.0, baseline);
                     map.insert("baseline".into(), Value::from((y * 10.0).round() / 10.0));
@@ -1636,7 +1681,7 @@ pub(crate) mod tests {
         // gate declines and the trapezoid step corrects the page.
         for (name, deskewed) in [("skew_m025", true), ("skew_p050", false)] {
             let (grey, w, h) = page(&format!("quality/{name}.pgm"));
-            let s = straighten(&grey, w, h, true, true).expect("tilted");
+            let s = straighten_turned(&grey, w, h, Turn::None).expect("tilted");
             assert_eq!(
                 (s.deskewed(), s.rectified()),
                 (deskewed, !deskewed),
@@ -1661,6 +1706,55 @@ pub(crate) mod tests {
                 unmapped < mapped - 0.1,
                 "{name}: unmapped boxes cover {unmapped:.3}"
             );
+        }
+    }
+
+    /// The English model with its dictionaries, as the archive loads it.
+    fn english_executor() -> OcrExecutor {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/model");
+        let model = |n: &str| root.join(format!("eng.{n}"));
+        let (net, chars, codes) = (
+            model("lstm"),
+            model("lstm-unicharset"),
+            model("lstm-recoder"),
+        );
+        OcrExecutor::from_data_paths(
+            &net,
+            &chars,
+            &codes,
+            Some(&model("lstm-word-dawg")),
+            Some(&model("lstm-punc-dawg")),
+            Some(&model("lstm-number-dawg")),
+        )
+        .expect("model")
+    }
+
+    /// A page lying on its side or upside down reads like the upright one, and
+    /// its boxes lie on the page as it was sent.
+    /// Disable: skip the `may_be_turned` branch in `recognize_page`, or drop
+    /// `self.turn.to_source` in `Straightened::to_source`.
+    #[test]
+    fn a_turned_page_is_read_the_right_way_up() {
+        let executor = english_executor();
+        let page =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/pages/page_01.pgm");
+        let bytes = std::fs::read(page).expect("fixture");
+        let (grey, w, h) = tesseract_ogar::parse_pgm(&bytes).expect("PGM");
+        let read = |grey: &[u8], w, h| {
+            let (json, _) = recognize_page(&executor, None, grey, w, h).expect("recognized");
+            let doc: Value = serde_json::from_str(&json).expect("JSON");
+            let page = &doc["pages"][0];
+            assert_eq!((&page["width"], &page["height"]), (&w.into(), &h.into()));
+            let text = page["plain_text"].as_str().expect("text").to_string();
+            (text, ink_under_words(&json, grey, w, h))
+        };
+        let (upright, covered) = read(&grey, w, h);
+        assert!(upright.contains("The old clock"));
+        for turn in Turn::OTHERS {
+            let (turned, tw, th) = turn.apply(&grey, w, h);
+            let (text, ink) = read(&turned, tw, th);
+            assert_eq!(text, upright, "{turn:?}");
+            assert!(ink > covered - 0.03, "{turn:?}: {ink} of {covered}");
         }
     }
 

@@ -939,7 +939,7 @@ impl DocumentListItem {
             snippet_html: None,
             page_count: r.page_count,
             confidence: confidence_str(r.mean_confidence, text),
-            low_confidence: r.low_confidence,
+            low_confidence: unreadable(r.low_confidence, r.mean_confidence, text),
             preview_href: String::new(),
             detail_href: String::new(),
         }
@@ -956,6 +956,20 @@ impl DocumentListItem {
         self.preview_href = href;
         self
     }
+}
+
+/// Whether a document with words is marked unreadable. The stored flag is of
+/// the version that read it; the limit is applied here too, so documents read
+/// before it was raised are marked as well.
+fn unreadable(flagged: bool, mean_confidence: u32, text: &str) -> bool {
+    let limit = tesseract_ogar::LOW_CONFIDENCE_THRESHOLD;
+    flagged || (!text.trim().is_empty() && (mean_confidence as f32) < limit)
+}
+
+/// Whether the document was read in English: facts were looked for, which only
+/// an English reading does.
+fn read_in_english(row: &DocumentRow) -> bool {
+    row.spo_json.is_some()
 }
 
 fn confidence_str(mean_confidence: u32, text: &str) -> String {
@@ -2689,6 +2703,7 @@ async fn document_detail_page(
         .unwrap_or_default()
         .into_iter()
         .partition(|r| r.applied);
+    let in_english = read_in_english(&row);
     render(&DocumentDetailTemplate {
         groups: kind_groups(&defs, &assigns),
         reviewed,
@@ -2714,7 +2729,7 @@ async fn document_detail_page(
         source: row.source,
         page_count: row.page_count,
         confidence: confidence_str(row.mean_confidence, &text),
-        low_confidence: row.low_confidence,
+        low_confidence: unreadable(row.low_confidence, row.mean_confidence, &text),
         ingested_at: format_unix_ms(row.ingested_at_unix_ms),
         text,
         regions,
@@ -2724,7 +2739,7 @@ async fn document_detail_page(
         recalled,
         from_inbox,
         has_original,
-        read_in_english: row.spo_json.is_some(),
+        read_in_english: in_english,
         preview_available,
         customer,
         customer_choices: scope.choices(),
@@ -3361,36 +3376,86 @@ async fn document_read_again(
         customer,
         now_unix_ms(),
     );
-    let scope = scope_of(&state, caller.as_ref());
     tokio::spawn(async move {
-        let lock = || async {
-            lock_visible(&state, &scope, &hash, Lifecycle::Live)
-                .await
-                .ok()
-        };
-        let status = match read_again(&state, &key, bytes, &row, lang, lock).await {
-            Ok(()) => {
-                record(
-                    &state,
-                    caller.as_ref(),
-                    &hash,
-                    HistoryAction::ReadAgain,
-                    lang.as_str(),
-                )
-                .await;
-                state.replicate_metadata();
-                TaskStatus::Stored { hash }
-            }
-            Err(IngestError::Hidden) => TaskStatus::Failed {
-                message: "the document is no longer in the archive".into(),
-            },
-            Err(e) => TaskStatus::Failed {
-                message: format!("reading the document again failed: {e}"),
-            },
-        };
+        let status = read_again_status(&state, caller.as_ref(), &key, &row, bytes, lang).await;
         state.tasks.finish(id, status, now_unix_ms());
     });
     Ok(Redirect::to(&format!("/tasks/{id}")))
+}
+
+/// Read one loaded document again, record it, and say how it went.
+async fn read_again_status(
+    state: &Arc<AppState>,
+    caller: Option<&Extension<Caller>>,
+    key: &ContentSha256,
+    row: &DocumentRow,
+    bytes: Vec<u8>,
+    lang: OcrLang,
+) -> TaskStatus {
+    let hash = &row.content_sha256_hex;
+    let scope = scope_of(state, caller);
+    let lock = || async {
+        lock_visible(state, &scope, hash, Lifecycle::Live)
+            .await
+            .ok()
+    };
+    match read_again(state, key, bytes, row, lang, lock).await {
+        Ok(()) => {
+            let action = HistoryAction::ReadAgain;
+            record(state, caller, hash, action, lang.as_str()).await;
+            state.replicate_metadata();
+            TaskStatus::Stored { hash: hash.clone() }
+        }
+        Err(IngestError::Hidden) => TaskStatus::Failed {
+            message: "the document is no longer in the archive".into(),
+        },
+        Err(e) => TaskStatus::Failed {
+            message: format!("reading the document again failed: {e}"),
+        },
+    }
+}
+
+/// Read several documents again, one after the other in the background, with
+/// one task each. The caller has checked that every one may be seen; each is
+/// checked again when its turn comes. A document keeps the language it was
+/// read in (see [`read_in_english`]).
+async fn read_many_again(
+    state: Arc<AppState>,
+    caller: Option<Extension<Caller>>,
+    hashes: Vec<String>,
+) -> Result<Redirect, Response> {
+    let mut queue = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        let row = state.store.get(&hash).await.map_err(|e| store_fail(&e))?;
+        let name = row.and_then(|r| r.filename).unwrap_or_else(|| hash.clone());
+        let customer = state.store.meta().customer_of(&hash).await;
+        let customer = customer.map_err(|e| store_fail(&e))?;
+        queue.push((hash, name, customer));
+    }
+    let queue: Vec<(String, u64)> = queue
+        .into_iter()
+        .map(|(hash, name, customer)| (hash, state.tasks.start(name, customer, now_unix_ms())))
+        .collect();
+    tokio::spawn(async move {
+        for (hash, id) in queue {
+            let loaded = load_original(&state, caller.as_ref(), &hash).await.ok();
+            let status = match loaded.zip(ContentSha256::from_hex(&hash)) {
+                Some(((row, bytes), key)) => {
+                    let lang = if read_in_english(&row) {
+                        OcrLang::Eng
+                    } else {
+                        OcrLang::Deu
+                    };
+                    read_again_status(&state, caller.as_ref(), &key, &row, bytes, lang).await
+                }
+                None => TaskStatus::Failed {
+                    message: "the original of this document is not available".into(),
+                },
+            };
+            state.tasks.finish(id, status, now_unix_ms());
+        }
+    });
+    Ok(Redirect::to("/tasks"))
 }
 
 /// Take a document out of the trash and open it.
@@ -3927,6 +3992,8 @@ enum BulkAction {
     Remove(MetaKind, u32),
     /// Move to the trash.
     Trash,
+    /// Read the text of the originals again.
+    ReadAgain,
 }
 
 /// A parsed bulk edit form.
@@ -3941,7 +4008,7 @@ struct BulkRequest {
 }
 
 /// Parse the bulk form: `hash` once per selected document, `action`
-/// (`assign`, `remove` or `trash`), `target` (`<kind>:<id>`, for assign and
+/// (`assign`, `remove`, `trash` or `read_again`), `target` (`<kind>:<id>`, for assign and
 /// remove) and `back` (the list's query string). Everything is checked before
 /// anything is locked or written.
 fn parse_bulk(body: &[u8]) -> Result<BulkRequest, String> {
@@ -3993,6 +4060,7 @@ fn parse_bulk(body: &[u8]) -> Result<BulkRequest, String> {
             BulkAction::Remove(k, id)
         }
         Some("trash") => BulkAction::Trash,
+        Some("read_again") => BulkAction::ReadAgain,
         other => return Err(format!("unknown action {other:?}")),
     };
     // `back` is appended to a fixed path, so only query-string characters are
@@ -4030,6 +4098,10 @@ async fn documents_bulk(
     for hash in &req.hashes {
         held.push(lock_visible(&state, &scope, hash, Lifecycle::Live).await?);
     }
+    if req.action == BulkAction::ReadAgain {
+        drop(held);
+        return read_many_again(state, caller, req.hashes).await;
+    }
     let meta = state.store.meta();
     match req.action {
         BulkAction::Assign(kind, id) => meta
@@ -4044,6 +4116,7 @@ async fn documents_bulk(
             .trash_many(&req.hashes, now_unix_ms(), view_owner(caller.as_ref()))
             .await
             .map_err(|e| meta_fail(&e))?,
+        BulkAction::ReadAgain => unreachable!("handled above"),
     }
     let (action, detail) = match req.action {
         BulkAction::Assign(kind, id) => (
@@ -4055,6 +4128,7 @@ async fn documents_bulk(
             definition_detail(&state, kind, id).await,
         ),
         BulkAction::Trash => (HistoryAction::Trashed, String::new()),
+        BulkAction::ReadAgain => unreachable!("handled above"),
     };
     record_many(&state, caller.as_ref(), &req.hashes, action, &detail).await;
     drop(held);
@@ -6266,6 +6340,16 @@ mod tests {
         assert_eq!(confidence_str(0, "hello"), "0");
     }
 
+    /// Below 93 a document is unreadable, also when the flag stored with it says
+    /// otherwise; one without words is not. Disable: return `flagged`.
+    #[test]
+    fn below_93_is_marked_unreadable() {
+        assert!(unreadable(false, 92, "text"));
+        assert!(!unreadable(false, 93, "text"));
+        assert!(unreadable(true, 97, "one bad page"));
+        assert!(!unreadable(false, 0, " "));
+    }
+
     /// An empty-text page shows the placeholder regardless of the stored
     /// confidence number (which is meaningless with no words to average).
     #[test]
@@ -6572,6 +6656,34 @@ mod tests {
         assert_eq!((hits("clock"), hits("Stadtwerke")), (1, 0));
         let (_, _, page) = send(&h, get_req(&format!("/documents/{hash}"))).await;
         assert!(page.contains("Neu gelesen"), "recorded in the history");
+    }
+
+    /// Reading again from the list: every selected document gets a task, a
+    /// missing original fails only its own, and a foreign one refuses all.
+    /// Disable: read only the first of the queue in `read_many_again`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn several_documents_are_read_again_at_once() {
+        let h = harness().await;
+        let gone = seed_named(&h, "gone.pgm", 1).await;
+        let hash = seed_misread(&h).await;
+        let body = bulk_body(&[&gone, &hash], "action=read_again");
+        let (status, location, body) = send(&h, post_form("/documents/bulk", &body)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location.as_deref(), Some("/tasks"));
+        let mut done = Vec::new();
+        for id in 1..=2 {
+            wait_for_task(&h, id).await;
+            let task = h.state.tasks.get(id, &crate::customers::Scope::All);
+            done.push(task.expect("task").status);
+        }
+        assert!(
+            done.contains(&TaskStatus::Stored { hash: hash.clone() }),
+            "{done:?}"
+        );
+        let failed = |t: &TaskStatus| matches!(t, TaskStatus::Failed { .. });
+        assert_eq!(done.iter().filter(|t| failed(t)).count(), 1, "{done:?}");
+        let row = h.state.store.get(&hash).await.expect("get").expect("row");
+        assert!(!row.text().expect("text").contains("Stadtwerke"));
     }
 
     /// If the search index cannot be written, the document keeps its old text.

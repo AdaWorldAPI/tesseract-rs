@@ -7,7 +7,7 @@
 
 use std::io::Cursor;
 
-use image::{ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 /// Hard ceiling on a single decoded dimension.
 const MAX_DIM: u32 = 20_000;
@@ -32,7 +32,8 @@ pub fn decode_grey(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
 }
 
 /// Decode `bytes` with every limit [`decode_grey`] enforces, keeping the
-/// image's own channels (colour, alpha).
+/// image's own channels (colour, alpha). A phone photo is turned as its
+/// orientation mark says, the way a browser shows it.
 ///
 /// # Errors
 /// As [`decode_grey`].
@@ -46,9 +47,16 @@ pub fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
 
-    let dynimg = reader.decode().map_err(|e| {
+    let refused = |e: image::ImageError| {
         format!("could not decode image (PNG, JPEG, WebP, TIFF, GIF, BMP, PNM supported): {e}")
-    })?;
+    };
+    let mut decoder = reader.into_decoder().map_err(refused)?;
+    if decoder.total_bytes() > MAX_DECODE_ALLOC {
+        return Err("image too large to decode".to_string());
+    }
+    // An unreadable mark is ignored; the page is still read.
+    let mark = decoder.orientation().ok();
+    let mut dynimg = DynamicImage::from_decoder(decoder).map_err(refused)?;
 
     let (w, h) = (dynimg.width() as usize, dynimg.height() as usize);
     if w == 0 || h == 0 {
@@ -64,12 +72,35 @@ pub fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
         ));
     }
 
+    if let Some(mark) = mark {
+        dynimg.apply_orientation(mark);
+    }
     Ok(dynimg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone stores the photo as the sensor saw it and marks how to turn it.
+    /// Disable: drop `apply_orientation`.
+    #[test]
+    fn a_phone_photo_is_turned_as_its_mark_says() {
+        use image::ImageEncoder as _;
+        // Dark left half; mark 6: to be shown a quarter turn clockwise.
+        let photo = image::GrayImage::from_fn(32, 16, |x, _| image::Luma([u8::from(x > 15) * 255]));
+        let mark: &[u8] = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+        encoder.set_exif_metadata(mark.to_vec()).expect("mark");
+        encoder
+            .write_image(photo.as_raw(), 32, 16, image::ExtendedColorType::L8)
+            .expect("jpeg");
+        let (grey, w, h) = decode_grey(&bytes).expect("decodes");
+        assert_eq!((w, h), (16, 32));
+        assert!(grey[2 * w + 8] < 60, "the dark half is on top");
+        assert!(grey[29 * w + 8] > 200);
+    }
 
     /// A 1x1 truncated byte stream is not any supported format — the sniff
     /// step itself must fail, not panic.

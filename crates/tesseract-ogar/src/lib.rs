@@ -189,7 +189,11 @@ pub use tesseract_ocr::parse_pgm;
 /// Fold, rotation and trapezoid correction without cropping, plus the map from a
 /// straightened box back to the original page, re-exported so a caller can
 /// straighten a page before [`OcrRequest::RecognizeDocument`].
-pub use tesseract_ocr::straighten::{straighten, Straightened};
+pub use tesseract_ocr::straighten::{straighten, straighten_turned, Straightened};
+/// The confidence below which a page counts as unreadable.
+pub use tesseract_ocr::structured::LOW_CONFIDENCE_THRESHOLD;
+/// Finding out which way up a page is.
+pub use tesseract_ocr::turn::{best_turn, may_be_turned, Turn};
 
 /// One typed request per declared OGAR OCR capability. Plain Rust types,
 /// zero serialization — see the module docs.

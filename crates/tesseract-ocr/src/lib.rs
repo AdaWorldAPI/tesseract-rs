@@ -47,6 +47,8 @@ pub mod structured;
 pub mod table_grid;
 pub mod textline;
 pub mod threshold;
+/// Which way up a page is.
+pub mod turn;
 pub mod xy_cut;
 
 pub use binreduce::{

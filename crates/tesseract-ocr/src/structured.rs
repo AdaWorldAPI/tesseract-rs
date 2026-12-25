@@ -272,15 +272,18 @@ pub fn mean_word_confidence(page: &DocPage) -> Option<f32> {
 }
 
 /// The mean-confidence floor below which a page is flagged `low_confidence`
-/// in `doc.v1` — a **heuristic**, deliberately conservative, NOT calibrated
-/// against a labelled handwriting corpus. `eng.lstm` is a PRINT-trained model
+/// in `doc.v1` and counts as unreadable. The network answers nonsense with high
+/// confidence: over 39 test pages every page read correctly has 94.7 or more, and
+/// 9 readings of pages lying on their side or upside down have 85.4 to 90.5
+/// (nonsense of single letters reaches 93.6, see [`crate::turn`]).
+/// `eng.lstm` is a PRINT-trained model
 /// (Tesseract's CTC-LSTM has no handwriting support in the standard tessdata),
 /// so a handwritten or otherwise unreadable page produces confidently-shaped
 /// but low-certainty garbage; this floor lets a consumer surface "the model is
 /// not confident — this may be handwriting / low-res / not printed text"
 /// instead of returning the garbage silently. Tune per deployment; the raw
 /// `mean_conf` value is always emitted so a consumer can apply its own gate.
-pub const LOW_CONFIDENCE_THRESHOLD: f32 = 65.0;
+pub const LOW_CONFIDENCE_THRESHOLD: f32 = 93.0;
 
 /// Internal emit unit shared by both renderers: the `type` string, the
 /// region bbox, and the owned line indices.

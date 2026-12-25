@@ -20,6 +20,7 @@ use crate::fold::{detect_fold, flatten_fold, Fold, FoldStep};
 use crate::rectify::{auto_rectify_traced, ShearStep};
 use crate::shadow::lift_shadow;
 use crate::squeeze::{detect_squeeze, widen, Squeeze, SqueezeStep};
+use crate::turn::Turn;
 
 /// Samples per box edge in [`Straightened::box_to_source`].
 const EDGE_STEPS: usize = 8;
@@ -45,6 +46,8 @@ pub struct Straightened {
     /// Its height; may exceed the source's.
     pub h: usize,
     source: (usize, usize),
+    /// How the page was turned before everything else.
+    turn: Turn,
     /// The columns whose shadow was lifted.
     lit: Option<std::ops::Range<usize>>,
     fold: Option<FoldStep>,
@@ -64,7 +67,7 @@ impl Straightened {
     /// page: in its shadow, or where the paper bends.
     #[must_use]
     pub fn in_fold(&self, x: f64, y: f64) -> bool {
-        let (x, _) = self.to_source(x, y);
+        let (x, _) = self.to_turned(x, y);
         let shaded = self
             .lit
             .as_ref()
@@ -102,6 +105,18 @@ impl Straightened {
     /// the source where the canvas was expanded.
     #[must_use]
     pub fn to_source(&self, x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = self.to_turned(x, y);
+        self.turn.to_source(x, y, self.source.0, self.source.1)
+    }
+
+    /// How the page was turned before it was straightened.
+    #[must_use]
+    pub fn turn(&self) -> Turn {
+        self.turn
+    }
+
+    /// The position on the turned page, before any straightening.
+    fn to_turned(&self, x: f64, y: f64) -> (f64, f64) {
         let y = self.shears.iter().rev().fold(y, |y, s| s.to_source_y(x, y));
         let (x, y) = self.unrotate(x, y);
         let x = self.squeeze.as_ref().map_or(x, |s| s.to_source_x(x));
@@ -174,6 +189,7 @@ pub fn straighten(
         w,
         h,
         source: (w, h),
+        turn: Turn::None,
         lit: None,
         fold: None,
         squeeze: None,
@@ -218,6 +234,33 @@ pub fn straighten(
         }
     }
     page.changed().then_some(page)
+}
+
+/// Turn a page the right way up, then [`straighten`] it fully. `None` when
+/// nothing changed.
+#[must_use]
+pub fn straighten_turned(grey: &[u8], w: usize, h: usize, turn: Turn) -> Option<Straightened> {
+    if turn == Turn::None {
+        return straighten(grey, w, h, true, true);
+    }
+    let (turned, tw, th) = turn.apply(grey, w, h);
+    let page = straighten(&turned, tw, th, true, true).unwrap_or(Straightened {
+        grey: turned,
+        w: tw,
+        h: th,
+        source: (w, h),
+        turn,
+        lit: None,
+        fold: None,
+        squeeze: None,
+        rotation: None,
+        shears: Vec::new(),
+    });
+    Some(Straightened {
+        source: (w, h),
+        turn,
+        ..page
+    })
 }
 
 /// Detect the skew as leptonica does and rotate on a canvas large enough to
@@ -397,6 +440,7 @@ mod tests {
             w: 400,
             h: 300,
             source: (400, 300),
+            turn: Turn::None,
             lit: None,
             fold: Some(flatten_fold(&blank, Fold::for_test(400, 300, -60.0)).2),
             squeeze: None,
@@ -422,6 +466,7 @@ mod tests {
             w: 400,
             h: 300,
             source: (400, 300),
+            turn: Turn::None,
             lit: Some(330..400),
             fold: None,
             squeeze: None,

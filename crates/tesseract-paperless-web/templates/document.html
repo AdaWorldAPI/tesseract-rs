@@ -104,7 +104,7 @@
     <span>{{ mime }}</span>
     <span>{{ source }}</span>
     <span>{{ page_count }} {% if page_count == 1 %}{{ self.t("page") }}{% else %}{{ self.t("pages") }}{% endif %}</span>
-    <span>{{ self.t("confidence") }} {{ confidence }}{% if low_confidence %} <span class="low-conf">({{ self.t("low") }})</span>{% endif %}</span>
+    <span>{{ self.t("confidence") }} {{ confidence }}{% if low_confidence %} <span class="low-conf">({{ self.t("unreadable") }})</span>{% endif %}</span>
     <span>{{ self.t("ingested") }} {{ ingested_at }}</span>
     <span class="hash">{{ hash_hex }}</span>
     <a href="/documents?more_like={{ hash_hex }}">{{ self.t("More like this") }}</a>

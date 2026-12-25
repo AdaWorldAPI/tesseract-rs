@@ -190,7 +190,7 @@ pub fn de(en: &str) -> Option<&'static str> {
         "page" => "Seite",
         "pages" => "Seiten",
         "confidence" => "Konfidenz",
-        "low confidence" => "niedrige Konfidenz",
+        "unreadable" => "unlesbar",
         "Inbox pages" => "Seiten des Eingangs",
         "Newer" => "Neuere",
         "Older" => "Ältere",
@@ -239,7 +239,6 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Upload a document" => "Dokument hochladen",
         // document
         "All documents" => "Alle Dokumente",
-        "low" => "niedrig",
         "ingested" => "erfasst",
         "Download original" => "Original herunterladen",
         "Preview of the original" => "Vorschau des Originals",
