@@ -33,7 +33,14 @@
 //!    short `"Summe: 1.234,00"` sitting in the footer band would be
 //!    misclassified as page furniture and stripped from the document, when
 //!    it is exactly the content a downstream consumer wants kept.
-//! 4. **Page-number extraction.** Among the qualifying lines, the value is
+//! 4. **Set apart from the text.** A running header or footer stands away from
+//!    the body. A line in a band that continues into the text beyond the band
+//!    at the page's own line spacing ([`runs_into_body`]) is the first or last
+//!    line of that text, not furniture. On a sheet of eight columns printed up
+//!    to the edge, the first line of every column used to be pulled out of its
+//!    column into one "header". A line shaped like a page number stays
+//!    furniture however close it stands.
+//! 5. **Page-number extraction.** Among the qualifying lines, the value is
 //!    read from whichever line's text matches a page-number shape (see
 //!    below), preferring a **footer** match over a **header** match (page
 //!    numbers live in the footer far more often than the header), and the
@@ -78,6 +85,13 @@ pub const MAX_FURNITURE_TEXT_CHARS: usize = 60;
 /// Parsed page numbers above this are rejected as spurious.
 pub const MAX_PAGE_NUMBER: u32 = 9999;
 
+/// Two lines belong together when their middles are at most this many of the
+/// page's usual line spacings apart.
+const MAX_BODY_SPACING: f64 = 1.5;
+
+/// Fewer neighbouring lines than this say nothing about the line spacing.
+const MIN_SPACINGS: usize = 3;
+
 /// Amount labels that veto furniture classification even inside a band —
 /// invoices print totals near the page bottom; without this guard a short
 /// totals line reads as a footer and gets stripped.
@@ -120,6 +134,14 @@ pub fn detect_page_furniture(page: &DocPage) -> PageFurniture {
     let mut header_candidates: Vec<(usize, Option<u32>)> = Vec::new();
     let mut footer_candidates: Vec<(usize, Option<u32>)> = Vec::new();
 
+    let below: Vec<_> = (0..page.lines.len())
+        .map(|i| neighbour(&page.lines, i, Band::Header))
+        .collect();
+    let above: Vec<_> = (0..page.lines.len())
+        .map(|i| neighbour(&page.lines, i, Band::Footer))
+        .collect();
+    let spacing = line_spacing(&below);
+
     for (idx, line) in page.lines.iter().enumerate() {
         let Some(band) = classify_band(line.bbox, header_bottom, footer_top, page_bottom) else {
             continue;
@@ -135,6 +157,15 @@ pub fn detect_page_furniture(page: &DocPage) -> PageFurniture {
             continue;
         }
         if has_amount_label(&lower) {
+            continue;
+        }
+        let toward_body = match band {
+            Band::Header => &below,
+            Band::Footer => &above,
+        };
+        let in_band =
+            |i: usize| classify_band(page.lines[i].bbox, header_bottom, footer_top, page_bottom);
+        if shape_number.is_none() && runs_into_body(idx, toward_body, spacing, in_band) {
             continue;
         }
 
@@ -170,6 +201,65 @@ pub fn detect_page_furniture(page: &DocPage) -> PageFurniture {
         page_number,
         page_number_line,
     }
+}
+
+/// The nearest line below (`Header`) or above (`Footer`) line `i` in the same
+/// column, and how far apart their middles are. Same column: they share at
+/// least half the width of the narrower one.
+fn neighbour(lines: &[DocLine], i: usize, from: Band) -> Option<(usize, f64)> {
+    let mid = |l: &DocLine| f64::from(l.bbox.1 + l.bbox.3) / 2.0;
+    let a = &lines[i];
+    lines
+        .iter()
+        .enumerate()
+        .filter(|&(j, b)| {
+            let shared = a.bbox.2.min(b.bbox.2) - a.bbox.0.max(b.bbox.0);
+            let narrower = (a.bbox.2 - a.bbox.0).min(b.bbox.2 - b.bbox.0);
+            j != i && shared > 0 && 2 * shared >= narrower
+        })
+        .map(|(j, b)| match from {
+            Band::Header => (j, mid(b) - mid(a)),
+            Band::Footer => (j, mid(a) - mid(b)),
+        })
+        .filter(|&(_, d)| d > 0.0)
+        .min_by(|x, y| x.1.total_cmp(&y.1))
+}
+
+/// The page's usual distance between neighbouring lines, or `None` when there
+/// are too few to tell.
+fn line_spacing(below: &[Option<(usize, f64)>]) -> Option<f64> {
+    let mut d: Vec<f64> = below.iter().flatten().map(|&(_, d)| d).collect();
+    if d.len() < MIN_SPACINGS {
+        return None;
+    }
+    d.sort_by(f64::total_cmp);
+    Some(d[d.len() / 2])
+}
+
+/// Whether band line `idx` continues, line by line at the usual spacing, into
+/// a line that is not in the band.
+fn runs_into_body(
+    idx: usize,
+    toward_body: &[Option<(usize, f64)>],
+    spacing: Option<f64>,
+    in_band: impl Fn(usize) -> Option<Band>,
+) -> bool {
+    let Some(spacing) = spacing else {
+        return false;
+    };
+    let band = in_band(idx);
+    let mut at = idx;
+    // Each step moves strictly towards the body, so this ends.
+    while let Some((next, d)) = toward_body[at] {
+        if d > MAX_BODY_SPACING * spacing {
+            return false;
+        }
+        if in_band(next) != band {
+            return true;
+        }
+        at = next;
+    }
+    false
 }
 
 /// Round `page_height * frac` to the nearest pixel — the vertical extent of
@@ -445,6 +535,59 @@ mod tests {
         assert_eq!(furniture.footer_lines, vec![0]);
         assert_eq!(furniture.page_number, Some(12));
         assert_eq!(furniture.page_number_line, Some(0));
+    }
+
+    /// `columns` columns of ten lines, 40 px apart, starting at `top`.
+    fn columns(columns: i32, top: i32) -> Vec<DocLine> {
+        (0..columns)
+            .flat_map(|c| {
+                (0..10).map(move |r| {
+                    let (l, t) = (20 + c * 190, top + r * 40);
+                    let b = (l, t, l + 170, t + 30);
+                    dl(b, vec![dw("text", b)])
+                })
+            })
+            .collect()
+    }
+
+    /// Text printed up to the page's edges keeps its first and last lines.
+    #[test]
+    fn columns_up_to_the_edge_keep_their_first_and_last_lines() {
+        let mut lines = columns(4, 10);
+        lines.extend(columns(4, 610));
+        let page = page_with_lines(lines);
+        // The bands do hold short lines: two at the top, one at the bottom.
+        let in_top = page.lines.iter().filter(|l| l.bbox.3 <= 80).count();
+        let in_foot = page.lines.iter().filter(|l| l.bbox.1 >= 920).count();
+        assert_eq!((in_top, in_foot), (8, 8));
+
+        let f = detect_page_furniture(&page);
+        assert!(f.header_lines.is_empty(), "{:?}", f.header_lines);
+        assert!(f.footer_lines.is_empty(), "{:?}", f.footer_lines);
+    }
+
+    /// A header of two lines and a footer that stand apart are still found,
+    /// and so is a page number set close under the text.
+    #[test]
+    fn furniture_apart_from_the_text_is_still_found() {
+        let mut lines = vec![
+            dl((20, 5, 300, 35), vec![dw("Report", (20, 5, 300, 35))]),
+            dl((20, 40, 300, 70), vec![dw("2026", (20, 40, 300, 70))]),
+        ];
+        lines.extend(columns(2, 200));
+        lines.push(dl(
+            (20, 940, 300, 970),
+            vec![dw("Draft", (20, 940, 300, 970))],
+        ));
+        let last = lines.len() - 1;
+        let f = detect_page_furniture(&page_with_lines(lines));
+        assert_eq!(f.header_lines, vec![0, 1]);
+        assert_eq!(f.footer_lines, vec![last]);
+
+        let mut lines = columns(1, 550);
+        lines.push(dl((90, 950, 110, 980), vec![dw("7", (90, 950, 110, 980))]));
+        let f = detect_page_furniture(&page_with_lines(lines));
+        assert_eq!(f.page_number, Some(7));
     }
 
     // --- shape parser unit coverage -----------------------------------

@@ -5198,3 +5198,16 @@ numbers: `docs/BOOK-FOLD-SELF-CALIBRATION.md`.
   dark paper edges read as ink; the memory (`recall`) beyond the fold.
 - **Operator: all algebra and API stay in this repository** (permissive licence).
   paperless-rs transcribes paperless-ngx, which is copyleft, and only consumes.
+
+## ★ Columns keep their first and last lines (2026-12-25)
+
+`page_furniture`: a short line in the top or bottom 8 % is furniture only when it
+stands apart from the text (more than 1.5 of the page's line spacings). Before, the
+first line of all eight columns of the resolution sheet became one "header" and the
+last lines were pulled out too, so the archive's text was out of order. In the
+archive's own order the small copy goes from 18.8 % to 13.5 % wrong characters.
+Page-number shapes stay furniture however close they stand.
+
+**A document keeps the text of the version that read it.** After an OCR change the
+archive looks unimproved until "Text neu lesen"; check the reading's date in the
+history before looking for a fault in the reader.
