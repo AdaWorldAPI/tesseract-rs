@@ -569,13 +569,17 @@ pub fn extract_table_grid(lines: &[&DocLine]) -> TableGrid {
         }
     }
     cuts.push(width);
-    let cols = cuts.len() - 1;
-    let col_of = |cx: i32| -> usize {
-        let p = (cx - x0).clamp(0, width as i32 - 1) as usize;
-        cuts.windows(2)
-            .position(|w| p >= w[0] && p < w[1])
-            .unwrap_or(cols - 1)
-    };
+    let borders: Vec<usize> = cuts.iter().map(|c| c + x0.max(0) as usize).collect();
+    table_grid_at(lines, &borders)
+}
+
+/// The grid of a table whose column borders are known: `borders` runs from left
+/// to right in page pixels, the two outer ones included. A word belongs to the
+/// column its middle lies in.
+pub(crate) fn table_grid_at(lines: &[&DocLine], borders: &[usize]) -> TableGrid {
+    let inner = &borders[1..borders.len() - 1];
+    let cols = inner.len() + 1;
+    let col_of = |cx: i32| inner.iter().filter(|&&b| cx >= b as i32).count();
 
     let mut cells = Vec::new();
     for (row, line) in lines.iter().enumerate() {
@@ -663,7 +667,7 @@ fn emit_table_json(out: &mut String, grid: &TableGrid) {
 ///   detector (`crate::page_furniture`).
 /// - `blocks` — layout blocks in READING ORDER (e.g. `crate::xy_cut` leaves as
 ///   top-down `(l, t, r, b)`); each remaining line joins the FIRST block
-///   containing its bbox center.
+///   containing its bbox center, a table before the text block around it.
 /// - `table_blocks` — parallel to `blocks`: `true` marks a block a table (its
 ///   region gets [`RegionKind::Table`] instead of [`RegionKind::Text`]). The
 ///   caller decides this on the FULL block bbox (see
@@ -703,10 +707,14 @@ pub fn build_regions(
         }
         let cx = (line.bbox.0 + line.bbox.2) / 2;
         let cy = (line.bbox.1 + line.bbox.3) / 2;
-        match blocks
-            .iter()
-            .position(|&(l, t, r, b)| cx >= l && cx < r && cy >= t && cy < b)
-        {
+        let is_table = |bi: &usize| table_blocks.get(*bi).copied().unwrap_or(false);
+        let holds = |bi: &usize| {
+            let (l, t, r, b) = blocks[*bi];
+            cx >= l && cx < r && cy >= t && cy < b
+        };
+        let mut around = (0..blocks.len()).filter(holds);
+        let first = around.clone().next();
+        match around.find(is_table).or(first) {
             Some(bi) => block_members[bi].push(i),
             None => orphans.push(i),
         }

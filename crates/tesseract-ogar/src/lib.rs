@@ -153,6 +153,7 @@ pub use tesseract_ocr::{decode_image, ImageDecodeError};
 /// is the adaptive per-pixel alternative for source pages a single global
 /// threshold under-serves (uneven illumination, aged scans). See
 /// [`tesseract_ocr::BinarizeMode`] for the full algorithm documentation.
+pub use tesseract_ocr::xy_cut::binarize_mode_for;
 pub use tesseract_ocr::BinarizeMode;
 
 /// The lines and words a [`DocPage`] is made of.

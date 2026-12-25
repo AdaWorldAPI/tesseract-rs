@@ -84,7 +84,7 @@ fn load() -> Option<(LstmRecognizer, Option<DictLite>)> {
     let lstm = std::fs::read(c.join("model/eng.lstm")).ok()?;
     let uni = std::fs::read_to_string(c.join("model/eng.lstm-unicharset")).ok()?;
     let rec = std::fs::read(c.join("model/eng.lstm-recoder")).ok()?;
-    let r = LstmRecognizer::from_components(&lstm, &uni, &rec).ok()?;
+    let r = LstmRecognizer::from_components(&lstm, &uni, &rec).expect("the model loads");
     let dict = match (
         std::fs::read(c.join("model/eng.lstm-word-dawg")),
         std::fs::read(c.join("model/eng.lstm-punc-dawg")),
@@ -108,8 +108,8 @@ fn recognize_fixture_opt(strip: bool) -> Option<serde_json::Value> {
         eprintln!("skipping: lab fixture absent (run corpus/gen/gen_lab_table.py)");
         return None;
     }
-    let bytes = std::fs::read(&p).ok()?;
-    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).ok()?;
+    let bytes = std::fs::read(&p).expect("the fixture is readable");
+    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).expect("the fixture is a PGM");
     let doc = r
         .recognize_document_with_options(
             &grey,
@@ -122,8 +122,8 @@ fn recognize_fixture_opt(strip: bool) -> Option<serde_json::Value> {
                 ..tesseract_ocr::DocumentOptions::default()
             },
         )
-        .ok()?;
-    serde_json::from_str(&doc.json).ok()
+        .expect("the fixture is recognized");
+    Some(serde_json::from_str(&doc.json).expect("doc.v1 is JSON"))
 }
 
 /// The NAIVE strip — applied to the grey page BEFORE calling in, which is
@@ -136,14 +136,14 @@ fn recognize_fixture_naive_strip() -> Option<serde_json::Value> {
     if !p.exists() {
         return None;
     }
-    let bytes = std::fs::read(&p).ok()?;
-    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).ok()?;
+    let bytes = std::fs::read(&p).expect("the fixture is readable");
+    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).expect("the fixture is a PGM");
     let grey = tesseract_ocr::strip_borders_page(&grey, w, h, tesseract_ocr::BinarizeMode::Otsu)
         .expect("strip_borders_page on the ruled fixture");
     let doc = r
         .recognize_document(&grey, w, h, dict.as_ref(), None)
-        .ok()?;
-    serde_json::from_str(&doc.json).ok()
+        .expect("the fixture is recognized");
+    Some(serde_json::from_str(&doc.json).expect("doc.v1 is JSON"))
 }
 
 /// The default (un-stripped) path — what every other test here measures.
@@ -322,88 +322,106 @@ fn ruled_table_column_split_is_measured_and_pinned() {
     );
 }
 
-/// **The coupling finding, pinned — survived a real detour, restored to its
-/// original form, and the detour is worth keeping on record.**
-///
-/// Measured: stripping the borders from the page BEFORE calling the
-/// recognizer destroys table detection outright (3 recovered columns become
-/// zero table regions). The cause is structural: two of `decide_if_table`'s
-/// four score conditions (`nhb > 1`, `nvb > 2`) COUNT BORDERS, so a page
-/// with its rules already removed can only score on the whitespace pair —
-/// defect 1's own borderless regime.
-///
-/// **The printed borders are simultaneously what ruins the columns and what
-/// proves it is a table.** That is why `DocumentOptions::strip_borders`
-/// exists on the RECOGNIZER rather than as a caller pre-processing step:
-/// only inside can detection read the original page while recognition reads
-/// the stripped one.
-///
-/// # The detour (2026-07-30), recorded because the lesson generalizes
-///
-/// The ingredient-3 fix (`xy_cut_table_aware`) initially made classification
-/// table-aware UNCONDITIONALLY — every `recognize_document` call, not just
-/// `strip_borders`-opted-in ones. Under that design, naive pre-stripping
-/// (this test's own `naive` variant, which calls PLAIN `recognize_document`)
-/// briefly ALSO stopped destroying detection: classification stayed whole
-/// instead of pre-fragmenting the table into narrow per-column blocks before
-/// `decide_if_table` ever ran on any of them, and a full-width crop has far
-/// more internal whitespace for `nvw` to count than a narrow column does —
-/// enough to clear the threshold via `nvw` alone even with the rules gone.
-///
-/// **That "improvement" was a symptom of a real bug, not a fix.** The SAME
-/// unconditional change broke `quality_resolution_grid.rs`'s 8+7+0 CER
-/// fence: an ordinary 8-column TEXT grid (no table anywhere) ALSO produces
-/// enough long whitespace corridors to clear `decide_if_table`'s borderless
-/// path — the exact fragility `lab_table_grid.rs` already knew about,
-/// firing on a case with no border signal to fall back on. Measured: 16
-/// cells' worth of per-cell lines (~48) merged into 6 full-width readings —
-/// the precise failure mode `recognize_page_blocks_words_with_mode` exists
-/// to prevent.
-///
-/// **The fix: gate `xy_cut_table_aware` behind `opts.strip_borders`.** A
-/// caller who has not opted into table-specific handling gets the plain,
-/// proven `xy_cut` unchanged — protecting every existing
-/// `recognize_document`/`recognize_document_with_mode` caller, including
-/// this test's `naive` variant, which restores this test's ORIGINAL finding
-/// exactly. **The general lesson:** `decide_if_table`'s borderless (`nvw`
-/// only) path is not reliable enough to be trusted as an UNCONDITIONAL veto
-/// against splitting ANY layout — it discriminates tables from wide
-/// multi-column prose only about as well as the two ARE actually different
-/// in whitespace-corridor count, which is not well. It is safe only when a
-/// caller has already signalled "I specifically care about tables here."
-///
-/// This test exists so that reasoning stays falsifiable rather than asserted
-/// in a doc comment. If naive pre-strip ever stops destroying detection
-/// again, that is exactly the signal to re-check whether the same
-/// unconditional-veto mistake has been reintroduced — re-pin only after
-/// confirming the OTHER quality fences (`quality_resolution_grid.rs`
-/// especially) are still green, not before.
-#[test]
-fn naive_pre_strip_destroys_table_detection() {
-    let Some(plain) = recognize_fixture_opt(false) else {
-        return;
-    };
-    let Some(naive) = recognize_fixture_naive_strip() else {
-        return;
-    };
-    let plain_shapes = table_shapes(&plain);
-    let naive_shapes = table_shapes(&naive);
-    eprintln!("plain tables:      {plain_shapes:?}");
-    eprintln!("naive-strip tables: {naive_shapes:?}");
+/// The table's cells against the printed ones, row by row. The model reads the
+/// `l` of `mmol/l` as `|` here, and spaces around a dash vary; neither is what
+/// these tests are about.
+fn assert_cells_as_printed(label: &str, doc: &serde_json::Value) {
+    dump_grid(label, doc);
+    let gt: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(corpus().join("lab/lab_table_ruled.gt.json")).unwrap(),
+    )
+    .unwrap();
+    let plain = |s: &str| s.replace(' ', "").replace('|', "l");
+    let printed: Vec<Vec<String>> = gt["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let cells = r.as_array().unwrap().iter();
+            cells.map(|c| plain(c.as_str().unwrap())).collect()
+        })
+        .collect();
+    let tables: Vec<_> = doc["pages"][0]["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["type"] == "table")
+        .collect();
+    assert_eq!(tables.len(), 1, "{label}: one table");
+    let mut got = vec![vec![String::new(); 4]; tables[0]["rows"].as_u64().unwrap() as usize];
+    for c in tables[0]["cells"].as_array().unwrap() {
+        let at = |k: &str| c[k].as_u64().unwrap() as usize;
+        got[at("row")][at("col")] = plain(c["text"].as_str().unwrap());
+    }
+    assert_eq!(got, printed, "{label}");
+}
 
-    assert!(
-        !plain_shapes.is_empty(),
-        "precondition: the ruled fixture must be detected as a table at all \
-         on the unmodified page, or this test measures nothing"
-    );
-    assert!(
-        naive_shapes.is_empty(),
-        "pre-stripping is EXPECTED to destroy detection ({naive_shapes:?}); \
-         if a rule-independent detection path now exists AND \
-         quality_resolution_grid.rs's 8+7+0 fence still passes, re-pin this \
-         test deliberately — but if the fence broke too, this is the same \
-         unconditional-veto mistake the detour above already made once"
-    );
+/// **A table without printed lines is found and read, cell by cell.** The lab
+/// page with its lines painted out is that table; nothing tells the recognizer
+/// that there ever were any.
+///
+/// Until 2026-12-25 this test pinned the opposite: only printed lines proved a
+/// table, because leptonica's count of blank corridors also fires on text set in
+/// columns. [`tesseract_ocr::table_grid`] uses the space between the cells and
+/// leaves such text alone (`quality_resolution_grid.rs` and `corpus/pages` are
+/// unchanged by it).
+#[test]
+fn a_table_without_printed_lines_is_read_cell_by_cell() {
+    if let Some(doc) = recognize_fixture_naive_strip() {
+        assert_cells_as_printed("no lines", &doc);
+    }
+}
+
+/// The same page with its lines, the way the archive reads it. Rows used to be
+/// read as one line across the empty space: `14.2` came out as `$142`, `0.9` as
+/// `O09`, `141` as `AAC`.
+#[test]
+fn a_ruled_table_is_read_cell_by_cell() {
+    if let Some(doc) = document_json("lab/lab_table_ruled.pgm", ruled_only()) {
+        assert_cells_as_printed("ruled", &serde_json::from_str(&doc).unwrap());
+    }
+}
+
+/// A second printed table on the page keeps its label once the first one has been
+/// read: one too short for the finder is known by its lines, and one the finder
+/// took is not given to the text block around it.
+#[test]
+fn a_second_ruled_table_keeps_its_label() {
+    let Some((r, dict)) = load() else { return };
+    let p = corpus().join("lab/lab_table_ruled.pgm");
+    let bytes = std::fs::read(&p).expect("the fixture is readable");
+    let (grey, w, h) = tesseract_ocr::image_input::parse_pgm(&bytes).expect("a PGM");
+    let ink = |y: usize| {
+        grey[y * w..(y + 1) * w]
+            .iter()
+            .filter(|&&p| p < 128)
+            .count()
+    };
+    // The printed lines across the page: top, under the head, bottom.
+    let lines: Vec<usize> = (1..h)
+        .filter(|&y| ink(y) > w / 2 && ink(y - 1) <= w / 2)
+        .collect();
+    assert_eq!(lines.len(), 3);
+    let row = (lines[2] - lines[0]) / 7;
+    for rows in [2, 7] {
+        let mut page = grey.clone();
+        page.resize(w * (h + 150), 255);
+        page.extend_from_slice(&grey[(lines[0] - 2) * w..(lines[0] + rows * row) * w]);
+        page.extend_from_slice(&grey[(lines[2] - 2) * w..(lines[2] + 6) * w]);
+        page.resize(page.len() + 60 * w, 255);
+        let height = page.len() / w;
+        let doc = r
+            .recognize_document_with_options(&page, w, height, dict.as_ref(), None, ruled_only())
+            .expect("the page is recognized");
+        let doc: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let regions = doc["pages"][0]["regions"].as_array().unwrap();
+        let found: Vec<_> = regions
+            .iter()
+            .filter(|r| r["type"] == "table")
+            .map(|r| r["rows"].as_u64().unwrap() as usize)
+            .collect();
+        assert_eq!(found, [7, rows]);
+    }
 }
 
 /// **`strip_borders` fixes the TEXT, preserves detection, AND — since
@@ -424,8 +442,7 @@ fn naive_pre_strip_destroys_table_detection() {
 /// SAME fixture — robust to exactly where a boundary lands.
 ///
 /// **Ingredient 2 (detection surviving) — fixed**, matches
-/// `naive_pre_strip_no_longer_destroys_detection_but_relies_on_nvw_alone`'s
-/// finding: `xy_cut_table_aware` fixed classification's own robustness as a
+/// an earlier finding: `xy_cut_table_aware` fixed classification's own robustness as a
 /// side effect, so this held even before the recognition-side fix landed.
 ///
 /// **Ingredient 3 (full-width row recognition) — STRUCTURALLY fixed, with
@@ -619,7 +636,7 @@ fn ruled_only() -> tesseract_ocr::DocumentOptions {
 /// for every upload. Two sides: on a page without a ruled table the output is
 /// byte-identical to the default path (the multi-column grid and a page whose
 /// uneven light made Otsu change recognition when stripped); on the ruled lab
-/// table it strips (the border glyphs disappear from the text).
+/// table it strips.
 #[test]
 fn ruled_tables_only_is_a_no_op_without_a_ruled_table_and_strips_with_one() {
     for rel in [
@@ -646,14 +663,6 @@ fn ruled_tables_only_is_a_no_op_without_a_ruled_table_and_strips_with_one() {
     ) else {
         return;
     };
-    let bars = |j: &str| j.matches('|').count();
-    assert!(
-        bars(&plain) > 0,
-        "fixture must read borders as '|' when not stripped"
-    );
-    assert_eq!(
-        bars(&on),
-        0,
-        "ruled table present: borders must be stripped"
-    );
+    // What is read is checked in `a_ruled_table_is_read_cell_by_cell`.
+    assert_ne!(plain, on, "ruled table present: its lines must be stripped");
 }

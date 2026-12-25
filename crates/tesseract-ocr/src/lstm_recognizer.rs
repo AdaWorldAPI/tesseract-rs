@@ -420,6 +420,52 @@ fn apply_grid_raster_keeping(
     out
 }
 
+/// Paints `r` in the average colour of its own paper. `ink` is the page's
+/// binarization (ink = 0).
+fn blank_rect(page: &mut [u8], ink: &[u8], w: usize, r: crate::xy_cut::PageRect) {
+    let at = |y: usize| y * w + r.left..y * w + r.right;
+    let (mut sum, mut n) = (0u64, 0u64);
+    for i in (r.top..r.bottom).flat_map(at).filter(|&i| ink[i] != 0) {
+        sum += u64::from(page[i]);
+        n += 1;
+    }
+    let paper = sum.checked_div(n).map_or(255, |p| p as u8);
+    for y in r.top..r.bottom {
+        page[at(y)].fill(paper);
+    }
+}
+
+/// Takes the printed lines of the tables in `rects` off the page, whole, also
+/// where they reach beyond the table. All other lines stay. `stripped` is the
+/// page without any lines, as grey and as ink.
+fn without_lines_of(
+    rects: &[crate::xy_cut::PageRect],
+    (grey, binary): (&[u8], &[u8]),
+    stripped: (&[u8], &[u8]),
+    w: usize,
+    h: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let lines: Vec<u8> = binary
+        .iter()
+        .zip(stripped.1)
+        .map(|(&was, &is)| if was == 0 && is != 0 { 0 } else { 255 })
+        .collect();
+    let mut seed = vec![255u8; w * h];
+    for r in rects {
+        for y in r.top..r.bottom {
+            let row = y * w + r.left..y * w + r.right;
+            seed[row.clone()].copy_from_slice(&lines[row]);
+        }
+    }
+    let own = crate::seedfill::seedfill_binary(&seed, w, h, &lines, w, h, 8)?;
+    let (mut grey, mut binary) = (grey.to_vec(), binary.to_vec());
+    for i in (0..w * h).filter(|&i| own[i] == 0) {
+        grey[i] = stripped.0[i];
+        binary[i] = 255;
+    }
+    Some((grey, binary))
+}
+
 /// Whether any layout block of the page is a table with printed rules, judged
 /// on the original binarization (the table-aware cut keeps a ruled table whole,
 /// so its rules are counted in one block).
@@ -1362,8 +1408,43 @@ impl LstmRecognizer {
         binarize_mode: BinarizeMode,
         blocks: &[crate::xy_cut::PageRect],
     ) -> Result<Vec<crate::renderer::LineWords>, RecognizerError> {
-        let mut any_block_empty = false;
+        let read = self.read_blocks(grey, w, h, dict, binarize_mode, blocks)?;
+        let any_block_empty = read.iter().any(Vec::is_empty);
+        let out: Vec<crate::renderer::LineWords> = read.into_iter().flatten().collect();
 
+        // No-content-loss guard: a block that recognized to NOTHING is either
+        // a genuine non-text block (a figure — fine) or a degenerate
+        // over-split crop the row finder cannot handle (e.g. XY-cut carving a
+        // sparse page into per-glyph micro-blocks) — which would silently
+        // LOSE text the whole-page reading finds. Arbitrate by total
+        // recognized words: only when a block came back empty, run the
+        // whole-page surface too and keep whichever recognized MORE words
+        // (ties → the blocked reading, whose column order is strictly
+        // better). The extra whole-page pass costs one recognition, paid only
+        // in the suspicious case, never on a cleanly-split page.
+        if any_block_empty || out.is_empty() {
+            let whole =
+                self.recognize_page_makerow_words_with_mode(grey, w, h, dict, binarize_mode)?;
+            let words_of =
+                |ls: &[crate::renderer::LineWords]| ls.iter().map(|l| l.words.len()).sum::<usize>();
+            if words_of(&whole) > words_of(&out) {
+                return Ok(whole);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The lines of each block, in page coordinates. A block outside the page
+    /// is left out.
+    fn read_blocks(
+        &self,
+        grey: &[u8],
+        w: usize,
+        h: usize,
+        dict: Option<&DictLite>,
+        binarize_mode: BinarizeMode,
+        blocks: &[crate::xy_cut::PageRect],
+    ) -> Result<Vec<Vec<crate::renderer::LineWords>>, RecognizerError> {
         // GetRectImage's kImagePadding (imagedata.h:39) — the same slack the
         // per-row crops get, so a block's edge glyphs keep their context.
         const PAD: usize = 4;
@@ -1398,10 +1479,10 @@ impl LstmRecognizer {
         }
 
         let mut lines = self.read_rows(&rows, dict)?.into_iter();
-        let mut out: Vec<crate::renderer::LineWords> = Vec::new();
+        let mut out: Vec<Vec<crate::renderer::LineWords>> = Vec::new();
         let mut start = 0;
         for (dx, dy, end) in found {
-            let before = out.len();
+            let mut block = Vec::new();
             for mut line in lines.by_ref().take(end - start).flatten() {
                 let (l, b, r, t) = line.line_box;
                 line.line_box = (l + dx, b + dy, r + dx, t + dy);
@@ -1416,31 +1497,12 @@ impl LstmRecognizer {
                 if let Some(m) = &mut line.metrics {
                     m.baseline += dy as f32;
                 }
-                out.push(line);
+                block.push(line);
             }
             start = end;
-            any_block_empty |= out.len() == before;
+            out.push(block);
         }
 
-        // No-content-loss guard: a block that recognized to NOTHING is either
-        // a genuine non-text block (a figure — fine) or a degenerate
-        // over-split crop the row finder cannot handle (e.g. XY-cut carving a
-        // sparse page into per-glyph micro-blocks) — which would silently
-        // LOSE text the whole-page reading finds. Arbitrate by total
-        // recognized words: only when a block came back empty, run the
-        // whole-page surface too and keep whichever recognized MORE words
-        // (ties → the blocked reading, whose column order is strictly
-        // better). The extra whole-page pass costs one recognition, paid only
-        // in the suspicious case, never on a cleanly-split page.
-        if any_block_empty || out.is_empty() {
-            let whole =
-                self.recognize_page_makerow_words_with_mode(grey, w, h, dict, binarize_mode)?;
-            let words_of =
-                |ls: &[crate::renderer::LineWords]| ls.iter().map(|l| l.words.len()).sum::<usize>();
-            if words_of(&whole) > words_of(&out) {
-                return Ok(whole);
-            }
-        }
         Ok(out)
     }
 
@@ -1618,12 +1680,80 @@ impl LstmRecognizer {
         // keeping the fix live for its actual, tested scenario: a caller
         // who already opted in to border-stripping for tables also wants
         // the resulting bare table treated as one region, not fragmented.
-        let rec_blocks = segment_for_document(recog_grey, w, h, &xy_params, &binary, opts);
-        let lines = if rec_blocks.len() <= 1 {
-            self.recognize_page_makerow_words_with_mode(recog_grey, w, h, dict, binarize_mode)?
-        } else {
-            self.recognize_blocks_words(recog_grey, w, h, dict, binarize_mode, &rec_blocks)?
+        //
+        // The tables found by the space between their cells come first
+        // ([`crate::table_grid`]): each of their columns is read on its own and
+        // the cells are put back into rows. The rest of the page is laid out
+        // and read without them.
+        let mut tables = Vec::new();
+        let mut ruled_rects = Vec::new();
+        for t in crate::table_grid::find_tables(&recog_binary, w, h) {
+            let ruled = opts.strip_borders && is_ruled_table(&binary, w, h, t.rect);
+            if let Some(rows) = self.read_table(recog_grey, w, h, dict, binarize_mode, &t, ruled)? {
+                if ruled {
+                    ruled_rects.push(t.rect);
+                }
+                tables.push((t, rows));
+            }
+        }
+        let blank = |page: &[u8], ink: &[u8]| {
+            let mut page = page.to_vec();
+            for (t, _) in &tables {
+                blank_rect(&mut page, ink, w, t.rect);
+            }
+            page
         };
+        // A frame reaches beyond its cells. Once the cells are found its lines
+        // have done their work, and left on the page they would make a table of
+        // the text around it. The lines of any other table stay: they are what
+        // it is known by.
+        let own_lines_off = (!ruled_rects.is_empty())
+            .then(|| {
+                let stripped = (recog_grey, &recog_binary[..]);
+                without_lines_of(&ruled_rects, (grey, &binary), stripped, w, h)
+            })
+            .flatten();
+        let (rest_opts, lined_grey, lined_binary): (_, &[u8], &[u8]) = match &own_lines_off {
+            Some((grey, binary)) => {
+                let ruled_only = DocumentOptions {
+                    ruled_tables_only: true,
+                    ..opts
+                };
+                (ruled_only, grey, binary)
+            }
+            None => (opts, grey, &binary),
+        };
+        let without_tables = (!tables.is_empty()).then(|| {
+            (
+                blank(recog_grey, &recog_binary),
+                blank(lined_grey, lined_binary),
+                blank(lined_binary, lined_binary),
+            )
+        });
+        let (rest_recog, rest_grey, rest_binary): (&[u8], &[u8], &[u8]) = match &without_tables {
+            Some((r, g, b)) => (r, g, b),
+            None => (recog_grey, grey, &binary),
+        };
+        let mut lines = if !tables.is_empty() && !blank(&recog_binary, &recog_binary).contains(&0) {
+            Vec::new()
+        } else {
+            let rec_blocks =
+                segment_for_document(rest_recog, w, h, &xy_params, rest_binary, rest_opts);
+            if rec_blocks.len() <= 1 {
+                self.recognize_page_makerow_words_with_mode(rest_recog, w, h, dict, binarize_mode)?
+            } else {
+                self.recognize_blocks_words(rest_recog, w, h, dict, binarize_mode, &rec_blocks)?
+            }
+        };
+        for (t, rows) in &mut tables {
+            // A table spans the page, so it goes before the first line below it.
+            let middle = h as i32 - ((t.rect.top + t.rect.bottom) / 2) as i32;
+            let at = lines
+                .iter()
+                .position(|l| (l.line_box.1 + l.line_box.3) / 2 < middle)
+                .unwrap_or(lines.len());
+            lines.splice(at..at, std::mem::take(rows));
+        }
         let mut page =
             crate::structured::DocPage::from_line_words(&lines, &self.charset, w as u32, h as u32);
         crate::structured::harden_numeric_tokens(&mut page);
@@ -1636,7 +1766,14 @@ impl LstmRecognizer {
         // (header/footer), XY-cut layout blocks (reading order), and image
         // ("figure") regions from the byte-parity leptonica pixGetRegionsBinary
         // composition. All are parity-proven library layers.
-        let furniture = crate::page_furniture::detect_page_furniture(&page);
+        let mut furniture = crate::page_furniture::detect_page_furniture(&page);
+        let in_table = |i: &usize| {
+            let b = page.lines[*i].bbox;
+            let (x, y) = ((b.0 + b.2) / 2, (b.1 + b.3) / 2);
+            tables.iter().any(|(t, _)| t.contains(x, y))
+        };
+        furniture.header_lines.retain(|i| !in_table(i));
+        furniture.footer_lines.retain(|i| !in_table(i));
 
         // Layout blocks — ALSO table-aware when `opts.strip_borders` is on
         // (same gate as `rec_blocks` above, same reason — see its comment),
@@ -1654,11 +1791,19 @@ impl LstmRecognizer {
         // rect — `grey` (not `recog_grey`) is used here deliberately,
         // unchanged from before this fix, since classification block
         // BOUNDARIES for non-table regions are not part of this fix's scope.
-        let blocks: Vec<(i32, i32, i32, i32)> =
-            segment_for_document(grey, w, h, &xy_params, &binary, opts)
-                .into_iter()
-                .map(|r| (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32))
-                .collect();
+        let mut rects = segment_for_document(rest_grey, w, h, &xy_params, rest_binary, rest_opts);
+        for (t, _) in &tables {
+            let middle = t.rect.top + t.rect.bottom;
+            let at = rects
+                .iter()
+                .position(|r| r.top + r.bottom > middle)
+                .unwrap_or(rects.len());
+            rects.insert(at, t.rect);
+        }
+        let blocks: Vec<(i32, i32, i32, i32)> = rects
+            .into_iter()
+            .map(|r| (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32))
+            .collect();
 
         // MEASURED font sizing. Replaces the statistical `xheight + ascrise -
         // descdrop` fit, which is unstable on short rows — two table rows of
@@ -1691,16 +1836,20 @@ impl LstmRecognizer {
         let table_blocks: Vec<bool> = blocks
             .iter()
             .map(|&blk| {
-                Self::block_is_table(
-                    &binary,
-                    w,
-                    h,
-                    blk,
-                    !opts.strip_borders || opts.ruled_tables_only,
-                )
+                let found = |t: &crate::table_grid::FoundTable| {
+                    (t.rect.left as i32, t.rect.top as i32) == (blk.0, blk.1)
+                };
+                tables.iter().any(|(t, _)| found(t))
+                    || Self::block_is_table(
+                        rest_binary,
+                        w,
+                        h,
+                        blk,
+                        !rest_opts.strip_borders || rest_opts.ruled_tables_only,
+                    )
             })
             .collect();
-        let regions = crate::structured::build_regions(
+        let mut regions = crate::structured::build_regions(
             &page,
             &furniture.header_lines,
             &furniture.footer_lines,
@@ -1708,6 +1857,16 @@ impl LstmRecognizer {
             &table_blocks,
             &figures,
         );
+        for r in &mut regions {
+            let Some(b) = r.line_indices.first().map(|&i| page.lines[i].bbox) else {
+                continue;
+            };
+            let (x, y) = ((b.0 + b.2) / 2, (b.1 + b.3) / 2);
+            if let Some((t, _)) = tables.iter().find(|(t, _)| t.contains(x, y)) {
+                let rows: Vec<_> = r.line_indices.iter().map(|&i| &page.lines[i]).collect();
+                r.table = Some(crate::structured::table_grid_at(&rows, &t.borders));
+            }
+        }
         let json = crate::structured::render_json_with_regions(&page, &regions, &fields);
         let word_count = page.lines.iter().map(|l| l.words.len()).sum();
         let line_count = page.lines.len();
@@ -1725,6 +1884,46 @@ impl LstmRecognizer {
             low_confidence,
             drop_caps,
         })
+    }
+
+    /// Reads a table found by [`crate::table_grid`], column by column, and
+    /// returns one line per printed row. `None` when an unproven one holds no
+    /// values and has no printed lines (`ruled`) either.
+    #[allow(clippy::too_many_arguments)]
+    fn read_table(
+        &self,
+        grey: &[u8],
+        w: usize,
+        h: usize,
+        dict: Option<&DictLite>,
+        binarize_mode: BinarizeMode,
+        table: &crate::table_grid::FoundTable,
+        ruled: bool,
+    ) -> Result<Option<Vec<crate::renderer::LineWords>>, RecognizerError> {
+        let columns = self.read_blocks(grey, w, h, dict, binarize_mode, &table.columns())?;
+        if table.unproven && !ruled {
+            let text = |l| crate::renderer::render_text(std::slice::from_ref(l), &self.charset);
+            let cells: Vec<Vec<String>> = columns
+                .iter()
+                .map(|column| column.iter().map(text).collect())
+                .collect();
+            if !table.proven_by(&cells) {
+                return Ok(None);
+            }
+        }
+        let mut rows: Vec<Option<crate::renderer::LineWords>> = vec![None; table.rows.len()];
+        for line in columns
+            .into_iter()
+            .flatten()
+            .filter(|l| !l.words.is_empty())
+        {
+            let y = h as i32 - (line.line_box.1 + line.line_box.3) / 2;
+            match &mut rows[table.row_at(y)] {
+                Some(row) => row.append(line),
+                empty => *empty = Some(line),
+            }
+        }
+        Ok(Some(rows.into_iter().flatten().collect()))
     }
 
     /// Image-region ("figure") bboxes for [`Self::recognize_document`]'s region

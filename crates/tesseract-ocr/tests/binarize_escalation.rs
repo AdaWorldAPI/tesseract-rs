@@ -14,7 +14,8 @@
 
 use std::path::Path;
 
-use tesseract_ocr::xy_cut::{binarize_page_escalating, EscalatedMode};
+use tesseract_ocr::xy_cut::{binarize_mode_for, binarize_page_escalating, EscalatedMode};
+use tesseract_ocr::BinarizeMode;
 
 fn corpus() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/quality")
@@ -219,4 +220,33 @@ fn singh_is_the_terminal_rung_when_every_earlier_rung_fails() {
         "when every earlier rung fails, the ladder must terminate at Singh \
          rather than panicking or looping"
     );
+}
+
+/// The mode a page is READ with: local on an unevenly lit page, Otsu on clean
+/// print and on print so dense that every method finds more ink than usual.
+#[test]
+fn a_page_is_read_with_the_method_that_suits_it() {
+    let lit = |x: usize| 235 - (150 * x / 400) as u8;
+    let page = |paper: &dyn Fn(usize) -> u8, pitch: usize| -> Vec<u8> {
+        (0..400 * 400)
+            .map(|i| (i % 400, i / 400))
+            .map(|(x, y)| match x % pitch < 3 && y % pitch < 9 {
+                true => paper(x) / 4,
+                false => paper(x),
+            })
+            .collect()
+    };
+    let mode = |p: &[u8]| binarize_mode_for(p, 400, 400);
+    assert_eq!(mode(&page(&|_| 235, 24)), BinarizeMode::Otsu);
+    assert!(matches!(
+        mode(&page(&lit, 24)),
+        BinarizeMode::Sauvola { .. }
+    ));
+    let dense = page(&|_| 235, 10);
+    assert_ne!(
+        binarize_page_escalating(&dense, 400, 400, 16).mode,
+        EscalatedMode::Otsu,
+        "the fixture must be denser than usual print"
+    );
+    assert_eq!(mode(&dense), BinarizeMode::Otsu);
 }

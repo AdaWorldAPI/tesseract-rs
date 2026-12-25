@@ -100,6 +100,23 @@ pub struct LineWords {
     pub metrics: Option<LineMetrics>,
 }
 
+impl LineWords {
+    /// Puts the words of `next`, which stands to the right in the same row,
+    /// behind this line's. The metrics stay those of the longer part.
+    pub(crate) fn append(&mut self, mut next: Self) {
+        let len = |l: &Self| l.words.iter().map(|w| w.unichar_ids.len()).sum::<usize>();
+        if self.metrics.is_none() || (next.metrics.is_some() && len(&next) > len(self)) {
+            self.metrics = next.metrics;
+        }
+        let (a, b) = (self.line_box, next.line_box);
+        self.line_box = (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+        if let Some(first) = next.words.first_mut() {
+            first.leading_space = true;
+        }
+        self.words.append(&mut next.words);
+    }
+}
+
 /// A recognized row's typographic metrics — `TO_ROW`'s
 /// `xheight`/`ascrise`/`descdrop` (wave-3 `compute_block_xheight` output,
 /// `makerow.cpp:1279-1389`) plus the fitted baseline, in the same bottom-up

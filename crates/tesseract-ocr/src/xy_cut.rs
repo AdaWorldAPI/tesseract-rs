@@ -684,6 +684,25 @@ pub fn binarize_page_escalating(
     }
 }
 
+/// The method that suits the page, for reading all of it: one threshold for clean
+/// print, a local one for a page lit unevenly or gone grey.
+///
+/// The choice is that of [`binarize_page_escalating`], but another method takes
+/// over only when it finds a page of print where Otsu did not. Dense small print
+/// is a lot of ink for every method, and nothing is wrong with Otsu there.
+#[must_use]
+pub fn binarize_mode_for(grey: &[u8], w: usize, h: usize) -> BinarizeMode {
+    let whsize = 16;
+    let found = binarize_page_escalating(grey, w, h, whsize);
+    match found.mode {
+        _ if !is_plausible_ink_frac(found.ink_frac) => BinarizeMode::Otsu,
+        EscalatedMode::Otsu => BinarizeMode::Otsu,
+        EscalatedMode::Sauvola => BinarizeMode::Sauvola { whsize, k: 0.34 },
+        EscalatedMode::Wolf => BinarizeMode::Wolf { whsize, k: 0.5 },
+        EscalatedMode::Singh => BinarizeMode::Singh { whsize, k: 0.06 },
+    }
+}
+
 /// Per-column ink profile of `rect` (used to find VERTICAL cuts / left→right
 /// splits): `out[xi]` is `true` when column `rect.left + xi` is inked, i.e. the
 /// ink fraction of the rect's height exceeds `ink_threshold_frac`.

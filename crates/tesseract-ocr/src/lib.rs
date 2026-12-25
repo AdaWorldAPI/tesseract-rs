@@ -44,6 +44,7 @@ pub mod squeeze;
 pub mod stats;
 pub mod straighten;
 pub mod structured;
+pub mod table_grid;
 pub mod textline;
 pub mod threshold;
 pub mod xy_cut;

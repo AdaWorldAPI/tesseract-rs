@@ -27,7 +27,7 @@ use tesseract_ogar::reasoning::{SentenceBelief, SentenceReasoner};
 use tesseract_ogar::recall::{recall, Recalled, TextMemory};
 use tesseract_ogar::sentences::assemble_sentences;
 use tesseract_ogar::{
-    straighten, BinarizeMode, OcrExecError, OcrExecutor, OcrRequest, OcrResponse, Straightened,
+    binarize_mode_for, straighten, OcrExecError, OcrExecutor, OcrRequest, OcrResponse, Straightened,
 };
 use tesseract_paperless::archive_meta::Collection;
 use tesseract_paperless::blobs::{BlobError, PutOutcome};
@@ -966,7 +966,7 @@ fn recognize_raster(
         height: h,
         with_dict: true,
         harvest_profile: None,
-        binarize: BinarizeMode::default(),
+        binarize: binarize_mode_for(grey, w, h),
         ruled_tables: true,
     }) {
         Ok(OcrResponse::DocumentOut { doc_json, page, .. }) => Ok((doc_json, page)),

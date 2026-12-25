@@ -218,12 +218,13 @@ pub fn ocr_image_bytes(
     let (_lang, model) = state.model(lang);
 
     let t0 = Instant::now();
+    let mode = tesseract_ocr::xy_cut::binarize_mode_for(&raw, w, h);
     // Block-aware surface: multi-column pages read column-by-column in
     // XY-cut order; a single-column page takes the identical whole-page
     // path (see recognize_page_blocks_words' docs).
     let lines = model
         .recognizer
-        .recognize_page_blocks_words(&raw, w, h, model.dict.as_ref())
+        .recognize_page_blocks_words_with_mode(&raw, w, h, model.dict.as_ref(), mode)
         .map_err(|e| format!("recognition failed: {e}"))?;
     // Paragraph-gap detection is strictly additive (only ever inserts a blank
     // line at a raw-pixel-measured structural break; never removes or
@@ -232,8 +233,7 @@ pub fn ocr_image_bytes(
     // post-processing of an already-final line list. See
     // `renderer::detect_paragraph_gaps`'s doc comment for the guard that
     // keeps it silent on un-deskewed rotated pages.
-    let binary =
-        tesseract_ocr::xy_cut::binarize_page_with(&raw, w, h, tesseract_ocr::BinarizeMode::Otsu);
+    let binary = tesseract_ocr::xy_cut::binarize_page_with(&raw, w, h, mode);
     let para_gaps = tesseract_ocr::renderer::detect_paragraph_gaps(&binary, w, h, &lines);
     let text = tesseract_ocr::renderer::render_text_with_gaps(
         &lines,
@@ -292,10 +292,11 @@ pub fn ocr_image_bytes_json(
     let (_lang, model) = state.model(lang);
 
     let t0 = Instant::now();
+    let mode = tesseract_ocr::xy_cut::binarize_mode_for(&raw, w, h);
     let specs = german_invoice_fields();
     let doc = model
         .recognizer
-        .recognize_document(&raw, w, h, model.dict.as_ref(), Some(&specs))
+        .recognize_document_with_mode(&raw, w, h, model.dict.as_ref(), Some(&specs), mode)
         .map_err(|e| format!("recognition failed: {e}"))?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -397,10 +398,11 @@ pub fn ocr_image_bytes_debug(
     let (lang, model) = state.model(lang);
 
     let t0 = Instant::now();
+    let mode = tesseract_ocr::xy_cut::binarize_mode_for(&raw, w, h);
     let specs = german_invoice_fields();
     let doc = model
         .recognizer
-        .recognize_document(&raw, w, h, model.dict.as_ref(), Some(&specs))
+        .recognize_document_with_mode(&raw, w, h, model.dict.as_ref(), Some(&specs), mode)
         .map_err(|e| format!("recognition failed: {e}"))?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
