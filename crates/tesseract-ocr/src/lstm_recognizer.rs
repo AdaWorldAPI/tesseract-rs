@@ -1902,14 +1902,12 @@ impl LstmRecognizer {
     ) -> Result<Option<Vec<crate::renderer::LineWords>>, RecognizerError> {
         let columns = self.read_blocks(grey, w, h, dict, binarize_mode, &table.columns())?;
         if table.unproven && !ruled {
-            let values = |column: &Vec<crate::renderer::LineWords>| {
-                let cells: Vec<String> = column
-                    .iter()
-                    .map(|l| crate::renderer::render_text(std::slice::from_ref(l), &self.charset))
-                    .collect();
-                crate::table_grid::holds_values(cells.iter().map(String::as_str))
-            };
-            if !columns.iter().skip(1).any(values) {
+            let text = |l| crate::renderer::render_text(std::slice::from_ref(l), &self.charset);
+            let cells: Vec<Vec<String>> = columns
+                .iter()
+                .map(|column| column.iter().map(text).collect())
+                .collect();
+            if !table.proven_by(&cells) {
                 return Ok(None);
             }
         }

@@ -87,6 +87,15 @@ impl FoundTable {
             .unwrap_or(0)
     }
 
+    /// Whether the text of the cells, column by column, proves the table. Of two
+    /// columns only the second counts: numbers in the first are a numbered list.
+    #[must_use]
+    pub fn proven_by(&self, columns: &[Vec<String>]) -> bool {
+        let first = usize::from(self.cols() == 2);
+        let values = |c: &Vec<String>| holds_values(c.iter().map(String::as_str));
+        !self.unproven || columns.iter().skip(first).any(values)
+    }
+
     /// Whether the point lies in the table.
     #[must_use]
     pub fn contains(&self, x: i32, y: i32) -> bool {
@@ -428,6 +437,22 @@ mod tests {
         let found = find_tables(&page(&rows, 24), W, H);
         assert_eq!(found[0].cols(), 3, "the spaces alone look like a table");
         assert!(found[0].unproven);
+    }
+
+    /// Customer numbers before names prove a table, the numbers of a list do not.
+    #[test]
+    fn values_in_the_first_column_prove_three_columns_not_two() {
+        let column = |cell: &str| vec![cell.to_string(); 5];
+        let (number, name) = (column("104711"), column("Muster"));
+        let line: &[(usize, usize)] = &[(40, 9), (220, 9), (400, 9)];
+        let three = &find_tables(&page(&[line; 5], 24), W, H)[0];
+        assert!(three.unproven);
+        assert!(three.proven_by(&[number.clone(), name.clone(), name.clone()]));
+        assert!(!three.proven_by(&[name.clone(), name.clone(), name.clone()]));
+        let list: &[(usize, usize)] = &[(40, 6), (220, 9)];
+        let two = &find_tables(&page(&[list; 5], 40), W, H)[0];
+        assert!(!two.proven_by(&[number.clone(), name.clone()]));
+        assert!(two.proven_by(&[name, number]));
     }
 
     #[test]
