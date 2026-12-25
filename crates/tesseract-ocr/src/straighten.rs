@@ -19,7 +19,7 @@ use crate::deskew::{deskew_general, rotate_am_gray};
 use crate::fold::{detect_fold, flatten_fold, Fold, FoldStep};
 use crate::rectify::{auto_rectify_traced, ShearStep};
 use crate::shadow::lift_shadow;
-use crate::squeeze::{detect_squeeze, widen, Squeeze, SqueezeStep};
+use crate::squeeze::{detect_squeeze, lanczos3, widen, Squeeze, SqueezeStep};
 use crate::turn::Turn;
 
 /// Samples per box edge in [`Straightened::box_to_source`].
@@ -34,6 +34,51 @@ struct RotationStep {
     trimmed: (usize, usize),
     /// The rotation's pivot on the padded canvas.
     centre: (f64, f64),
+}
+
+/// Lanczos weights for a pixel's six neighbours, by where between two pixels
+/// it lies.
+struct LanczosTable(Vec<[f32; 6]>);
+
+impl LanczosTable {
+    const STEPS: usize = 1024;
+
+    fn new() -> Self {
+        let weights = |step: usize| {
+            let f = step as f64 / Self::STEPS as f64;
+            let k: [f64; 6] = std::array::from_fn(|i| lanczos3(f + 2.0 - i as f64));
+            let sum: f64 = k.iter().sum();
+            k.map(|v| (v / sum) as f32)
+        };
+        Self((0..=Self::STEPS).map(weights).collect())
+    }
+
+    /// The page's grey at `(x, y)`; `None` off the page.
+    fn sample(&self, grey: &[u8], w: usize, h: usize, x: f64, y: f64) -> Option<u8> {
+        let on = |v: f64, side: usize| (-0.5..=side as f64 - 0.5).contains(&v);
+        if !on(x, w) || !on(y, h) {
+            return None;
+        }
+        let at = |v: f64| {
+            let low = v.floor();
+            let step = ((v - low) * Self::STEPS as f64).round() as usize;
+            (low as i64 - 2, &self.0[step])
+        };
+        let ((x0, kx), (y0, ky)) = (at(x), at(y));
+        let cols: [usize; 6] =
+            std::array::from_fn(|i| (x0 + i as i64).clamp(0, w as i64 - 1) as usize);
+        let mut sum = 0.0f32;
+        for (i, ky) in ky.iter().enumerate() {
+            let row = (y0 + i as i64).clamp(0, h as i64 - 1) as usize * w;
+            let line: f32 = cols
+                .iter()
+                .zip(kx)
+                .map(|(&c, k)| k * f32::from(grey[row + c]))
+                .sum();
+            sum += ky * line;
+        }
+        Some(sum.round() as u8)
+    }
 }
 
 /// A straightened page and how it was made.
@@ -119,17 +164,48 @@ impl Straightened {
     fn to_turned(&self, x: f64, y: f64) -> (f64, f64) {
         let y = self.shears.iter().rev().fold(y, |y, s| s.to_source_y(x, y));
         let (x, y) = self.unrotate(x, y);
-        let x = self.squeeze.as_ref().map_or(x, |s| s.to_source_x(x));
+        // The squeeze counts column edges, a pixel's position its centre.
+        let x = match &self.squeeze {
+            Some(s) => s.to_source_x(x + 0.5) - 0.5,
+            None => x,
+        };
         (x, self.fold.map_or(y, |s| s.to_source_y(x, y)))
     }
 
     /// Whether any step ran, so `grey` holds the page.
     fn changed(&self) -> bool {
-        self.lit()
-            || self.fold.is_some()
-            || self.squeeze.is_some()
-            || self.deskewed()
-            || self.rectified()
+        self.lit() || self.moved()
+    }
+
+    /// Whether any step moved pixels.
+    fn moved(&self) -> bool {
+        self.fold.is_some() || self.squeeze.is_some() || self.deskewed() || self.rectified()
+    }
+
+    /// Draw the straightened page from the page before straightening, `w` by
+    /// `h`: Lanczos at each pixel's place there, white where there is none.
+    fn redraw(&self, source: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let kernel = LanczosTable::new();
+        let mut out = vec![255u8; self.w * self.h];
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let rows = self.h.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            for (i, part) in out.chunks_mut(rows * self.w).enumerate() {
+                let kernel = &kernel;
+                scope.spawn(move || {
+                    for (j, row) in part.chunks_mut(self.w).enumerate() {
+                        let y = (i * rows + j) as f64;
+                        for (x, v) in row.iter_mut().enumerate() {
+                            let (sx, sy) = self.to_turned(x as f64, y);
+                            if let Some(ink) = kernel.sample(source, w, h, sx, sy) {
+                                *v = ink;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        out
     }
 
     /// Undo the rotation step.
@@ -175,7 +251,12 @@ impl Straightened {
 }
 
 /// Straighten a page: rotation when `deskew`; the fold's shadow and bend
-/// and squeeze (first) and trapezoid (last) when `rectify`. `None` when nothing changed, so the caller keeps its own buffer.
+/// and squeeze (first) and trapezoid (last) when `rectify`. `None` when nothing
+/// changed, so the caller keeps its own buffer.
+///
+/// Every step measures the page the steps before it left behind, but the result
+/// is drawn once from the page as it came in, with Lanczos. Drawing step upon
+/// step blurred the letters up to four times.
 #[must_use]
 pub fn straighten(
     grey: &[u8],
@@ -196,8 +277,11 @@ pub fn straighten(
         rotation: None,
         shears: Vec::new(),
     };
+    // The page the steps start from, when its shadow was lifted.
+    let mut lifted = None;
     if rectify {
         if let Some(out) = lift_shadow(grey, w, h) {
+            lifted = Some(out.grey.clone());
             page.grey = out.grey;
             page.lit = Some(out.columns);
         }
@@ -232,6 +316,12 @@ pub fn straighten(
             page.h = oh;
             page.shears = shears;
         }
+    }
+    if page.moved() {
+        page.grey = match lifted {
+            Some(source) => page.redraw(&source, w, h),
+            None => page.redraw(grey, w, h),
+        };
     }
     page.changed().then_some(page)
 }
@@ -402,12 +492,45 @@ mod tests {
     }
 
     #[test]
-    fn a_page_with_room_straightens_exactly_as_leptonica_does() {
+    fn a_page_with_room_keeps_its_size() {
         let page = text_page(420, 300, 50);
         let scan = rotate_am_gray(&page, 420, 300, 3.0_f32.to_radians(), 255);
         let got = straighten(&scan, 420, 300, true, false).expect("tilted");
         assert_eq!((got.w, got.h), (420, 300));
-        assert_eq!(got.grey, auto_deskew(&scan, 420, 300).0);
+    }
+
+    /// Root mean square difference of two pages of one size.
+    fn difference(a: &[u8], b: &[u8]) -> f64 {
+        let sum: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum();
+        (sum / a.len() as f64).sqrt()
+    }
+
+    /// Drawn once with Lanczos, a tilted page comes back closer to the page it
+    /// was than leptonica's rotation brings it.
+    #[test]
+    fn a_straightened_page_is_sharper_than_leptonicas() {
+        // Drawn at three times the size and tilted there, so the scan itself is
+        // not the blurred thing.
+        let big = text_page(1260, 900, 150);
+        let small = |p: &[u8]| -> Vec<u8> {
+            let at = |x: usize, y: usize| {
+                let s: u32 = (0..9)
+                    .map(|i| u32::from(p[(y * 3 + i / 3) * 1260 + x * 3 + i % 3]))
+                    .sum();
+                (s / 9) as u8
+            };
+            (0..300 * 420).map(|i| at(i % 420, i / 420)).collect()
+        };
+        let scan = small(&rotate_am_gray(&big, 1260, 900, 3.0_f32.to_radians(), 255));
+        let got = straighten(&scan, 420, 300, true, false).expect("tilted");
+        assert_eq!((got.w, got.h), (420, 300));
+        let (want, old) = (small(&big), auto_deskew(&scan, 420, 300).0);
+        let (new, old) = (difference(&got.grey, &want), difference(&old, &want));
+        assert!(new < 0.9 * old, "new {new:.1}, leptonica's {old:.1}");
     }
 
     #[test]

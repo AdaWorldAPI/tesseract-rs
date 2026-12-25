@@ -193,7 +193,7 @@ pub fn widen(grey: &[u8], w: usize, h: usize, squeeze: Squeeze) -> (Vec<u8>, usi
     (out, out_w, step)
 }
 
-fn lanczos3(x: f64) -> f64 {
+pub(crate) fn lanczos3(x: f64) -> f64 {
     let sinc = |x: f64| {
         let p = std::f64::consts::PI * x;
         if p.abs() < 1e-9 {
