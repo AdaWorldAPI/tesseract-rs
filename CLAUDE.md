@@ -5227,7 +5227,8 @@ something, look with `git log -S` on an unshallowed clone.
 - **Each column is read on its own.** A row read as one line is misread across its
   empty space: `3,75` became `000000.3,75`, `14.2` became `$142`. What this file calls a
   recognition defect of the ruled lab page was this. Every cell of it is right now.
-- Text set in columns fills its columns, so it is no table. Two columns only (a
+- Text set in columns fills its columns, so it is no table. Word spaces of three or
+  four lines line up by chance, so few rows need wide gaps (`MANY_ROWS`, `WIDE_GAP`). Two columns only (a
   letterhead) or only wide ones (captions) need a column of values or printed lines
   (`FoundTable::unproven`).
 - A found ruled table takes its frame with it, or the text around becomes a "table".

@@ -20,8 +20,14 @@ use crate::xy_cut::{text_height, PageRect};
 
 /// Every length below is in median glyph heights of the page.
 ///
-/// The narrowest gap between two columns. A word space is about half of this.
-const MIN_GAP: f32 = 1.0;
+/// The narrowest gap between two columns. A word space is about half of this, and
+/// in justified text up to 1.2.
+const MIN_GAP: f32 = 1.25;
+/// Word spaces of three or four lines line up by chance now and then. With fewer
+/// rows than this every gap must be [`WIDE_GAP`].
+const MANY_ROWS: usize = 5;
+/// The narrowest gap in a table of few rows.
+const WIDE_GAP: f32 = 2.0;
 /// The largest blank strip between two rows of one table.
 const MAX_ROW_GAP: f32 = 4.0;
 /// A row taller than this is not one line of text.
@@ -219,7 +225,9 @@ fn best_table(
                 let cells = rows[i..=j].iter().filter(|r| cell_in(r, *c).is_some());
                 cells.count() >= 2
             });
+            let wide = |c: &[Span]| (c[1].0 - c[0].1) as f32 >= WIDE_GAP * text;
             if held
+                && (full >= MANY_ROWS || ink.windows(2).all(wide))
                 && full >= MIN_ROWS
                 && 3 * full >= 2 * (j + 1 - i)
                 && best.as_ref().is_none_or(|b| score > b.0)
@@ -280,15 +288,17 @@ pub fn find_tables(binary: &[u8], w: usize, h: usize) -> Vec<FoundTable> {
     out
 }
 
-/// Whether a column holds values: at least three in five of its cells contain a
-/// digit. Tells `Rechnungsdatum | 12.11.2026` from the two
-/// halves of a letterhead.
+/// Whether a column holds values: at least three in five of its cells are mostly
+/// digits. Tells `Rechnungsdatum | 12.11.2026` from the two halves of a
+/// letterhead, and from two columns of text with numbers in it.
 #[must_use]
 pub fn holds_values<'a>(cells: impl IntoIterator<Item = &'a str>) -> bool {
     let (mut all, mut data) = (0, 0);
     for c in cells {
         all += 1;
-        data += usize::from(c.chars().any(|c| c.is_ascii_digit()));
+        let digits = c.chars().filter(char::is_ascii_digit).count();
+        let letters = c.chars().filter(|c| c.is_alphabetic()).count();
+        data += usize::from(digits > 0 && digits >= letters);
     }
     all > 0 && 5 * data >= 3 * all
 }
@@ -380,6 +390,16 @@ mod tests {
         assert_eq!(find_tables(&page(&LAB[..3], 40), W, H).len(), 1);
     }
 
+    /// A gap of a letter and a half proves a table in five rows, not in three.
+    #[test]
+    fn few_rows_need_wide_gaps() {
+        let row: &[(usize, usize)] = &[(40, 4), (115, 3), (176, 5)];
+        let short: &[(usize, usize)] = &[(40, 2), (115, 2), (176, 3)];
+        assert!(find_tables(&page(&[row, short, row], 40), W, H).is_empty());
+        let five = [row, short, row, short, short];
+        assert_eq!(find_tables(&page(&five, 40), W, H)[0].cols(), 3);
+    }
+
     /// Captions side by side leave space between them and do not fill it.
     #[test]
     fn a_row_of_captions_is_unproven() {
@@ -400,6 +420,10 @@ mod tests {
             "Telefon 0711 123456",
             "info@muster.de",
             "www.muster.de"
+        ]));
+        assert!(!holds_values([
+            "The bill came to 42 dollars.",
+            "Room 12 is on floor 3."
         ]));
         assert!(!holds_values([]));
     }
