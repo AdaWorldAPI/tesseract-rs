@@ -68,6 +68,9 @@ pub struct FoundTable {
     /// a letterhead, or every column is wide enough for text, as in a row of
     /// captions, or filled like text set in narrow columns. A column of values ([`holds_values`]) or printed lines do.
     pub unproven: bool,
+    /// For a table whose columns stand as close as words: the tables with wide
+    /// gaps in its rows, which take its place if it is not confirmed.
+    pub instead: Vec<FoundTable>,
 }
 
 impl FoundTable {
@@ -371,48 +374,46 @@ fn best_table(
     best.map(|(_, i, j, cols)| (i, j, cols))
 }
 
-/// The tables of a binarized page (ink = 0), top to bottom.
-///
-/// Those marked [`FoundTable::unproven`] are candidates only.
-#[must_use]
-pub fn find_tables(binary: &[u8], w: usize, h: usize) -> Vec<FoundTable> {
-    let Some(text) = text_height(binary, w, h, MIN_GLYPHS) else {
-        return Vec::new();
-    };
-    let text = text as f32;
-    let mut glyphs = glyphs(binary, w, h, text);
-    let gap = (MIN_GAP * text).ceil() as usize;
-    let word = word_space(&glyphs, text).unwrap_or(gap).min(gap);
-    without_side_text(&mut glyphs, text, word);
-    let rows = text_rows(&glyphs, text, gap);
-    let narrow_rows = text_rows(&glyphs, text, word);
-    let mut out = Vec::new();
-    let mut open = vec![(0, rows.len())];
-    while let Some((from, to)) = open.pop() {
-        let wide = best_table(&rows, (from, to), text, gap, MANY_ROWS);
+/// The rows of a page, with cells parted by wide gaps and by word spaces.
+struct Page {
+    w: usize,
+    h: usize,
+    text: f32,
+    gap: usize,
+    word: usize,
+    rows: Vec<Row>,
+    narrow_rows: Vec<Row>,
+}
+
+impl Page {
+    /// The tables in `rows[from..to]`, top to bottom; without `close`, only those
+    /// with wide gaps.
+    fn tables(&self, (from, to): (usize, usize), close: bool) -> Vec<FoundTable> {
+        let (rows, text) = (&self.rows, self.text);
+        let wide = best_table(rows, (from, to), text, self.gap, MANY_ROWS);
         // Columns set as close as words. A range (`13.5 - 17.5`) has word spaces
         // in line too, so the wide gaps win unless they miss most of the table.
-        let narrow = best_table(&narrow_rows, (from, to), text, word, NARROW_ROWS)
+        let narrow = close
+            .then(|| best_table(&self.narrow_rows, (from, to), text, self.word, NARROW_ROWS))
+            .flatten()
             .filter(|n| n.1 - n.0 >= NARROW_ROWS)
             .filter(|n| wide.as_ref().is_none_or(|t| n.1 - n.0 > 2 * (t.1 - t.0)));
         let is_narrow = narrow.is_some();
         let Some((i, j, cols)) = narrow.or(wide) else {
-            continue;
+            return Vec::new();
         };
-        open.push((from, i));
-        open.push((j, to));
         let gaps: Vec<Span> = cols.windows(2).map(|c| (c[0].1, c[1].0)).collect();
         let margin = gaps.iter().map(|g| g.1 - g.0).min().unwrap_or(0) / 2;
         let left = cols[0].0.saturating_sub(margin);
-        let right = (cols[cols.len() - 1].1 + margin).min(w);
+        let right = (cols[cols.len() - 1].1 + margin).min(self.w);
         // Half of the space to the next row at most, so no other text gets in.
         let above = if i > 0 { rows[i - 1].y.1 } else { 0 };
-        let below = rows.get(j).map_or(h, |r| r.y.0);
+        let below = rows.get(j).map_or(self.h, |r| r.y.0);
         let (top, bottom) = (rows[i].y.0, rows[j - 1].y.1);
         let mut borders = vec![left];
         borders.extend(gaps.iter().map(|g| (g.0 + g.1) / 2));
         borders.push(right);
-        out.push(FoundTable {
+        let table = FoundTable {
             rect: PageRect {
                 left,
                 top: top - margin.min((top - above) / 2),
@@ -426,10 +427,61 @@ pub fn find_tables(binary: &[u8], w: usize, h: usize) -> Vec<FoundTable> {
                 || cols
                     .iter()
                     .all(|&c| is_wide(c, text) || fill(&rows[i..j], c) >= PROSE_FILL),
-        });
+            instead: if is_narrow {
+                self.tables((i, j), false)
+            } else {
+                Vec::new()
+            },
+        };
+        let mut out = self.tables((from, i), close);
+        out.push(table);
+        out.extend(self.tables((j, to), close));
+        out
     }
-    out.sort_by_key(|t| t.rect.top);
-    out
+}
+
+/// The tables of a binarized page (ink = 0), top to bottom.
+///
+/// Those marked [`FoundTable::unproven`] are candidates only.
+#[must_use]
+pub fn find_tables(binary: &[u8], w: usize, h: usize) -> Vec<FoundTable> {
+    let Some(text) = text_height(binary, w, h, MIN_GLYPHS) else {
+        return Vec::new();
+    };
+    let text = text as f32;
+    let mut glyphs = glyphs(binary, w, h, text);
+    let gap = (MIN_GAP * text).ceil() as usize;
+    let word = word_space(&glyphs, text).unwrap_or(gap).min(gap);
+    without_side_text(&mut glyphs, text, word);
+    let page = Page {
+        w,
+        h,
+        text,
+        gap,
+        word,
+        rows: text_rows(&glyphs, text, gap),
+        narrow_rows: text_rows(&glyphs, text, word),
+    };
+    page.tables((0, page.rows.len()), true)
+}
+
+/// Reads `tables` and keeps those that `read` confirms. In place of one it does
+/// not, those of [`FoundTable::instead`] are read.
+///
+/// # Errors
+/// The first error of `read`.
+pub fn read_tables<T, E>(
+    tables: Vec<FoundTable>,
+    read: &mut impl FnMut(&FoundTable) -> Result<Option<T>, E>,
+) -> Result<Vec<(FoundTable, T)>, E> {
+    let mut out = Vec::new();
+    for mut t in tables {
+        match read(&t)? {
+            Some(rows) => out.push((t, rows)),
+            None => out.extend(read_tables(std::mem::take(&mut t.instead), read)?),
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a column holds values: at least three in five of its cells are mostly
@@ -608,6 +660,28 @@ mod tests {
         assert_eq!(found[0].cols(), 6);
         assert!(found[0].unproven, "a column of values has to confirm it");
         assert!(find(&close_columns(6), 24).is_empty());
+    }
+
+    /// Four of twelve rows have wide gaps too: a table of their own, for when the
+    /// text of all twelve does not make one.
+    #[test]
+    fn a_rejected_close_table_leaves_the_wide_one_in_it() {
+        let row = |r: usize| {
+            let n = if (4..8).contains(&r) { 2 } else { 5 };
+            vec![(100, n), (176, n), (252, 5)]
+        };
+        let found = find(&(0..12).map(row).collect::<Vec<_>>(), 24);
+        assert_eq!((found.len(), found[0].rows.len()), (1, 12));
+        let read = |confirmed: fn(&FoundTable) -> bool| {
+            let mut read = |t: &FoundTable| Ok::<_, ()>(confirmed(t).then_some(()));
+            let kept = read_tables(found.clone(), &mut read).unwrap();
+            kept.iter()
+                .map(|(t, ())| (t.cols(), t.rows.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(|_| true), [(3, 12)]);
+        assert_eq!(read(|t| t.rows.len() < 12), [(3, 4)]);
+        assert!(read(|_| false).is_empty());
     }
 
     /// Words of a text do not end at the same place in line after line.

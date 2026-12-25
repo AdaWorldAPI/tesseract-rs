@@ -31,6 +31,7 @@ use tesseract_recognizer::{from_grey_pix, NetworkIo, TRand};
 
 use crate::image_input::{parse_pgm, prescale_grey_to_height, PgmError};
 use crate::network::{NetError, Network};
+use crate::table_grid::{find_tables, read_tables, FoundTable};
 use crate::xy_cut::BinarizeMode;
 
 /// `TF_COMPRESS_UNICHARSET` (`lstmrecognizer.h` `TrainingFlags`): the recoder is
@@ -1689,17 +1690,15 @@ impl LstmRecognizer {
         // ([`crate::table_grid`]): each of their columns is read on its own and
         // the cells are put back into rows. The rest of the page is laid out
         // and read without them.
-        let mut tables = Vec::new();
-        let mut ruled_rects = Vec::new();
-        for t in crate::table_grid::find_tables(&recog_binary, w, h) {
-            let ruled = opts.strip_borders && is_ruled_table(&binary, w, h, t.rect);
-            if let Some(rows) = self.read_table(recog_grey, w, h, dict, binarize_mode, &t, ruled)? {
-                if ruled {
-                    ruled_rects.push(t.rect);
-                }
-                tables.push((t, rows));
-            }
-        }
+        let ruled = |t: &FoundTable| opts.strip_borders && is_ruled_table(&binary, w, h, t.rect);
+        let mut tables = read_tables(find_tables(&recog_binary, w, h), &mut |t| {
+            self.read_table(recog_grey, w, h, dict, binarize_mode, t, ruled(t))
+        })?;
+        let ruled_rects: Vec<_> = tables
+            .iter()
+            .filter(|(t, _)| ruled(t))
+            .map(|(t, _)| t.rect)
+            .collect();
         let blank = |page: &[u8], ink: &[u8]| {
             let mut page = page.to_vec();
             for (t, _) in &tables {
@@ -1901,7 +1900,7 @@ impl LstmRecognizer {
         h: usize,
         dict: Option<&DictLite>,
         binarize_mode: BinarizeMode,
-        table: &crate::table_grid::FoundTable,
+        table: &FoundTable,
         ruled: bool,
     ) -> Result<Option<Vec<crate::renderer::LineWords>>, RecognizerError> {
         let columns = self.read_blocks(grey, w, h, dict, binarize_mode, &table.columns())?;

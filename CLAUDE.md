@@ -5270,6 +5270,7 @@ words (Otsu); letters that touch or overhang have no space.
 - In a few rows words end at the same place by chance, so the fixed `MIN_GAP` and
   `WIDE_GAP` stay. Through `NARROW_ROWS` (10) rows a gap only has to be a word space.
   Such a table is always `unproven`: a column of values or printed lines confirm it.
+  If they do not, the tables with wide gaps in its rows are tried (`instead`).
 - Wide gaps win unless they miss more than half of the rows, or `13.5 - 17.5` would
   be split at its word spaces.
 - Text set sideways beside the rows is taken out first (`without_side_text`): letters
