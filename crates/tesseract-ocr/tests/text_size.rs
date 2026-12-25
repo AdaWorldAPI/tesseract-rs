@@ -2,7 +2,7 @@
 //! letters are 5 or 30 pixels high.
 
 use std::path::{Path, PathBuf};
-use tesseract_ocr::{image_input::parse_pgm, LstmRecognizer};
+use tesseract_ocr::{image_input::parse_pgm, lstm_recognizer::Document, LstmRecognizer};
 
 fn corpus(p: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -15,16 +15,19 @@ fn page(name: &str) -> (Vec<u8>, usize, usize) {
 }
 
 /// The words `recognize_document` reads, in order.
-fn words((grey, w, h): (Vec<u8>, usize, usize)) -> Vec<String> {
+fn words(page: (Vec<u8>, usize, usize)) -> Vec<String> {
+    let doc = read(page);
+    let lines = doc.page.lines.iter().flat_map(|l| &l.words);
+    lines.map(|w| w.text.clone()).collect()
+}
+
+fn read((grey, w, h): (Vec<u8>, usize, usize)) -> Document {
     let model = |n: &str| std::fs::read(corpus(&format!("model/eng.{n}"))).expect("model");
     let charset = String::from_utf8(model("lstm-unicharset")).expect("UTF-8");
     let r = LstmRecognizer::from_components(&model("lstm"), &charset, &model("lstm-recoder"))
         .expect("model loads");
-    let doc = r
-        .recognize_document(&grey, w, h, None, None)
-        .expect("recognized");
-    let lines = doc.page.lines.iter().flat_map(|l| &l.words);
-    lines.map(|w| w.text.clone()).collect()
+    r.recognize_document(&grey, w, h, None, None)
+        .expect("recognized")
 }
 
 fn truth(name: &str) -> Vec<String> {
@@ -129,6 +132,37 @@ fn page_with_commas(k: usize) -> (Vec<u8>, usize, usize) {
         }
     }
     (big, bw, bh)
+}
+
+/// Letters that fall apart into specks, as on a photographed page, stay with their
+/// line: "security" was read as "ecurity".
+/// Disable: go through `block.noise` once in `makerow_row_crops`.
+#[test]
+fn a_line_keeps_its_faint_first_letters() {
+    let (mut g, w, h) = page("page_07");
+    let dark = |g: &[u8], x: usize, y: usize| g[y * w + x] < 128;
+    let mut starts = Vec::new();
+    for l in read((g.clone(), w, h)).page.lines {
+        if l.words[0].text.len() < 3 {
+            starts.push(i32::MAX); // a word space, wider than any letter's
+            continue;
+        }
+        let rows = l.bbox.1 as usize..l.bbox.3 as usize;
+        let ink = |x: &usize| rows.clone().any(|y| dark(&g, *x, y));
+        let left = (0..w).find(ink).expect("ink");
+        starts.push(left as i32);
+        // About two letters' width in specks of 2 x 3 px.
+        for (y, x) in rows.flat_map(|y| (left..left + 20).map(move |x| (y, x))) {
+            if (x - left) % 3 == 2 || y % 4 == 3 {
+                g[y * w + x] = 255;
+            }
+        }
+    }
+    let lines = read((g, w, h)).page.lines;
+    assert_eq!(lines.len(), starts.len());
+    for (line, start) in lines.iter().zip(starts) {
+        assert!(line.bbox.0 <= start, "{:?} starts after {start}", line.bbox);
+    }
 }
 
 /// The mark at the end of a line is the first thing a narrow crop loses. Five of

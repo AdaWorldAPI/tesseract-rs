@@ -5260,3 +5260,44 @@ used them; the archive and the demo read every page with Otsu.
 - The default of the library stays Otsu; a caller chooses.
 - **Third time in a row something finished was never connected** (cell borders, this,
   the memory beyond the fold). After building a leaf, check that a live path calls it.
+
+## ★ How narrow a column gap may be depends on the rows it runs through (2026-12-25)
+
+Operator: letter sizes and spacing are measured on the page, a ligature being the
+exception. `table_grid::word_space` splits the page's own spaces into letters and
+words (Otsu); letters that touch or overhang have no space.
+
+- In a few rows words end at the same place by chance, so the fixed `MIN_GAP` and
+  `WIDE_GAP` stay. Through `NARROW_ROWS` (10) rows a gap only has to be a word space.
+  Such a table is always `unproven`: a column of values or printed lines confirm it.
+  If they do not, the page is searched again without it (`read_tables`).
+- Wide gaps win unless they miss more than half of the rows, or `13.5 - 17.5` would
+  be split at its word spaces.
+- Text set sideways beside the rows is taken out first (`without_side_text`): letters
+  one below the other at the distance of letters, nothing beside them.
+- Benchmark table (1604x1794, columns half a letter height apart): 58 rows x 2 columns,
+  garbled, to 55 x 14, all as printed. 206 of its 216 plain numbers are right. 39 other
+  pages are byte-identical.
+- Open: the network loses the decimal point in very short numbers (`4.1` to `41`), nine
+  of those ten errors. Small lowered figures and arrows are misread, and the sideways
+  text is read as single wrong letters.
+
+## ★ A line is cropped only when its column is known (2026-12-25)
+
+Operator: "constant problem of early cropping". Measured by looking for ink that the
+edge of a line's crop cuts through: nothing on sharp pages, but two real causes.
+
+- **Columns read across:** their lines stand at different heights, so every crop cut
+  through its neighbours. `xy_cut::long_gutter` finds a gap by the lines it runs
+  through (`GUTTERS`, the same numbers as `table_grid`), also when a figure or a
+  heading crosses it further up. It comes before any cut across, which may only be the
+  space between two lines. A column gap is never narrower than one letter.
+- **Faint first letters:** a letter in specks was taken in only when the inner speck
+  came first ("security" read as "ecurity"). `makerow_row_crops` now goes on until
+  nothing is near.
+- **Small print** goes up to 9 px now, and two glyphs are enough to tell: a page number
+  alone in its region was read as large print.
+- A magazine page in three columns: from mixed lines to right, column by column. Of 39
+  pages five read better, four changed only in their boxes, the rest not at all.
+- **More white around a line is not the cure.** 216 short numbers: 8 wrong with 2 px
+  around them, 22 to 25 with 4, over 100 with 8. The lost decimal point is not cropping.
