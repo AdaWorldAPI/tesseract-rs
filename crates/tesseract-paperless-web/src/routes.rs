@@ -6340,12 +6340,12 @@ mod tests {
         assert_eq!(confidence_str(0, "hello"), "0");
     }
 
-    /// Below 93 a document is unreadable, also when the flag stored with it says
+    /// Below 95 a document is unreadable, also when the flag stored with it says
     /// otherwise; one without words is not. Disable: return `flagged`.
     #[test]
-    fn below_93_is_marked_unreadable() {
-        assert!(unreadable(false, 92, "text"));
-        assert!(!unreadable(false, 93, "text"));
+    fn below_95_is_marked_unreadable() {
+        assert!(unreadable(false, 94, "text"));
+        assert!(!unreadable(false, 95, "text"));
         assert!(unreadable(true, 97, "one bad page"));
         assert!(!unreadable(false, 0, " "));
     }

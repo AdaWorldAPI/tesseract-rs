@@ -5302,10 +5302,11 @@ edge of a line's crop cuts through: nothing on sharp pages, but two real causes.
 - **More white around a line is not the cure.** 216 short numbers: 8 wrong with 2 px
   around them, 22 to 25 with 4, over 100 with 8. The lost decimal point is not cropping.
 
-## ★ A page is read whichever way up it lies, and below 93 it is unreadable (2026-12-25)
+## ★ A page is read whichever way up it lies, and below 95 it is unreadable (2026-12-25)
 
-- **Limit 93 (operator):** `structured::LOW_CONFIDENCE_THRESHOLD`, was 65 and never
-  fired: nonsense scores 85 to 93.6, pages read correctly 94.7 and more. The archive
+- **Limit 95 (operator, "94 % is unreadable"; 93 for a few hours, 65 before and never
+  fired):** `structured::LOW_CONFIDENCE_THRESHOLD`. Nonsense scores 85 to 93.6, pages read
+  correctly 94.7 and more; the one between 94.7 and 95 is a dense table. The archive
   marks such documents "unlesbar", older ones too (`routes::unreadable`).
 - **Direction:** `tesseract_ocr::turn`. The mean confidence does not tell a page on its
   side. The share of characters in words of three and more read with 97 does: 32 % and
@@ -5319,3 +5320,18 @@ edge of a line's crop cuts through: nothing on sharp pages, but two real causes.
 - **Bulk "Text neu lesen"** in the document list: one task each, one after the other.
 - Open: a PDF's `/Rotate` is not read; its pages are found by their text, only slower.
   The web demo (`tesseract-ocr-web`) does neither of these yet.
+
+## ★ A straightened page is drawn once, with Lanczos (2026-12-25)
+
+Operator: "If you rotate it also needs lanczos or none at all."
+
+- Fold, squeeze, rotation and trapezoid each still measure the page the step before left,
+  but `straighten` draws the result once from the page as it came in
+  (`Straightened::redraw`, by the exact way back `to_turned`). Before, it was drawn up to
+  four times, partly nearest neighbour.
+- Six book pages tilted by 1.3, 3.1 and -4.2 degrees, at three sizes: 38 wrong characters to
+  9 of 12,492. Straight pages: none before, none after. Under half a second more on a page of
+  8 megapixels.
+- A tilted page is therefore no longer pixel for pixel leptonica's; `deskew.rs` still is.
+- Open: a creased newspaper photo reads a little better without straightening (6.2 against
+  8.1 % wrong characters).
