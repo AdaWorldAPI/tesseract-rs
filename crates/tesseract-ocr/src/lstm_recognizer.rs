@@ -31,7 +31,7 @@ use tesseract_recognizer::{from_grey_pix, NetworkIo, TRand};
 
 use crate::image_input::{parse_pgm, prescale_grey_to_height, PgmError};
 use crate::network::{NetError, Network};
-use crate::table_grid::{find_tables, read_tables, FoundTable};
+use crate::table_grid::{read_tables, FoundTable};
 use crate::xy_cut::BinarizeMode;
 
 /// `TF_COMPRESS_UNICHARSET` (`lstmrecognizer.h` `TrainingFlags`): the recoder is
@@ -1691,7 +1691,7 @@ impl LstmRecognizer {
         // the cells are put back into rows. The rest of the page is laid out
         // and read without them.
         let ruled = |t: &FoundTable| opts.strip_borders && is_ruled_table(&binary, w, h, t.rect);
-        let mut tables = read_tables(find_tables(&recog_binary, w, h), &mut |t| {
+        let mut tables = read_tables(&recog_binary, w, h, |t| {
             self.read_table(recog_grey, w, h, dict, binarize_mode, t, ruled(t))
         })?;
         let ruled_rects: Vec<_> = tables
