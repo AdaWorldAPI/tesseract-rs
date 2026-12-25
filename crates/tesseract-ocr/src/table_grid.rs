@@ -215,15 +215,25 @@ fn without_side_text(glyphs: &mut Vec<Glyph>, text: f32, word: usize) {
     }
     let mut rest = glyphs.clone();
     rest.retain(|g| !lines.iter().any(|l| l.contains(g)));
-    let rows = text_rows(&rest, text, word);
     let on = |g: &Glyph, r: &Row| near(g.1, r.y, 0);
-    lines.retain(|l| {
+    let one_to_a_row = |l: &[Glyph], rows: &[Row]| {
         let own_row = |g: &&Glyph| {
             let mut at = rows.iter().filter(|r| on(g, r));
             let one = at.next().filter(|_| at.next().is_none());
             one.is_some_and(|r| l.iter().filter(|g| on(g, r)).count() == 1)
         };
-        2 * l.iter().filter(own_row).count() < l.len()
+        2 * l.iter().filter(own_row).count() >= l.len()
+    };
+    // The rows of the text, and those of each such line: columns of single digits
+    // may have nothing but each other beside them.
+    lines.push(rest);
+    let rows: Vec<Vec<Row>> = lines.iter().map(|l| text_rows(l, text, word)).collect();
+    lines.pop();
+    let mut i = 0..;
+    lines.retain(|l| {
+        let me = i.next();
+        let mut others = rows.iter().enumerate().filter(|(k, _)| Some(*k) != me);
+        !others.any(|(_, rows)| one_to_a_row(l, rows))
     });
     let side = lines.concat();
     glyphs.retain(|g| !side.contains(g));
@@ -653,6 +663,10 @@ mod tests {
         let found = find(&vec![vec![(40, 3), (160, 1)]; 8], 24);
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].cols(), found[0].rows.len()), (2, 8));
+        // Nor are several of them with nothing else on their rows.
+        let found = find(&vec![vec![(40, 1), (160, 1), (280, 1)]; 8], 24);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].cols(), found[0].rows.len()), (3, 8));
     }
 
     /// The two groups are letter spaces of 3 px and word spaces of 9. Letters that
