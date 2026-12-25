@@ -569,13 +569,17 @@ pub fn extract_table_grid(lines: &[&DocLine]) -> TableGrid {
         }
     }
     cuts.push(width);
-    let cols = cuts.len() - 1;
-    let col_of = |cx: i32| -> usize {
-        let p = (cx - x0).clamp(0, width as i32 - 1) as usize;
-        cuts.windows(2)
-            .position(|w| p >= w[0] && p < w[1])
-            .unwrap_or(cols - 1)
-    };
+    let borders: Vec<usize> = cuts.iter().map(|c| c + x0.max(0) as usize).collect();
+    table_grid_at(lines, &borders)
+}
+
+/// The grid of a table whose column borders are known: `borders` runs from left
+/// to right in page pixels, the two outer ones included. A word belongs to the
+/// column its middle lies in.
+pub(crate) fn table_grid_at(lines: &[&DocLine], borders: &[usize]) -> TableGrid {
+    let inner = &borders[1..borders.len() - 1];
+    let cols = inner.len() + 1;
+    let col_of = |cx: i32| inner.iter().filter(|&&b| cx >= b as i32).count();
 
     let mut cells = Vec::new();
     for (row, line) in lines.iter().enumerate() {

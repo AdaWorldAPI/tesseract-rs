@@ -538,6 +538,14 @@ pub fn strip_borders(binary: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     border_analysis(binary, w, h).map(|r| r.delined)
 }
 
+/// How far the soft edge of a scanned line reaches beyond its ink, in pixels.
+const EDGE: usize = 2;
+
+/// More ink than this is a page whose dark side went black, not print: text and
+/// tables measure up to 3 %, unevenly lit pages from 45 %. The "lines" there are
+/// the edges of the shadow, and what lies beside them is text.
+const MAX_INK: f32 = 0.3;
+
 /// [`strip_borders`] applied to a GREY page: paint the removed rule pixels to
 /// background so the result can be fed to recognition, which consumes grey.
 ///
@@ -589,12 +597,15 @@ pub fn strip_borders_grey(grey: &[u8], binary: &[u8], w: usize, h: usize) -> Opt
         *page_bg.select_nth_unstable(mid).1
     };
 
+    let removed = |x: usize, y: usize| binary[y * w + x] == 0 && delined[y * w + x] != 0;
+    let ink = binary.iter().filter(|&&p| p == 0).count();
+    let shadow = ink as f32 > MAX_INK * binary.len() as f32;
+    let edge = if shadow { 0 } else { EDGE };
     let mut out = grey.to_vec();
     let mut row_bg: Vec<u8> = Vec::with_capacity(w);
     for y in 0..h {
         let base = y * w;
-        // A pixel was REMOVED iff it was ink and is now background.
-        let removed_in_row = (0..w).any(|x| binary[base + x] == 0 && delined[base + x] != 0);
+        let removed_in_row = (0..w).any(|x| removed(x, y));
         if !removed_in_row {
             continue;
         }
@@ -611,8 +622,19 @@ pub fn strip_borders_grey(grey: &[u8], binary: &[u8], w: usize, h: usize) -> Opt
             *row_bg.select_nth_unstable(mid).1
         };
         for x in 0..w {
-            if binary[base + x] == 0 && delined[base + x] != 0 {
-                out[base + x] = fill;
+            if !removed(x, y) {
+                continue;
+            }
+            // The soft edge of the line goes with it. It is paler than the
+            // page's ink, but not than the ink of a row looked at on its own,
+            // where it was read as a character.
+            for ny in y.saturating_sub(edge)..(y + edge + 1).min(h) {
+                for nx in x.saturating_sub(edge)..(x + edge + 1).min(w) {
+                    let i = ny * w + nx;
+                    if binary[i] != 0 || removed(nx, ny) {
+                        out[i] = fill;
+                    }
+                }
             }
         }
     }
@@ -1248,6 +1270,27 @@ mod tests {
             "glyph ink must survive untouched — a rule remover that eats text \
              is worse than none"
         );
+    }
+
+    /// A scanned line has a soft edge, paler than the page's ink. It goes with
+    /// the line, and ink beside it stays.
+    #[test]
+    fn strip_borders_grey_takes_the_soft_edge_of_a_line_with_it() {
+        let (w, h) = (300usize, 300usize);
+        let mut grey = vec![240u8; w * h];
+        for y in 20..280 {
+            grey[y * w + 148..y * w + 154].fill(190);
+            grey[y * w + 150..y * w + 152].fill(20);
+        }
+        // A letter one pixel away from the edge.
+        (100..112).for_each(|y| grey[y * w + 155..y * w + 163].fill(20));
+        let binary: Vec<u8> = grey
+            .iter()
+            .map(|&g| if g < 128 { 0 } else { 255 })
+            .collect();
+        let out = strip_borders_grey(&grey, &binary, w, h).expect("strips");
+        assert!(out[200 * w + 140..200 * w + 160].iter().all(|&p| p == 240));
+        assert!(out[105 * w + 155..105 * w + 163].iter().all(|&p| p == 20));
     }
 
     /// [`strip_borders_grey`] must paint the borders out of the GREY page — to

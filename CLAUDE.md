@@ -5211,3 +5211,47 @@ Page-number shapes stay furniture however close they stand.
 **A document keeps the text of the version that read it.** After an OCR change the
 archive looks unimproved until "Text neu lesen"; check the reading's date in the
 history before looking for a fault in the reader.
+
+## ★ Tables are found by the space between their cells, before anything is read (2026-12-25)
+
+`tesseract_ocr::table_grid`, run by `recognize_document_with_options`. Operator's
+rule: from the right edge of a cell to the left edge of the next there is empty space;
+the smallest over all rows is the gap, and the border lies in its middle.
+
+**It had never been live.** Commit `1be877f` (2026-07-29) measured it inside a test
+file and it worked; it was never wired. The day after, `32ea2f2` stopped counting
+empty space as evidence of a table, since that had made tables of prose. From then on
+a table without printed lines could not be found. Before saying a session removed
+something, look with `git log -S` on an unshallowed clone.
+
+- **Each column is read on its own.** A row read as one line is misread across its
+  empty space: `3,75` became `000000.3,75`, `14.2` became `$142`. What this file calls a
+  recognition defect of the ruled lab page was this. Every cell of it is right now.
+- Text set in columns fills its columns, so it is no table. Two columns only (a
+  letterhead) or only wide ones (captions) need a column of values or printed lines
+  (`FoundTable::unproven`).
+- A found ruled table takes its frame with it, or the text around becomes a "table".
+- A scanned line's soft grey edge is removed with it (`pageseg::EDGE`): a row looked
+  at on its own saw it as ink. Not on pages whose dark side went black.
+- With Otsu, of 23 corpus pages only the ruled lab page changes; of seven archive scans
+  one, a photographed newspaper.
+- Open: a table beside a text column on the same height, and a list of two columns
+  without numbers or lines. The German model reads a lone `4711` as `4a7ıl`.
+
+## ★ Clean ink and uneven grey are read with two methods, chosen per page (2026-12-25)
+
+Operator: "Ink vs grey explicitly had 2 different ocr algorithms". They existed
+(`binarize_page_escalating`, `882abb8`), but only the fold and squeeze measurements
+used them; the archive and the demo read every page with Otsu.
+
+- `xy_cut::binarize_mode_for` picks Otsu for clean print and a local method (Sauvola,
+  then Wolf, then Singh) for a page lit unevenly or gone grey. The archive
+  (`ingest::recognize_raster`) and the web demo call it for every page.
+- It leaves Otsu only for a method that finds a plausible amount of ink. Dense small
+  print is a lot of ink for all of them, and was sent to the last one.
+- Wrong characters on the unevenly lit pages: 29.3 to 0.0 %, 24.0 to 3.1 %, 27.1 to
+  0.0 %. A creased newspaper photographed on a dark table: half unreadable before,
+  nearly every line right now. Every other page is byte-identical.
+- The default of the library stays Otsu; a caller chooses.
+- **Third time in a row something finished was never connected** (cell borders, this,
+  the memory beyond the fold). After building a leaf, check that a live path calls it.
