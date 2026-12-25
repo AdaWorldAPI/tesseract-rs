@@ -5260,3 +5260,23 @@ used them; the archive and the demo read every page with Otsu.
 - The default of the library stays Otsu; a caller chooses.
 - **Third time in a row something finished was never connected** (cell borders, this,
   the memory beyond the fold). After building a leaf, check that a live path calls it.
+
+## ★ How narrow a column gap may be depends on the rows it runs through (2026-12-25)
+
+Operator: letter sizes and spacing are measured on the page, a ligature being the
+exception. `table_grid::word_space` splits the page's own spaces into letters and
+words (Otsu); letters that touch or overhang have no space.
+
+- In a few rows words end at the same place by chance, so the fixed `MIN_GAP` and
+  `WIDE_GAP` stay. Through `NARROW_ROWS` (10) rows a gap only has to be a word space.
+  Such a table is always `unproven`: a column of values or printed lines confirm it.
+- Wide gaps win unless they miss more than half of the rows, or `13.5 - 17.5` would
+  be split at its word spaces.
+- Text set sideways beside the rows is taken out first (`without_side_text`): letters
+  one below the other at the distance of letters, nothing beside them.
+- Benchmark table (1604x1794, columns half a letter height apart): 58 rows x 2 columns,
+  garbled, to 55 x 14, all as printed. 206 of its 216 plain numbers are right. 39 other
+  pages are byte-identical.
+- Open: the network loses the decimal point in very short numbers (`4.1` to `41`), nine
+  of those ten errors. Small lowered figures and arrows are misread, and the sideways
+  text is read as single wrong letters.
