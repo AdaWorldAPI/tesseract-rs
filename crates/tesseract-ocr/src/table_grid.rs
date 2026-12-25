@@ -182,14 +182,19 @@ fn word_space(glyphs: &[Glyph], text: f32) -> Option<usize> {
 /// Drops the letters of lines that run up or down the page (the name of a group
 /// of rows, set sideways): one below the other at the distance of letters, with
 /// no other glyph beside them. They stretch over the rows and would join them.
-fn without_side_text(glyphs: &mut Vec<Glyph>, word: usize) {
+/// A column of single digits has one to a row, and stays.
+fn without_side_text(glyphs: &mut Vec<Glyph>, text: f32, word: usize) {
     glyphs.sort_unstable_by_key(|g| g.1);
+    let tallest = glyphs.iter().map(|g| g.1 .1 - g.1 .0).max().unwrap_or(0);
     let near = |a: Span, b: Span, d: usize| a.0 < b.1 + d && b.0 < a.1 + d;
     let alone: Vec<Glyph> = glyphs
         .iter()
         .filter(|a| {
-            let beside = |b: &&Glyph| near(a.0, b.0, word) && !near(a.0, b.0, 0);
-            !glyphs.iter().filter(beside).any(|b| near(a.1, b.1, 0))
+            let beside = |b: &Glyph| near(a.0, b.0, word) && !near(a.0, b.0, 0);
+            // Only those that can reach `a`: this runs for every glyph of the page.
+            let from = glyphs.partition_point(|b| b.1 .0 + tallest <= a.1 .0);
+            let rows = glyphs[from..].iter().take_while(|b| b.1 .0 < a.1 .1);
+            !rows.into_iter().any(|b| beside(b) && near(a.1, b.1, 0))
         })
         .copied()
         .collect();
@@ -204,11 +209,23 @@ fn without_side_text(glyphs: &mut Vec<Glyph>, word: usize) {
             None => lines.push(vec![g]),
         }
     }
-    let side: Vec<Glyph> = lines
-        .into_iter()
-        .filter(|l| l.len() >= MIN_SIDE)
-        .flatten()
-        .collect();
+    lines.retain(|l| l.len() >= MIN_SIDE);
+    if lines.is_empty() {
+        return;
+    }
+    let mut rest = glyphs.clone();
+    rest.retain(|g| !lines.iter().any(|l| l.contains(g)));
+    let rows = text_rows(&rest, text, word);
+    let on = |g: &Glyph, r: &Row| near(g.1, r.y, 0);
+    lines.retain(|l| {
+        let own_row = |g: &&Glyph| {
+            let mut at = rows.iter().filter(|r| on(g, r));
+            let one = at.next().filter(|_| at.next().is_none());
+            one.is_some_and(|r| l.iter().filter(|g| on(g, r)).count() == 1)
+        };
+        2 * l.iter().filter(own_row).count() < l.len()
+    });
+    let side = lines.concat();
     glyphs.retain(|g| !side.contains(g));
 }
 
@@ -357,7 +374,7 @@ pub fn find_tables(binary: &[u8], w: usize, h: usize) -> Vec<FoundTable> {
     let mut glyphs = glyphs(binary, w, h, text);
     let gap = (MIN_GAP * text).ceil() as usize;
     let word = word_space(&glyphs, text).unwrap_or(gap).min(gap);
-    without_side_text(&mut glyphs, word);
+    without_side_text(&mut glyphs, text, word);
     let rows = text_rows(&glyphs, text, gap);
     let narrow_rows = text_rows(&glyphs, text, word);
     let mut out = Vec::new();
@@ -628,6 +645,14 @@ mod tests {
         let found = find_tables(&p, W, H);
         assert_eq!((found[0].cols(), found[0].rows.len()), (6, 12));
         assert!(found[0].rect.left > 54, "the side text stays outside");
+    }
+
+    /// A column of single digits runs down the page too, one digit to a row.
+    #[test]
+    fn a_column_of_single_digits_is_no_side_text() {
+        let found = find(&vec![vec![(40, 3), (160, 1)]; 8], 24);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].cols(), found[0].rows.len()), (2, 8));
     }
 
     /// The two groups are letter spaces of 3 px and word spaces of 9. Letters that

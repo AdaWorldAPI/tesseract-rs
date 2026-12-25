@@ -1086,7 +1086,7 @@ fn long_gutter(binary: &[u8], w: usize, rect: PageRect, params: &XyCutParams) ->
             } else {
                 run_to_gap(ink.iter().rev(), r - l)
             };
-            (wide >= column).then(|| text_lines(binary, w, side))
+            (wide >= column.max(params.min_region_px)).then(|| text_lines(binary, w, side))
         };
         let (a, b) = (lines(rect.left, x)?, lines(x, rect.right)?);
         if a.max(b) < many || a.min(b) < GUTTER_MIN_LINES {
@@ -1393,6 +1393,23 @@ mod tests {
         text(&mut g, w, 20, 640, 20, 16);
         text(&mut g, w, 668, 40, 20, 16);
         assert_eq!(cut(&g, w).len(), 1);
+    }
+
+    /// A caller's larger smallest region holds for this gap as well.
+    #[test]
+    fn a_long_gap_leaves_no_region_below_the_minimum() {
+        let w = 760;
+        let mut g = page(w, 600);
+        text(&mut g, w, 20, 200, 20, 16);
+        text(&mut g, w, 232, 200, 26, 16);
+        let leaves = |min_region_px| {
+            let p = XyCutParams {
+                min_region_px,
+                ..XyCutParams::default()
+            };
+            xy_cut(&g, w, 600, &p).len()
+        };
+        assert_eq!((leaves(24), leaves(300)), (2, 1));
     }
 
     /// Words that stand below each other in every line, as in a chart of words, have
