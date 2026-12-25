@@ -216,13 +216,11 @@ fn without_side_text(glyphs: &mut Vec<Glyph>, text: f32, word: usize) {
     let mut rest = glyphs.clone();
     rest.retain(|g| !lines.iter().any(|l| l.contains(g)));
     let on = |g: &Glyph, r: &Row| near(g.1, r.y, 0);
-    let one_to_a_row = |l: &[Glyph], rows: &[Row]| {
-        let own_row = |g: &&Glyph| {
-            let mut at = rows.iter().filter(|r| on(g, r));
-            let one = at.next().filter(|_| at.next().is_none());
-            one.is_some_and(|r| l.iter().filter(|g| on(g, r)).count() == 1)
-        };
-        2 * l.iter().filter(own_row).count() >= l.len()
+    // Whether `g`, a glyph of `l`, has exactly one of `rows` beside it, and alone.
+    let own_row = |g: &Glyph, l: &[Glyph], rows: &[Row]| {
+        let mut at = rows.iter().filter(|r| on(g, r));
+        let one = at.next().filter(|_| at.next().is_none());
+        one.is_some_and(|r| l.iter().filter(|g| on(g, r)).count() == 1)
     };
     // The rows of the text, and those of each such line: columns of single digits
     // may have nothing but each other beside them.
@@ -232,8 +230,9 @@ fn without_side_text(glyphs: &mut Vec<Glyph>, text: f32, word: usize) {
     let mut i = 0..;
     lines.retain(|l| {
         let me = i.next();
-        let mut others = rows.iter().enumerate().filter(|(k, _)| Some(*k) != me);
-        !others.any(|(_, rows)| one_to_a_row(l, rows))
+        let others = || rows.iter().enumerate().filter(|(k, _)| Some(*k) != me);
+        let in_row = |g: &&Glyph| others().any(|(_, rows)| own_row(g, l, rows));
+        2 * l.iter().filter(in_row).count() < l.len()
     });
     let side = lines.concat();
     glyphs.retain(|g| !side.contains(g));
@@ -667,6 +666,11 @@ mod tests {
         let found = find(&vec![vec![(40, 1), (160, 1), (280, 1)]; 8], 24);
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].cols(), found[0].rows.len()), (3, 8));
+        // Nor when each row has its second one in another column, as in a tick list.
+        let ticks = |r: usize| vec![(40, 1), (160 + 120 * (r / 5), 1)];
+        let found = find(&(0..15).map(ticks).collect::<Vec<_>>(), 24);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].cols(), found[0].rows.len()), (4, 15));
     }
 
     /// The two groups are letter spaces of 3 px and word spaces of 9. Letters that
