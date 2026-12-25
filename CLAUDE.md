@@ -5280,3 +5280,23 @@ words (Otsu); letters that touch or overhang have no space.
 - Open: the network loses the decimal point in very short numbers (`4.1` to `41`), nine
   of those ten errors. Small lowered figures and arrows are misread, and the sideways
   text is read as single wrong letters.
+
+## ★ A line is cropped only when its column is known (2026-12-25)
+
+Operator: "constant problem of early cropping". Measured by looking for ink that the
+edge of a line's crop cuts through: nothing on sharp pages, but two real causes.
+
+- **Columns read across:** their lines stand at different heights, so every crop cut
+  through its neighbours. `xy_cut::long_gutter` finds a gap by the lines it runs
+  through (`GUTTERS`, the same numbers as `table_grid`), also when a figure or a
+  heading crosses it further up. It comes before any cut across, which may only be the
+  space between two lines. A column gap is never narrower than one letter.
+- **Faint first letters:** a letter in specks was taken in only when the inner speck
+  came first ("security" read as "ecurity"). `makerow_row_crops` now goes on until
+  nothing is near.
+- **Small print** goes up to 9 px now, and two glyphs are enough to tell: a page number
+  alone in its region was read as large print.
+- A magazine page in three columns: from mixed lines to right, column by column. Of 39
+  pages five read better, four changed only in their boxes, the rest not at all.
+- **More white around a line is not the cure.** 216 short numbers: 8 wrong with 2 px
+  around them, 22 to 25 with 4, over 100 with 8. The lost decimal point is not cropping.

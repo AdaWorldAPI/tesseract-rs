@@ -998,7 +998,11 @@ impl LstmRecognizer {
             let reach = noise_readmit_reach(&spans);
 
             if !block.noise.is_empty() && row.blobs.len() > 1 {
-                if let Some(reach) = reach {
+                // Again until nothing is left to add: a faint letter is several
+                // specks, and the outer ones are only near once the inner ones are in.
+                let mut seen = None;
+                while let Some(reach) = reach.filter(|_| seen != Some((left, right))) {
+                    seen = Some((left, right));
                     for &(nl, nb, nr, nt) in &block.noise {
                         let vcenter = (nb + nt) as f32 / 2.0;
                         // Down to where descenders reach, also on a line without

@@ -140,6 +140,8 @@ pub struct XyCutParams {
     /// `0`, no extra floor; [`xy_cut`] raises it to three quarters of the glyph height,
     /// below which it is only the space between two lines.
     pub min_row_gap_px: usize,
+    /// Median glyph height of the page. Default `0`, unknown; [`xy_cut`] measures it.
+    pub glyph_px: usize,
     /// Maximum recursion depth. Default `6` — a Manhattan page is typically
     /// fully decomposed in 2–3 levels; 6 leaves headroom for pathological nests
     /// while bounding worst-case work.
@@ -165,6 +167,7 @@ impl Default for XyCutParams {
             min_gap_frac: 0.015,
             min_region_px: 24,
             min_row_gap_px: 0,
+            glyph_px: 0,
             max_depth: 6,
             ink_threshold_frac: 0.0,
             binarize_mode: BinarizeMode::default(),
@@ -190,6 +193,7 @@ impl XyCutParams {
                 .min_region_px
                 .max((MIN_REGION_GLYPHS * text as f32) as usize),
             min_row_gap_px: self.min_row_gap_px.max(3 * text / 4),
+            glyph_px: self.glyph_px.max(text),
             ..*self
         }
     }
@@ -769,6 +773,15 @@ const GUTTER_MIN_COLUMN_FRAC: f32 = 0.05;
 /// accidental word-gap alignments, and a real column of text holds many more.
 const GUTTER_MIN_LINES: usize = 3;
 
+/// How wide a gap between two columns is, in glyph heights, and through how many
+/// lines it has to run. Word spaces do not line up that often by chance. The same
+/// numbers part the columns of a table (`table_grid`).
+const GUTTERS: [(f32, usize); 2] = [(1.0, 10), (2.0, 5)];
+
+/// A column of text is at least this many glyph heights wide. A narrower one is a
+/// number or a mark that belongs to the text beside it.
+const TEXT_COLUMN_GLYPHS: usize = 12;
+
 /// Widest to narrowest column the fallback still takes for a grid.
 const GRID_MAX_WIDTH_RATIO: f32 = 1.5;
 
@@ -959,6 +972,135 @@ fn ink_bbox(binary: &[u8], w: usize, rect: PageRect) -> Option<PageRect> {
     })
 }
 
+/// The number of text lines in `rect`: runs of rows with at least a quarter of the
+/// fullest row's ink. Between two lines there may be a descender, not much more.
+fn text_lines(binary: &[u8], w: usize, rect: PageRect) -> usize {
+    let ink = |y: usize| {
+        let row = &binary[y * w + rect.left..y * w + rect.right];
+        row.iter().filter(|&&p| p == 0).count()
+    };
+    let rows: Vec<usize> = (rect.top..rect.bottom).map(ink).collect();
+    let full = rows.iter().copied().max().unwrap_or(0);
+    ink_runs(&rows.iter().map(|&n| 4 * n > full).collect::<Vec<_>>())
+}
+
+/// A cut of a rect: across the page or down it, and where, relative to the rect.
+enum Cut {
+    Down(usize),
+    Across(Vec<usize>),
+}
+
+/// How far `ink`, which starts inked, goes on until `gap` blanks in a row.
+fn run_to_gap<'a>(ink: impl Iterator<Item = &'a bool>, gap: usize) -> usize {
+    let (mut run, mut blank) = (0, 0);
+    for (i, &inked) in ink.enumerate() {
+        blank = if inked { 0 } else { blank + 1 };
+        if blank == gap {
+            break;
+        }
+        if inked {
+            run = i + 1;
+        }
+    }
+    run
+}
+
+/// The longest gap between two columns of text, when nothing else cuts `rect` down.
+///
+/// It is narrow for the page, or something crosses it further up or down: a
+/// figure, a heading. A gap through many lines is no chance ([`GUTTERS`]). Lines
+/// are counted on either side, for those of two columns need not stand at the same
+/// height. A gap through all of the rect is cut down its middle. Any other is
+/// first set free with cuts across, at blank rows only.
+fn long_gutter(binary: &[u8], w: usize, rect: PageRect, params: &XyCutParams) -> Option<Cut> {
+    let glyph = params.glyph_px;
+    let column = TEXT_COLUMN_GLYPHS * glyph;
+    if glyph == 0 || rect.width() < 2 * column {
+        return None;
+    }
+    let row = row_ink_profile(binary, w, rect, params);
+    // Blank strips one gap wide: (rows, top, bottom, left, right).
+    let mut strips = Vec::new();
+    for (wide, many) in GUTTERS {
+        let gap = (wide * glyph as f32) as usize;
+        let xs = rect.left + column..(rect.right - column).saturating_sub(gap);
+        let mut since = vec![rect.top; xs.len()];
+        for y in rect.top..=rect.bottom {
+            // The next ink right of x, or the row below the rect, which ends all.
+            let mut ink = if y == rect.bottom { 0 } else { usize::MAX };
+            if y < rect.bottom {
+                let line = &binary[y * w..(y + 1) * w];
+                ink = (xs.end..xs.end + gap)
+                    .find(|&x| line[x] == 0)
+                    .unwrap_or(ink);
+            }
+            for x in xs.clone().rev() {
+                if y < rect.bottom && binary[y * w + x] == 0 {
+                    ink = x;
+                }
+                if ink < x + gap {
+                    let top = std::mem::replace(&mut since[x - xs.start], y + 1);
+                    if y > top + many * glyph {
+                        strips.push((y - top, top, y, x, x + gap, many));
+                    }
+                }
+            }
+        }
+    }
+    strips.sort_unstable_by_key(|s| (std::cmp::Reverse(s.0), s.1, s.5, s.3));
+    strips.dedup_by(|next, s| {
+        let same = (next.1, next.2, next.5) == (s.1, s.2, s.5) && next.3 <= s.4;
+        if same {
+            s.4 = s.4.max(next.4);
+        }
+        same
+    });
+    strips.into_iter().find_map(|(_, top, bottom, l, r, many)| {
+        let blank = |y: &usize| !row[y - rect.top];
+        let top = if top == rect.top {
+            top
+        } else {
+            (top..bottom).find(blank)?
+        };
+        let bottom = if bottom == rect.bottom {
+            bottom
+        } else {
+            (top..bottom).rev().find(blank)?
+        };
+        let x = (l + r) / 2;
+        let lines = |left, right| {
+            let side = ink_bbox(
+                binary,
+                w,
+                PageRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+            )?;
+            // Up to the next gap like this one: a word is no column.
+            let ink = column_ink_profile(binary, w, side, params);
+            let wide = if left == x {
+                run_to_gap(ink.iter(), r - l)
+            } else {
+                run_to_gap(ink.iter().rev(), r - l)
+            };
+            (wide >= column).then(|| text_lines(binary, w, side))
+        };
+        let (a, b) = (lines(rect.left, x)?, lines(x, rect.right)?);
+        if a.max(b) < many || a.min(b) < GUTTER_MIN_LINES {
+            return None;
+        }
+        if (top, bottom) == (rect.top, rect.bottom) {
+            return Some(Cut::Down(x - rect.left));
+        }
+        let inner = |y: &usize| *y > rect.top && *y < rect.bottom;
+        let cuts = [top, bottom].into_iter().filter(inner);
+        Some(Cut::Across(cuts.map(|y| y - rect.top).collect()))
+    })
+}
+
 /// The cut below a one-line heading, or above a one-line footer, of a rect that
 /// cannot be cut otherwise. One line is too little for a region of its own, but
 /// it covers the gutter, so it is split off when the lines beside it have columns.
@@ -974,7 +1116,14 @@ fn heading_cut(
         let lines = ink_runs(&row_ink_profile(binary, w, rest, params));
         let col = column_ink_profile(binary, w, rest, params);
         lines >= GUTTER_MIN_LINES
-            && axis_cuts(&col, params.min_gap_frac, 0, params.min_region_px, true).is_some()
+            && axis_cuts(
+                &col,
+                params.min_gap_frac,
+                params.glyph_px,
+                params.min_region_px,
+                true,
+            )
+            .is_some()
     };
     let below = |cut: usize| PageRect {
         top: rect.top + cut,
@@ -1065,7 +1214,7 @@ fn split_rect_inner(
     let vcut = axis_cuts(
         &col,
         params.min_gap_frac,
-        0,
+        params.glyph_px,
         params.min_region_px,
         ink_runs(&row) >= GUTTER_MIN_LINES,
     );
@@ -1080,6 +1229,17 @@ fn split_rect_inner(
         let none = vcut.is_none();
         none.then(|| heading_cut(binary, w, rect, &row, params))?
     });
+
+    // Before a cut across, which may only be the space between two lines.
+    let gutter = match &vcut {
+        None => long_gutter(binary, w, rect, params),
+        Some(_) => None,
+    };
+    let (vcut, hcut) = match gutter {
+        Some(Cut::Down(x)) => (Some((1, vec![x])), None),
+        Some(Cut::Across(ys)) => (None, Some((1, ys))),
+        None => (vcut, hcut),
+    };
 
     // Choose the axis with the thickest valid valley; tie → vertical.
     let choose_vertical = match (
@@ -1165,6 +1325,107 @@ mod tests {
                 bottom: 40
             }
         );
+    }
+
+    /// Lines of words, 6 px glyphs 8 px apart, from `x` to `x + width`, 14 px from
+    /// line to line. Word spaces fall differently in every line, and every line has
+    /// a letter that reaches down to the next.
+    fn text(buf: &mut [u8], w: usize, x: usize, width: usize, y: usize, lines: usize) {
+        for (line, y) in (0..lines).map(|line| (line, y + 14 * line)) {
+            for g in (0..width / 8).filter(|g| (g + 3 * line) % 7 != 0) {
+                fill(buf, w, x + 8 * g, x + 8 * g + 6, y, y + 8);
+            }
+            fill(buf, w, x + 8, x + 14, y, y + 14);
+        }
+    }
+
+    fn cut(g: &[u8], w: usize) -> Vec<(usize, usize, usize, usize)> {
+        let leaves = xy_cut(g, w, g.len() / w, &XyCutParams::default());
+        let sides = |r: &PageRect| (r.left, r.top, r.right, r.bottom);
+        leaves.iter().map(sides).collect()
+    }
+
+    /// A magazine page: a 10 px gap is 1.4 % of the page and too narrow by its
+    /// width, and the lines of the right column stand between those of the left.
+    #[test]
+    fn a_narrow_gap_through_many_lines_parts_two_columns() {
+        let w = 760;
+        let mut g = page(w, 300);
+        text(&mut g, w, 20, 344, 20, 16);
+        text(&mut g, w, 372, 344, 26, 16);
+        let cut = cut(&g, w);
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        assert!(cut[0].2 < 370 && cut[1].0 >= 372, "{cut:?}");
+    }
+
+    /// The same gap below a heading and above a figure that both cross it.
+    #[test]
+    fn a_gap_that_something_crosses_still_parts_the_text_beside_it() {
+        let w = 760;
+        let mut g = page(w, 420);
+        text(&mut g, w, 20, 696, 10, 1);
+        text(&mut g, w, 20, 344, 28, 16);
+        text(&mut g, w, 372, 344, 28, 16);
+        fill(&mut g, w, 20, 716, 262, 300);
+        let cut = cut(&g, w);
+        let columns = cut.iter().filter(|c| c.2 - c.0 < 360).count();
+        assert_eq!((cut.len(), columns), (4, 2), "{cut:?}");
+    }
+
+    /// Few lines are no proof for the narrow gap, but they are for a wide one.
+    #[test]
+    fn few_lines_need_a_wide_gap() {
+        let w = 1400;
+        for (gap, leaves) in [(10, 1), (20, 2)] {
+            let mut g = page(w, 120);
+            text(&mut g, w, 20, 664, 10, 7);
+            text(&mut g, w, 682 + gap, 664, 10, 7);
+            let cut = cut(&g, w);
+            assert_eq!(cut.len(), leaves, "{gap}: {cut:?}");
+        }
+    }
+
+    /// A number beside every line is no column of text.
+    #[test]
+    fn a_narrow_strip_beside_the_text_stays_with_it() {
+        let w = 760;
+        let mut g = page(w, 300);
+        text(&mut g, w, 20, 640, 20, 16);
+        text(&mut g, w, 668, 40, 20, 16);
+        assert_eq!(cut(&g, w).len(), 1);
+    }
+
+    /// Words that stand below each other in every line, as in a chart of words, have
+    /// gaps like a gutter but no column between them.
+    #[test]
+    fn a_grid_of_words_is_not_cut_into_two_columns() {
+        let w = 760;
+        let mut g = page(w, 300);
+        for (x, y) in (20..700)
+            .step_by(40)
+            .flat_map(|x| (0..16).map(move |l| (x, 20 + 14 * l)))
+        {
+            fill(&mut g, w, x, x + 10, y, y + 8);
+            fill(&mut g, w, x + 12, x + 20, y, y + 11);
+        }
+        assert_eq!(cut(&g, w).len(), 1);
+    }
+
+    /// In a narrow column 1.5 % of the width is less than a word space.
+    #[test]
+    fn a_two_line_heading_is_not_cut_at_a_word_space() {
+        let w = 240;
+        let mut g = page(w, 300);
+        for y in [20, 40] {
+            fill(&mut g, w, 20, 120, y, y + 16);
+            fill(&mut g, w, 126, 220, y, y + 16);
+        }
+        // A body whose lines are too close to be told apart from a block.
+        for y in (100..260).step_by(11) {
+            text(&mut g, w, 20, 200, y, 1);
+        }
+        let cut = cut(&g, w);
+        assert_eq!(cut[0], (20, 20, 220, 56), "{cut:?}");
     }
 
     #[test]

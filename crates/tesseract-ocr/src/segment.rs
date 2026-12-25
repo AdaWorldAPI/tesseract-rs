@@ -124,10 +124,10 @@ fn local_adaptive_for_segmentation(
 }
 
 /// How many units a pixel counts for in the line finder: 1 from a median glyph
-/// height of 8 px on, otherwise enough to make the glyphs 16 units high.
+/// height of 10 px on, otherwise enough to make the glyphs 16 units high.
 fn measure_unit(text_height: Option<usize>) -> i32 {
     match text_height {
-        Some(t @ 1..=7) => 16_usize.div_ceil(t) as i32,
+        Some(t @ 1..=9) => 16_usize.div_ceil(t) as i32,
         _ => 1,
     }
 }
@@ -156,7 +156,7 @@ fn seed_block(grey: &[u8], w: usize, h: usize, mode: BinarizeMode, small_text: b
     // lines high, so it measures the boxes `unit` times larger. The page's
     // pixels stay as they are.
     let unit = if small_text {
-        measure_unit(crate::xy_cut::text_height(&binary, w, h, 5))
+        measure_unit(crate::xy_cut::text_height(&binary, w, h, 2))
     } else {
         1
     };
@@ -303,6 +303,19 @@ mod tests {
     /// Sanity check that the fixture actually exercises the pipeline (a
     /// meaningfully non-trivial base for the equality tests below, not an
     /// accidental empty-vs-empty comparison).
+    /// A page number of small print, alone in its region: two digits, 8 px high.
+    #[test]
+    fn two_small_digits_are_small_print() {
+        let (w, h) = (40, 24);
+        let mut grey = vec![255u8; w * h];
+        for y in 8..16 {
+            grey[y * w + 10..y * w + 14].fill(0);
+            grey[y * w + 18..y * w + 22].fill(0);
+        }
+        let block = segment_rows_with_mode(&grey, w, h, BinarizeMode::Otsu);
+        assert_eq!(block.unit, 2);
+    }
+
     #[test]
     fn two_row_page_fixture_yields_rows() {
         let (grey, w, h) = two_row_page();
