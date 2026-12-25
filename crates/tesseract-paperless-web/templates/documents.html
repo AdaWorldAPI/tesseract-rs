@@ -185,6 +185,7 @@
     <select id="bulk-action" name="action">
       <option value="assign">{{ self.t("Assign") }}</option>
       <option value="remove">{{ self.t("Remove") }}</option>
+      <option value="read_again">{{ self.t("Read the text again") }}</option>
       <option value="trash">{{ self.t("Move to trash") }}</option>
     </select>
     <label class="note" for="bulk-target" hidden>{{ self.t("Correspondent, document type or tag") }}</label>
@@ -211,7 +212,7 @@
       <p class="meta">
         {{ d.page_count }} {% if d.page_count == 1 %}{{ self.t("page") }}{% else %}{{ self.t("pages") }}{% endif %}
         &middot; {{ self.t("confidence") }} {{ d.confidence }}
-        {% if d.low_confidence %}<span class="low-conf">&middot; {{ self.t("low confidence") }}</span>{% endif %}
+        {% if d.low_confidence %}<span class="low-conf">&middot; {{ self.t("unreadable") }}</span>{% endif %}
       </p>
     </li>
     {% endfor %}

@@ -5301,3 +5301,21 @@ edge of a line's crop cuts through: nothing on sharp pages, but two real causes.
   pages five read better, four changed only in their boxes, the rest not at all.
 - **More white around a line is not the cure.** 216 short numbers: 8 wrong with 2 px
   around them, 22 to 25 with 4, over 100 with 8. The lost decimal point is not cropping.
+
+## ★ A page is read whichever way up it lies, and below 93 it is unreadable (2026-12-25)
+
+- **Limit 93 (operator):** `structured::LOW_CONFIDENCE_THRESHOLD`, was 65 and never
+  fired: nonsense scores 85 to 93.6, pages read correctly 94.7 and more. The archive
+  marks such documents "unlesbar", older ones too (`routes::unreadable`).
+- **Direction:** `tesseract_ocr::turn`. The mean confidence does not tell a page on its
+  side. The share of characters in words of three and more read with 97 does: 32 % and
+  more the right way up, about 6 % and less otherwise (29 pages, with the dictionaries;
+  without them nonsense gets to a third). Below 20 % the other three directions are
+  tried; one is taken only with more than twice the readable text. Quarter turns move
+  pixels, nothing is resampled. A page that needs it takes three to four times as long.
+- Stored boxes stay on the page as it was sent (`Straightened::to_source`).
+- **Phone photos:** `decode_image` applies the orientation mark (EXIF), as browsers do.
+  A photo archived before has its boxes in the old frame until "Text neu lesen".
+- **Bulk "Text neu lesen"** in the document list: one task each, one after the other.
+- Open: a PDF's `/Rotate` is not read; its pages are found by their text, only slower.
+  The web demo (`tesseract-ocr-web`) does neither of these yet.
