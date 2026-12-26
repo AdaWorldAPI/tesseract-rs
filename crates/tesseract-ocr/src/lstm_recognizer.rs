@@ -31,7 +31,7 @@ use tesseract_recognizer::{from_grey_pix, NetworkIo, TRand};
 
 use crate::image_input::{parse_pgm, prescale_grey_to_height, PgmError};
 use crate::network::{NetError, Network};
-use crate::second_reader::SecondReader;
+use crate::second_reader::{Opening, SecondReader};
 use crate::table_grid::{read_tables, FoundTable};
 use crate::xy_cut::BinarizeMode;
 
@@ -170,24 +170,11 @@ pub struct Document {
     /// (`eng.lstm` is a print-trained model). A conservative heuristic, not a
     /// proof.
     pub low_confidence: bool,
-    /// Shape-qualified drop caps on the page ([`crate::dropcap`]).
-    ///
-    /// **This is a LOSS counter, not a feature counter.** A drop cap is
-    /// rejected by `filter_blobs` into `.large`, never reaches `make_rows`, and
-    /// so contributes NO text — "Alice" reads as "ice". Measured, the fix that
-    /// worked for the period bug (widen the row crop) is HARMFUL here: a cap
-    /// spans ~2 line heights, so including it inflates the band ~3x and the
-    /// prescale then wrecks every other glyph on the line (the whole line
-    /// degrades to `"ye hewn to eet very tired of"`). The seam in
-    /// [`Self::makerow_row_crops`] therefore moves the crop's left edge by at
-    /// most ONE glyph width — enough to recover the cap/text seam, structurally
-    /// unable to recover an 81 px cap. So this count exists to make the loss
-    /// LOUD rather than silent: non-zero means the page dropped an initial that
-    /// no current path recovers. Recovering it needs the cap recognized as its
-    /// OWN unit and reattached — filed, not attempted.
+    /// Large initials on the page ([`crate::dropcap`]). Only the second reader
+    /// reads them.
     pub drop_caps: usize,
-    /// Rows of ink in which no word was found. They are missing from `page`,
-    /// so its confidences say nothing about them.
+    /// Rows of ink in which no word was found, or whose large initial nobody
+    /// read. That is missing from `page`, so its confidences say nothing about it.
     pub unread_rows: usize,
 }
 
@@ -229,7 +216,7 @@ pub struct LstmRecognizer {
 struct Reading<'a> {
     dict: Option<&'a DictLite>,
     second: Option<&'a SecondReader>,
-    /// Counts the rows in which nobody found a word.
+    /// Counts the rows in which nobody found a word, or read the large initial.
     unread: Option<&'a AtomicUsize>,
 }
 
@@ -240,6 +227,78 @@ impl<'a> From<Option<&'a DictLite>> for Reading<'a> {
             second: None,
             unread: None,
         }
+    }
+}
+
+/// The rows that a large initial opens, with it.
+fn opened_rows(block: &crate::textline::ToBlockCtx) -> Vec<(usize, crate::dropcap::DropCap)> {
+    if block.large.is_empty() {
+        return Vec::new();
+    }
+    // The line finder has moved the letters into the rows.
+    let in_rows = block.rows.iter().flat_map(|r| &r.blobs);
+    let letters: Vec<_> = in_rows.chain(&block.blobs).copied().collect();
+    let Some(usual) = crate::dropcap::ordinary_scale(&letters) else {
+        return Vec::new();
+    };
+    let ink = |row: &crate::textline::ToRow| {
+        let start = (i32::MAX, f32::MAX, i32::MIN, f32::MIN);
+        row.blobs.iter().fold(start, |(l, b, r, t), x| {
+            (l.min(x.0), b.min(x.1 as f32), r.max(x.2), t.max(x.3 as f32))
+        })
+    };
+    let rows: Vec<_> = block.rows.iter().map(ink).collect();
+    let caps = crate::dropcap::detect_drop_caps(&block.large, &letters);
+    caps.iter()
+        .filter_map(|c| {
+            Some((
+                crate::dropcap::opened_row(c, &caps, &rows, usual.mean_h)?,
+                *c,
+            ))
+        })
+        .collect()
+}
+
+/// The initial and, to its right, the rows of its line; paper around them. The
+/// boxes are in raster pixels: the initial's (left, top, right, bottom), the
+/// line's (top, right, bottom).
+fn line_with_initial(
+    grey: &[u8],
+    page_w: usize,
+    (left, up, right, down): (usize, usize, usize, usize),
+    (line_top, line_right, line_bottom): (usize, usize, usize),
+    apart: bool,
+) -> Opening {
+    const ROOM: usize = 4;
+    let (top, bottom) = (up.min(line_top), down.max(line_bottom));
+    let (first, last) = (left.saturating_sub(ROOM), line_right.max(right));
+    let w = last - first;
+    let mut seen: Vec<u8> = grey[line_top * page_w..line_bottom * page_w]
+        .chunks_exact(page_w)
+        .flat_map(|row| &row[left..last])
+        .copied()
+        .collect();
+    let at = seen.len() * 4 / 5;
+    let paper = *seen.select_nth_unstable(at).1;
+    let mut crop = vec![paper; w * (bottom - top + 2 * ROOM)];
+    for (y, to) in (top..bottom).zip(crop[ROOM * w..].chunks_exact_mut(w)) {
+        let mut take = |from: usize, until: usize| {
+            to[from - first..until - first]
+                .copy_from_slice(&grey[y * page_w + from..y * page_w + until]);
+        };
+        if (up..down).contains(&y) {
+            take(left, right);
+        }
+        if (line_top..line_bottom).contains(&y) {
+            take(right, last);
+        }
+    }
+    Opening {
+        crop,
+        w,
+        left: first as i32,
+        initial: (left as i32, right as i32),
+        apart,
     }
 }
 
@@ -966,11 +1025,9 @@ impl LstmRecognizer {
         // proven prescale+FromPix path, exactly as `RecognizeLine` does.
         const K_IMAGE_PADDING: i32 = 4;
         let unit = block.unit.max(1) as f32;
-        // Shape-qualified drop caps, computed ONCE against the page's own blob
-        // population (never per row — the population is a page property).
-        let caps = crate::dropcap::detect_drop_caps(&block.large, &block.blobs);
+        let opened = opened_rows(&block);
         let mut out: Vec<MakerowRowCrop> = Vec::with_capacity(block.rows.len());
-        for row in &block.rows {
+        for (index, row) in block.rows.iter().enumerate() {
             if row.blobs.is_empty() {
                 continue;
             }
@@ -1022,9 +1079,6 @@ impl LstmRecognizer {
             // real content from every sentence on the page. This only widens
             // the CROP; `make_rows` still never sees these blobs, so row
             // assignment, x-height and baseline fitting are untouched.
-            // Hoisted out of the noise guard below: the drop-cap seam uses the
-            // SAME population-relative yardstick, so both consumers must read
-            // one `reach`, not two independently-derived ones.
             let spans: Vec<(i32, i32)> = row.blobs.iter().map(|&(l, _, r, _)| (l, r)).collect();
             let reach = noise_readmit_reach(&spans);
 
@@ -1055,29 +1109,6 @@ impl LstmRecognizer {
                             bottom = bottom.min(nb as f32);
                             top = top.max(nt as f32);
                         }
-                    }
-                }
-            }
-
-            // Drop-cap seam. A cap spans several line heights, so
-            // `filter_blobs` rejects it into `.large` and `make_rows` never
-            // sees it — which is why "Alice" recognized as "ice". Measured,
-            // the two size-extreme defects have OPPOSITE correct treatments:
-            // a line-final period IS part of its line and only needed the
-            // crop to reach it, but including a whole cap forces the band to
-            // ~3x its true height and the prescale then wrecks every other
-            // glyph on the line (measured: the full line degrades to
-            // "ye hewn to eet very tired of"). So the seam moves the crop's
-            // LEFT edge only, by at most one glyph width, and never into the
-            // cap's body — it recovers the seam between cap and text, not the
-            // cap itself. Left edge only: `bottom`/`top` stay untouched, so
-            // the band height — the thing that broke — cannot change.
-            if !caps.is_empty() {
-                if let Some(r) = reach {
-                    if let Some(new_left) =
-                        crate::dropcap::seam_left_extension(left, bottom, top, &spans, &caps, r)
-                    {
-                        left = new_left;
                     }
                 }
             }
@@ -1124,7 +1155,24 @@ impl LstmRecognizer {
                 img_right as i32,
                 (h - img_top) as i32,
             );
+            let opening = opened.iter().find(|(row, _)| *row == index);
+            let opening = opening.map(|(_, cap)| {
+                let (l, b, r, t) = cap.bbox;
+                let raster = |v: i32| h as f32 - px(v as f32);
+                let clip = |v: f32, max: usize| (v.max(0.0) as usize).min(max);
+                let initial = (
+                    clip(px(l as f32).floor(), w),
+                    clip(raster(t).floor(), h),
+                    clip(px(r as f32).ceil(), w),
+                    clip(raster(b).ceil(), h),
+                );
+                let ink_left = row.blobs.iter().map(|b| b.0).min().unwrap_or(r);
+                let letters = row.xheight + row.ascrise;
+                let apart = (ink_left - r) as f32 > 0.25 * letters;
+                line_with_initial(grey, w, initial, (img_top, img_right, img_bottom), apart)
+            });
             out.push(MakerowRowCrop {
+                opening,
                 crop,
                 band_w,
                 band_h,
@@ -1266,8 +1314,11 @@ impl LstmRecognizer {
                     return done;
                 };
                 let line = self.read_row(row, with);
-                if let (Ok(None), Some(unread)) = (&line, with.unread) {
-                    unread.fetch_add(1, Ordering::Relaxed);
+                let initial_left = row.opening.is_some() && with.second.is_none();
+                if matches!(line, Ok(None)) || initial_left {
+                    if let Some(unread) = with.unread {
+                        unread.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 done.push((i, line));
             }
@@ -1295,6 +1346,21 @@ impl LstmRecognizer {
     /// words. A row our own reader is unsure of, or finds nothing in, goes to
     /// the second one.
     fn read_row(
+        &self,
+        row: &MakerowRowCrop,
+        with: Reading<'_>,
+    ) -> Result<Option<crate::renderer::LineWords>, RecognizerError> {
+        let mut line = self.read_line(row, with)?;
+        if let (Some(line), Some(opening), Some(second)) = (&mut line, &row.opening, with.second) {
+            second.open_line(opening, &mut line.words, &self.charset);
+            if let Some(first) = line.words.first().and_then(|w| w.char_boxes.first()) {
+                line.line_box.0 = line.line_box.0.min(first.0);
+            }
+        }
+        Ok(line)
+    }
+
+    fn read_line(
         &self,
         row: &MakerowRowCrop,
         with: Reading<'_>,
@@ -1453,6 +1519,33 @@ impl LstmRecognizer {
         dict: Option<&DictLite>,
         binarize_mode: BinarizeMode,
     ) -> Result<Vec<crate::renderer::LineWords>, RecognizerError> {
+        self.read_page_lines(grey, w, h, dict, binarize_mode, false)
+            .map(|(lines, _)| lines)
+    }
+
+    /// [`Self::recognize_page_blocks_words_with_mode`], with the lines our own
+    /// reader is unsure of read by the second one if `second_reader` is set and
+    /// there is one ([`Self::second`]). Also returns how many rows hold ink that
+    /// nobody read ([`Document::unread_rows`]).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::recognize_page_blocks_words`].
+    pub fn read_page_lines(
+        &self,
+        grey: &[u8],
+        w: usize,
+        h: usize,
+        dict: Option<&DictLite>,
+        binarize_mode: BinarizeMode,
+        second_reader: bool,
+    ) -> Result<(Vec<crate::renderer::LineWords>, usize), RecognizerError> {
+        let unread = AtomicUsize::new(0);
+        let with = Reading {
+            dict,
+            second: self.second.as_deref().filter(|_| second_reader),
+            unread: Some(&unread),
+        };
         let xy_params = crate::xy_cut::XyCutParams {
             binarize_mode,
             ..crate::xy_cut::XyCutParams::default()
@@ -1460,9 +1553,11 @@ impl LstmRecognizer {
         let binary = Self::binarize_page_with(grey, w, h, binarize_mode);
         let blocks = apply_grid_raster(crate::xy_cut::xy_cut(grey, w, h, &xy_params), &binary, w);
         if blocks.len() <= 1 {
-            return self.recognize_page_makerow_words_with_mode(grey, w, h, dict, binarize_mode);
+            let lines = self.read_whole(grey, w, h, with, binarize_mode)?;
+            return Ok((lines, unread.into_inner()));
         }
-        self.recognize_blocks_words(grey, w, h, dict.into(), binarize_mode, &blocks)
+        let lines = self.recognize_blocks_words(grey, w, h, with, binarize_mode, &blocks)?;
+        Ok((lines, unread.into_inner()))
     }
 
     /// The per-block crop → makerow → shift-back → no-content-loss-guard
@@ -2348,6 +2443,8 @@ impl Drop for ReadingThreads<'_> {
 /// shared unit consumed by both `recognize_page_makerow` (string) and
 /// `recognize_page_makerow_words` (words) so the two feed identical crops.
 struct MakerowRowCrop {
+    /// The line with the large initial that opens it, if one does.
+    opening: Option<Opening>,
     /// Raster-order grey crop, `band_h` rows of `band_w` bytes.
     crop: Vec<u8>,
     /// Crop width in original page pixels.

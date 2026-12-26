@@ -624,6 +624,9 @@ const DECODE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
 /// [`DECODE_MAX_PIXELS`] (checked BEFORE `to_luma8` allocates the second
 /// full-resolution buffer), decoder alloc ≤ 256 MiB.
 ///
+/// A phone photo is turned as its orientation mark says, the way a browser
+/// shows it.
+///
 /// Available with the `image-decode` feature.
 ///
 /// # Errors
@@ -633,7 +636,7 @@ const DECODE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
 /// [`from_grey_pix`]: tesseract_recognizer::from_grey_pix
 #[cfg(feature = "image-decode")]
 pub fn decode_image(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), ImageDecodeError> {
-    use image::{ImageReader, Limits};
+    use image::{DynamicImage, ImageDecoder as _, ImageReader, Limits};
     use std::io::Cursor;
 
     // Vet the declared dimensions from the HEADER before decoding any raster:
@@ -670,16 +673,49 @@ pub fn decode_image(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), ImageDecode
     limits.max_image_height = Some(DECODE_MAX_DIM);
     limits.max_alloc = Some(DECODE_MAX_ALLOC);
     reader.limits(limits);
-    let dynimg = reader
-        .decode()
-        .map_err(|e| ImageDecodeError::Decode(e.to_string()))?;
-    let grey = dynimg.to_luma8();
+    let refused = |e: image::ImageError| ImageDecodeError::Decode(e.to_string());
+    let mut decoder = reader.into_decoder().map_err(refused)?;
+    if decoder.total_bytes() > DECODE_MAX_ALLOC {
+        return Err(ImageDecodeError::TooLarge {
+            width: w,
+            height: h,
+        });
+    }
+    // An unreadable mark is ignored; the page is still read.
+    let mark = decoder.orientation().ok();
+    let mut dynimg = DynamicImage::from_decoder(decoder).map_err(refused)?;
+    if let Some(mark) = mark {
+        dynimg.apply_orientation(mark);
+    }
+    let grey = dynimg.into_luma8();
+    let (w, h) = (grey.width() as usize, grey.height() as usize);
     Ok((grey.into_raw(), w, h))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone stores the photo as the sensor saw it and marks how to turn it.
+    /// Disable: drop `apply_orientation`.
+    #[cfg(feature = "image-decode")]
+    #[test]
+    fn a_phone_photo_is_turned_as_its_mark_says() {
+        use image::ImageEncoder as _;
+        // Dark left half; mark 6: to be shown a quarter turn clockwise.
+        let photo = image::GrayImage::from_fn(32, 16, |x, _| image::Luma([u8::from(x > 15) * 255]));
+        let mark: &[u8] = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+        encoder.set_exif_metadata(mark.to_vec()).expect("mark");
+        encoder
+            .write_image(photo.as_raw(), 32, 16, image::ExtendedColorType::L8)
+            .expect("jpeg");
+        let (grey, w, h) = decode_image(&bytes).expect("decodes");
+        assert_eq!((w, h), (16, 32));
+        assert!(grey[2 * w + 8] < 60, "the dark half is on top");
+        assert!(grey[29 * w + 8] > 200);
+    }
 
     #[test]
     fn parses_a_p5_pgm() {
