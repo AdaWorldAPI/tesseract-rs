@@ -71,6 +71,8 @@ mod col {
     /// Added after the first release: [`super::LanceStore::connect`] adds it to
     /// a table that lacks it.
     pub const RECALLED_JSON: &str = "recalled_json";
+    /// Added later, as [`RECALLED_JSON`].
+    pub const READER_VERSION: &str = "reader_version";
 }
 
 /// Why a store operation failed.
@@ -125,11 +127,16 @@ fn schema() -> SchemaRef {
         // a new pattern.
         Field::new(col::SPO_JSON, DataType::Utf8, true),
         recalled_field(),
+        reader_version_field(),
     ]))
 }
 
 fn recalled_field() -> Field {
     Field::new(col::RECALLED_JSON, DataType::Utf8, true)
+}
+
+fn reader_version_field() -> Field {
+    Field::new(col::READER_VERSION, DataType::UInt32, true)
 }
 
 /// One archived document, as read back from the table — the paperless-ngx-
@@ -181,6 +188,9 @@ pub struct DocumentRow {
     /// wrote them with [`LanceStore::put_recalled`]; `None` when there are none.
     /// They are guesses: [`Self::doc_ir_json`] keeps what was read.
     pub recalled_json: Option<String>,
+    /// The version of the text recognition that read it; `None` for documents
+    /// read before versions were kept.
+    pub reader_version: Option<u32>,
 }
 
 impl DocumentRow {
@@ -262,8 +272,11 @@ impl LanceStore {
         if !legacy.is_empty() {
             table.drop_columns(&legacy).await?;
         }
-        if existing.field_with_name(col::RECALLED_JSON).is_err() {
-            let column = Arc::new(Schema::new(vec![recalled_field()]));
+        let added = [recalled_field(), reader_version_field()]
+            .into_iter()
+            .filter(|f| existing.field_with_name(f.name()).is_err());
+        for field in added {
+            let column = Arc::new(Schema::new(vec![field]));
             table
                 .add_columns()
                 .transform(lancedb::table::NewColumnTransform::AllNulls(column))
@@ -285,7 +298,7 @@ impl LanceStore {
     /// [`StoreError::Db`] if the write fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "as `put_recalled`, without its last column"
+        reason = "as `put_recalled`, without its last columns"
     )]
     pub async fn put(
         &self,
@@ -306,6 +319,7 @@ impl LanceStore {
             ingested_at_unix_ms,
             spo_json,
             None,
+            None,
         )
         .await
     }
@@ -313,7 +327,7 @@ impl LanceStore {
     /// [`Self::put`] with the words a book's fold left half legible
     /// (`recalled_json`), in the same write: some of them are corrected in `ir`,
     /// and what was read must never be lost. `None` clears what an earlier
-    /// reading left.
+    /// reading left. `reader_version` is that of the recognition that read it.
     ///
     /// # Errors
     /// As [`Self::put`].
@@ -332,6 +346,7 @@ impl LanceStore {
         ingested_at_unix_ms: i64,
         spo_json: Option<&str>,
         recalled_json: Option<&str>,
+        reader_version: Option<u32>,
     ) -> Result<DocumentGuid, StoreError> {
         let keys = mint_document_root(hash);
         let doc_ir_json = ogar_doc_ir::to_json(ir).map_err(StoreError::Json)?;
@@ -357,6 +372,7 @@ impl LanceStore {
                 Arc::new(Int64Array::from(vec![ingested_at_unix_ms])),
                 Arc::new(StringArray::from(vec![spo_json])),
                 Arc::new(StringArray::from(vec![recalled_json])),
+                Arc::new(UInt32Array::from(vec![reader_version])),
             ],
         )
         .map_err(|_| StoreError::Malformed("record batch assembly"))?;
@@ -516,6 +532,7 @@ fn rows_from_batches(batches: &[RecordBatch]) -> Result<Vec<DocumentRow>, StoreE
         let ingested_at = downcast_i64(batch, col::INGESTED_AT_UNIX_MS)?;
         let spo_json = downcast_str_opt(batch, col::SPO_JSON);
         let recalled_json = downcast_str_opt(batch, col::RECALLED_JSON);
+        let reader_version = downcast_u32(batch, col::READER_VERSION)?;
 
         for i in 0..batch.num_rows() {
             let mut g = [0u8; 16];
@@ -539,6 +556,7 @@ fn rows_from_batches(batches: &[RecordBatch]) -> Result<Vec<DocumentRow>, StoreE
                 recalled_json: recalled_json
                     .as_ref()
                     .and_then(|a| (!a.is_null(i)).then(|| a.value(i).to_string())),
+                reader_version: (!reader_version.is_null(i)).then(|| reader_version.value(i)),
             });
         }
     }
@@ -870,7 +888,7 @@ mod tests {
                 .fields()
                 .iter()
                 // Newer than that archive.
-                .filter(|f| f.name() != col::RECALLED_JSON)
+                .filter(|f| ![col::RECALLED_JSON, col::READER_VERSION].contains(&f.name().as_str()))
                 .map(|f| f.as_ref().clone())
                 .collect();
             fields.push(Field::new(col::LEGACY_TEXT, DataType::Utf8, false));
@@ -1075,7 +1093,7 @@ mod tests {
         assert!(store.meta().is_reviewed(&hex).await.expect("read"));
     }
 
-    /// A table from before the column existed is upgraded in place, and
+    /// A table from before the columns existed is upgraded in place, and
     /// suggestions round-trip, quotes included, without touching the text.
     #[tokio::test(flavor = "multi_thread")]
     async fn recalled_suggestions_round_trip_and_old_tables_gain_the_column() {
@@ -1092,7 +1110,7 @@ mod tests {
             .expect("put");
         store
             .table
-            .drop_columns(&[col::RECALLED_JSON])
+            .drop_columns(&[col::RECALLED_JSON, col::READER_VERSION])
             .await
             .expect("an old table");
         drop(store);
@@ -1100,13 +1118,15 @@ mod tests {
         let store = LanceStore::connect(&uri).await.expect("reopen");
         let row = store.get(&hex).await.expect("get").expect("kept");
         assert_eq!(row.recalled_json, None);
+        assert_eq!(row.reader_version, None);
         let said = r#"[{"suggestion":"don't"}]"#;
         store
-            .put_recalled(&hash, None, 90, false, &ir, 1, None, Some(said))
+            .put_recalled(&hash, None, 90, false, &ir, 1, None, Some(said), Some(3))
             .await
             .expect("put with words");
         let row = store.get(&hex).await.expect("get").expect("row");
         assert_eq!(row.recalled_json.as_deref(), Some(said));
+        assert_eq!(row.reader_version, Some(3));
         assert_eq!(row.doc_ir().expect("ir"), ir, "what was read is untouched");
         store
             .put(&hash, None, 90, false, &ir, 1, None)

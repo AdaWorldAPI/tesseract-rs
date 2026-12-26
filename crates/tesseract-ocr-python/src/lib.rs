@@ -137,6 +137,12 @@ impl Engine {
             number_dawg.as_deref(),
         )
         .map_err(exec_err)?;
+        // Reads the lines the model is unsure of; a model directory without it
+        // still works.
+        let executor = match tesseract_ogar::SecondReader::from_dir(base) {
+            Ok(second) => executor.with_second_reader(std::sync::Arc::new(second)),
+            Err(_) => executor,
+        };
 
         Ok(Self { executor })
     }
@@ -148,6 +154,9 @@ impl Engine {
     /// figure / header / footer), table cell grids, and page quality -- the
     /// full `tesseract-rs/doc.v1` JSON, parsed into a native Python `dict`
     /// (see [`json_to_py`]; never a raw JSON string).
+    ///
+    /// Lines the model is unsure of go to the second reader, if the model
+    /// directory holds it.
     ///
     /// Runs without the dictionary beam and without a field-harvest profile
     /// (`with_dict=False`, `harvest_profile=None` on the underlying
@@ -161,9 +170,9 @@ impl Engine {
                 grey: &grey,
                 width,
                 height,
-                binarize: tesseract_ogar::BinarizeMode::default(),
+                binarize: tesseract_ogar::binarize_mode_for(&grey, width, height),
                 ruled_tables: false,
-                second_reader: false,
+                second_reader: true,
                 with_dict: false,
                 harvest_profile: None,
             })

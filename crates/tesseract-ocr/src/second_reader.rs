@@ -230,6 +230,107 @@ impl SecondReader {
     }
 }
 
+/// A line that a large initial opens, which our own line finder leaves out.
+#[derive(Clone, Debug)]
+pub(crate) struct Opening {
+    /// The initial and the whole line beside it, with nothing else in it.
+    pub(crate) crop: Vec<u8>,
+    pub(crate) w: usize,
+    /// The crop's left edge, and the initial's edges, on the page.
+    pub(crate) left: i32,
+    pub(crate) initial: (i32, i32),
+    /// The space between the initial and the line is as wide as one between words.
+    pub(crate) apart: bool,
+}
+
+impl SecondReader {
+    /// Puts a large initial, and what touches it, before the `words` of the line
+    /// it opens. It is read together with the first two of them, and only counts
+    /// if the first and the start of the second come out as they were read
+    /// before: "Alicewas" for "ice was".
+    pub(crate) fn open_line(
+        &self,
+        opening: &Opening,
+        words: &mut Vec<WordResult>,
+        charset: &UniCharSet,
+    ) {
+        let text = |w: &WordResult| crate::renderer::word_text(charset, w);
+        let Some(first) = words.first() else { return };
+        let whole = text(first);
+        let own = whole.trim_start_matches(|c: char| !c.is_alphanumeric());
+        let second = words.get(1).map(text).unwrap_or_default();
+        let known: String = own.chars().chain(second.chars().take(2)).collect();
+        let Some(&(_, bottom, _, top)) = first.char_boxes.first() else {
+            return;
+        };
+        // Up to the third word: our boxes often end before a word does.
+        let w = opening.w;
+        let third = words.get(2).and_then(|w| w.char_boxes.first());
+        let cut = third.map_or(w, |b| usize::try_from(b.0 - opening.left).unwrap_or(0));
+        let cut = cut.min(w);
+        if own.is_empty() || known.chars().count() < 3 || cut < 3 {
+            return;
+        }
+        let crop: Vec<u8> = opening
+            .crop
+            .chunks_exact(w)
+            .flat_map(|row| &row[..cut])
+            .copied()
+            .collect();
+        let line_box = (opening.left, bottom, opening.left + cut as i32, top);
+        let read = self.read(&crop, cut, crop.len() / cut, line_box, charset, &[]);
+        let seen: String = read.iter().map(text).collect();
+        let Some(new) = seen.find(&known).map(|at| &seen[..at]) else {
+            return;
+        };
+        let letters = new.chars().count();
+        if !(1..=3).contains(&letters)
+            || !new.chars().all(char::is_alphabetic)
+            || !new.chars().next().is_some_and(char::is_uppercase)
+        {
+            return;
+        }
+        let sure = read[0].certs[0];
+        let (from, to) = opening.initial;
+        let boxes = (0..letters as i32).map(|i| {
+            let x = |i: i32| from + (to - from) * i / letters as i32;
+            (x(i), bottom, x(i + 1), top)
+        });
+        let id = |c: char| {
+            charset
+                .unichar_to_id(&c.to_string())
+                .map_or(0, |i| i as i32)
+        };
+        let mut opened = WordResult {
+            unichar_ids: new.chars().map(id).collect(),
+            text: Some(new.to_owned()),
+            certs: vec![sure; letters],
+            ratings: vec![0.0; letters],
+            char_boxes: boxes.collect(),
+            permuter: PermuterType::TopChoicePerm,
+            space_certainty: 0.0,
+            leading_space: false,
+        };
+        // "A cat" and "I think", but not "Z wischen".
+        if opening.apart && matches!(new, "A" | "I" | "O") {
+            words[0].leading_space = true;
+            words.insert(0, opened);
+            return;
+        }
+        opened.text = Some(new.to_owned() + own);
+        let junk = whole.chars().count() - own.chars().count();
+        let first = &mut words[0];
+        opened
+            .unichar_ids
+            .extend(first.unichar_ids.iter().skip(junk));
+        opened.certs.extend(first.certs.iter().skip(junk));
+        opened.ratings.extend(first.ratings.iter().skip(junk));
+        opened.char_boxes.extend(first.char_boxes.iter().skip(junk));
+        opened.permuter = first.permuter;
+        *first = opened;
+    }
+}
+
 /// How sure a reading is: the mean over its characters, 0 for none.
 fn certainty(seen: &[Seen]) -> f32 {
     seen.iter().map(|s| s.certainty).sum::<f32>() / seen.len().max(1) as f32

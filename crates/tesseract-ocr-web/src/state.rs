@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tesseract_core::DictLite;
+use tesseract_ocr::second_reader::SecondReader;
 use tesseract_ocr::LstmRecognizer;
 use tokio::sync::Semaphore;
 
@@ -104,19 +105,30 @@ impl AppState {
     /// a missing/corrupt `deu` model is logged and degrades gracefully (every
     /// `lang=deu` request falls back to `eng` — see [`AppState::model`]).
     pub fn load(model_dir: &Path) -> Result<Self, String> {
-        let eng = try_load_lang(model_dir, "eng")?.ok_or_else(|| {
+        let mut eng = try_load_lang(model_dir, "eng")?.ok_or_else(|| {
             format!(
                 "eng.lstm not found in {} (eng is required)",
                 model_dir.display()
             )
         })?;
-        let deu = match try_load_lang(model_dir, "deu") {
+        let mut deu = match try_load_lang(model_dir, "deu") {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("warning: deu model present but failed to load ({e}); lang=deu will fall back to eng");
                 None
             }
         };
+
+        // Reads the lines the models above are unsure of. Without it they are
+        // read by those alone.
+        match SecondReader::from_dir(model_dir).map(Arc::new) {
+            Ok(second) => {
+                for model in std::iter::once(&mut eng).chain(&mut deu) {
+                    model.recognizer.second = Some(second.clone());
+                }
+            }
+            Err(e) => eprintln!("warning: no second reader: {e}"),
+        }
 
         // One permit per hardware thread: enough to keep every core busy under
         // load without letting a burst of uploads oversubscribe CPU + memory.

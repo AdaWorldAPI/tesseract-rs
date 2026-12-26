@@ -5369,3 +5369,26 @@ on 40 of 40 lines, about as fast (0.05 to 0.07 s a line).
   pixel or two.
 - Open: a block 12 cut out alone merges three touching lines; pages in Greek, Cyrillic or
   Asian scripts need another model.
+
+## ★ Large initials are read, and an archive knows which texts are out of date (2026-12-26)
+
+- **Large initials ("Alice" read as "ice"):** `dropcap::opened_row` finds the line an
+  initial opens, and `second_reader::open_line` reads it together with that line's first
+  two words. It counts only if those come out as before: "Alicewas" for "ice was". This
+  also brings back letters that touch the initial. 44 of 48 generated openings (three
+  typefaces, letters two and three lines high), 0 before; a narrow sans-serif "I" is still lost.
+- An initial nobody read counts in `Document::unread_rows`; otherwise a page that is sure
+  of all its other words never reaches the second reader.
+- **The seam of 2026-08-06 never ran:** `make_rows` moves the letters into the rows, so the
+  detector got an empty list. It is gone. "Measured inert" was the hint.
+- **Reader version:** `tesseract_ogar::READER_VERSION` is stored with every text
+  (`reader_version`, nullable; also in the S3 record). The archive marks older texts
+  "mit älterer Version gelesen" and filters by it; the bulk action reads them again.
+  **Raise it when the reading changes;** the test `a_changed_reading_gets_a_new_version`
+  asks for it.
+- **Web demo:** turns pages lying on their side, honours the phone's orientation mark and
+  uses the second reader, in all its ways of reading (`ocr::read_page`). The Python module
+  uses the second reader and picks the binarization per page in `recognize_document`; it
+  does not turn pages, which needs the dictionaries.
+- Six of the seven documents in the live archive had been read before 2026-12-08. Before
+  judging the reader by an archived text, look at when it was read.

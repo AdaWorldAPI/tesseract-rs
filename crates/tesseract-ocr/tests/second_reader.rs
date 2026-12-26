@@ -98,3 +98,15 @@ fn umlauts_at_the_edge_keep_their_dots() {
     let text: Vec<&str> = words.iter().filter_map(|w| w.text.as_deref()).collect();
     assert_eq!(text.join(" "), "Ärzte führen Übungen in Österreich");
 }
+
+/// A large initial that touches the next letter: without the second reader both
+/// are lost. The lines below stay as they are. Disable: drop the `open_line`
+/// call in `read_row`.
+#[test]
+fn a_large_initial_is_read_with_the_line_it_opens() {
+    let page = page("quality/initial.pgm");
+    let r = recognizer();
+    let (alone, both) = (read(&r, &page, false), read(&r, &page, true));
+    assert!(alone.starts_with("lice was beginning"), "{alone}");
+    assert_eq!(both, format!("A{alone}"));
+}

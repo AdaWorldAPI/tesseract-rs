@@ -194,6 +194,12 @@ pub use tesseract_ocr::second_reader::{SecondReader, SecondReaderError, UNSURE};
 pub use tesseract_ocr::straighten::{straighten, straighten_turned, Straightened};
 /// The confidence below which a page counts as unreadable.
 pub use tesseract_ocr::structured::LOW_CONFIDENCE_THRESHOLD;
+
+/// The version of what reads a page. An archive keeps it with a text, to know
+/// which ones a new reading may improve. It goes up when old documents should be
+/// read again; the test `a_changed_reading_gets_a_new_version` in
+/// `tesseract-paperless-web` notices a changed reading.
+pub const READER_VERSION: u32 = 1;
 /// Finding out which way up a page is.
 pub use tesseract_ocr::turn::{best_turn, may_be_turned, Turn};
 
@@ -439,7 +445,7 @@ pub enum OcrResponse {
         page: DocPage,
         /// The harvested typed fields (empty when no harvest ran).
         fields: Vec<HarvestedField>,
-        /// Rows of ink in which no word was found
+        /// Rows of ink that nobody read, wholly or in part
         /// ([`tesseract_ocr::Document::unread_rows`]); not in `page`.
         unread_rows: usize,
     },

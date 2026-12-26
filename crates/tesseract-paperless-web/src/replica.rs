@@ -178,6 +178,9 @@ pub struct DocumentRecord {
     /// Absent in records written before suggestions existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recalled_json: Option<String>,
+    /// Absent in records written before versions were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_version: Option<u32>,
     pub has_original: bool,
 }
 
@@ -1188,6 +1191,7 @@ impl Replica {
                 doc_ir_json: row.doc_ir_json,
                 spo_json: row.spo_json,
                 recalled_json: row.recalled_json,
+                reader_version: row.reader_version,
                 has_original,
             };
             let body = serde_json::to_vec(&record).map_err(local)?;
@@ -1204,7 +1208,8 @@ impl Replica {
                         && r.low_confidence == record.low_confidence
                         && r.doc_ir_json == record.doc_ir_json
                         && r.spo_json == record.spo_json
-                        && r.recalled_json == record.recalled_json =>
+                        && r.recalled_json == record.recalled_json
+                        && r.reader_version == record.reader_version =>
                 {
                     // Under the lock a new reading is written under, so an
                     // intent noted for one is never removed here.
@@ -1586,6 +1591,7 @@ async fn restore_with(
                 record.ingested_at_unix_ms,
                 record.spo_json.as_deref(),
                 record.recalled_json.as_deref(),
+                record.reader_version,
             )
             .await
             .map_err(local)?;

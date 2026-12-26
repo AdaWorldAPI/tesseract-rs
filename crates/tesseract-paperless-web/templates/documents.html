@@ -113,6 +113,12 @@
       <label>{{ self.t("Added to") }}
         <input type="date" name="added_to" value="{{ filters.added_to }}">
       </label>
+      <label>{{ self.t("Recognition") }}
+        <select name="outdated">
+          <option value="">{{ self.t("any") }}</option>
+          <option value="1"{% if filters.outdated %} selected{% endif %}>{{ self.t("read by an older version") }}</option>
+        </select>
+      </label>
       <label>{{ self.t("Sort") }}
         <select name="sort">
           {# The empty value is the automatic order: newest first while browsing,
@@ -213,6 +219,7 @@
         {{ d.page_count }} {% if d.page_count == 1 %}{{ self.t("page") }}{% else %}{{ self.t("pages") }}{% endif %}
         &middot; {{ self.t("confidence") }} {{ d.confidence }}
         {% if d.low_confidence %}<span class="low-conf">&middot; {{ self.t("unreadable") }}</span>{% endif %}
+        {% if d.outdated %}&middot; {{ self.t("read by an older version") }}{% endif %}
       </p>
     </li>
     {% endfor %}

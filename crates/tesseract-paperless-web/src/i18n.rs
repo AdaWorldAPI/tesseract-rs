@@ -191,6 +191,11 @@ pub fn de(en: &str) -> Option<&'static str> {
         "pages" => "Seiten",
         "confidence" => "Konfidenz",
         "unreadable" => "unlesbar",
+        "Recognition" => "Texterkennung",
+        "read by an older version" => "mit älterer Version gelesen",
+        "An older version read this text. A new reading may be better." => {
+            "Diesen Text hat eine ältere Version gelesen. Eine neue Lesung kann besser sein."
+        }
         "Inbox pages" => "Seiten des Eingangs",
         "Newer" => "Neuere",
         "Older" => "Ältere",

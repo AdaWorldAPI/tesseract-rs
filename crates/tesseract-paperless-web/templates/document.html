@@ -380,6 +380,7 @@
     <h2>{{ self.t("Recognized text") }}</h2>
     <pre class="text">{{ text }}</pre>
     {% if has_original %}
+    {% if outdated %}<p class="note">{{ self.t("An older version read this text. A new reading may be better.") }}</p>{% endif %}
     <form class="inline" action="/documents/{{ hash_hex }}/read-again" method="post">
       <select name="ocr_lang" aria-label="{{ self.t("Document language") }}">
         <option value="deu">{{ self.t("German") }}</option>

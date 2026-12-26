@@ -3,12 +3,14 @@
 use std::io::Cursor;
 use std::time::Instant;
 
-use image::{ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder as _, ImageReader, Limits};
+use tesseract_ocr::xy_cut::binarize_mode_for;
 use tesseract_ocr::{
-    german_invoice_fields, mean_word_confidence, DocPage, LOW_CONFIDENCE_THRESHOLD,
+    german_invoice_fields, mean_word_confidence, second_reader, turn, DocPage, Document,
+    DocumentOptions, RecognizerError, LOW_CONFIDENCE_THRESHOLD,
 };
 
-use crate::state::AppState;
+use crate::state::{AppState, LangModel};
 
 /// Hard ceiling on a single decoded dimension (guards a degenerate aspect that
 /// slips under the pixel budget, e.g. `1 × 400_000_000`).
@@ -150,6 +152,96 @@ fn preprocess(
     }
 }
 
+/// The page as it was read.
+struct Read<T> {
+    out: T,
+    grey: Vec<u8>,
+    w: usize,
+    h: usize,
+    deskewed: bool,
+    rectified: bool,
+}
+
+/// Straightens the page as asked and reads it the way the document archive does:
+/// if too little of it can be read, in the other three directions too, and once
+/// it is the right way up, with the second reader for lines our own is unsure of.
+/// `read` gets the grey page and whether to use the second reader; it returns its
+/// result, the page for judging it and how many rows nobody could read.
+fn read_page<T>(
+    model: &LangModel,
+    decoded: Vec<u8>,
+    w: usize,
+    h: usize,
+    (deskew, rectify): (bool, bool),
+    read: impl Fn(&[u8], usize, usize, bool) -> Result<(T, DocPage, usize), RecognizerError>,
+) -> Result<Read<T>, String> {
+    let failed = |e| format!("recognition failed: {e}");
+    let go = |grey: &[u8], w, h| -> Result<_, String> {
+        let page = preprocess(grey, w, h, deskew, rectify);
+        let out = read(&page.0, page.1, page.2, false).map_err(failed)?;
+        Ok((page, out))
+    };
+    let mut page = go(&decoded, w, h)?;
+    if turn::may_be_turned(&page.1 .1) {
+        let mut tried = Vec::new();
+        for turn in turn::Turn::OTHERS {
+            let (grey, w, h) = turn.apply(&decoded, w, h);
+            tried.push((turn, read(&grey, w, h, false).map_err(failed)?.1));
+        }
+        let turn = turn::best_turn(&page.1 .1, &tried);
+        if turn != turn::Turn::None {
+            let (grey, w, h) = turn.apply(&decoded, w, h);
+            page = go(&grey, w, h)?;
+        }
+    }
+    let ((grey, w, h, deskewed, rectified), (mut out, words, unread)) = page;
+    // Only now: the second reader would find something in the wrong directions too.
+    let mut words = words.lines.iter().flat_map(|l| &l.words).peekable();
+    let unsure =
+        unread > 0 || words.peek().is_none() || words.any(|w| w.conf < second_reader::UNSURE);
+    if unsure && model.recognizer.second.is_some() {
+        out = read(&grey, w, h, true).map_err(failed)?.0;
+    }
+    Ok(Read {
+        out,
+        grey,
+        w,
+        h,
+        deskewed,
+        rectified,
+    })
+}
+
+/// [`read_page`] with the document reader and the German invoice fields.
+fn read_document(
+    model: &LangModel,
+    decoded: Vec<u8>,
+    w: usize,
+    h: usize,
+    straighten: (bool, bool),
+) -> Result<Read<Document>, String> {
+    let specs = german_invoice_fields();
+    read_page(
+        model,
+        decoded,
+        w,
+        h,
+        straighten,
+        |grey, w, h, second_reader| {
+            let opts = DocumentOptions {
+                binarize_mode: binarize_mode_for(grey, w, h),
+                second_reader,
+                ..DocumentOptions::default()
+            };
+            let dict = model.dict.as_ref();
+            let read = &model.recognizer;
+            let doc = read.recognize_document_with_options(grey, w, h, dict, Some(&specs), opts)?;
+            let (page, unread) = (doc.page.clone(), doc.unread_rows);
+            Ok((doc, page, unread))
+        },
+    )
+}
+
 fn decode_grey(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
     // Sniff the format from the bytes, then decode under explicit limits — the
     // `image` defaults set only a 512 MiB alloc cap and NO dimension cap, so a
@@ -163,9 +255,16 @@ fn decode_grey(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
 
-    let dynimg = reader.decode().map_err(|e| {
+    let refused = |e: image::ImageError| {
         format!("could not decode image (PNG, JPEG, WebP, TIFF, GIF, BMP, PNM supported): {e}")
-    })?;
+    };
+    let mut decoder = reader.into_decoder().map_err(refused)?;
+    if decoder.total_bytes() > MAX_DECODE_ALLOC {
+        return Err("image too large to decode".to_string());
+    }
+    // How to turn a phone photo; an unreadable mark is ignored.
+    let mark = decoder.orientation().ok();
+    let mut dynimg = DynamicImage::from_decoder(decoder).map_err(refused)?;
 
     let (w, h) = (dynimg.width() as usize, dynimg.height() as usize);
     if w == 0 || h == 0 {
@@ -183,8 +282,12 @@ fn decode_grey(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
         ));
     }
 
+    if let Some(mark) = mark {
+        dynimg.apply_orientation(mark);
+    }
     let grey = dynimg.to_luma8();
     drop(dynimg); // free the decoded source before the recognizer's working set
+    let (w, h) = (grey.width() as usize, grey.height() as usize);
     Ok((grey.into_raw(), w, h)) // Vec<u8>, row-major, len == w*h
 }
 
@@ -213,19 +316,23 @@ pub fn ocr_image_bytes(
     deskew: bool,
     rectify: bool,
 ) -> Result<OcrOutcome, String> {
-    let (decoded, w, decoded_h) = decode_grey(bytes)?;
-    let (raw, w, h, _deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
+    let (decoded, w, h) = decode_grey(bytes)?;
     let (_lang, model) = state.model(lang);
 
     let t0 = Instant::now();
-    let mode = tesseract_ocr::xy_cut::binarize_mode_for(&raw, w, h);
-    // Block-aware surface: multi-column pages read column-by-column in
-    // XY-cut order; a single-column page takes the identical whole-page
-    // path (see recognize_page_blocks_words' docs).
-    let lines = model
-        .recognizer
-        .recognize_page_blocks_words_with_mode(&raw, w, h, model.dict.as_ref(), mode)
-        .map_err(|e| format!("recognition failed: {e}"))?;
+    let charset = &model.recognizer.charset;
+    // Multi-column pages are read column by column, in reading order.
+    let read = |grey: &[u8], w, h, second_reader| {
+        let mode = binarize_mode_for(grey, w, h);
+        let dict = model.dict.as_ref();
+        let read = &model.recognizer;
+        let (lines, unread) = read.read_page_lines(grey, w, h, dict, mode, second_reader)?;
+        let page = DocPage::from_line_words(&lines, charset, w as u32, h as u32);
+        Ok(((lines, mode), page, unread))
+    };
+    let page = read_page(model, decoded, w, h, (deskew, rectify), read)?;
+    let ((lines, mode), raw, w, h) = (page.out, page.grey, page.w, page.h);
+    let rectified = page.rectified;
     // Paragraph-gap detection is strictly additive (only ever inserts a blank
     // line at a raw-pixel-measured structural break; never removes or
     // reorders content) and default-on, not gated behind a checkbox like
@@ -235,16 +342,12 @@ pub fn ocr_image_bytes(
     // keeps it silent on un-deskewed rotated pages.
     let binary = tesseract_ocr::xy_cut::binarize_page_with(&raw, w, h, mode);
     let para_gaps = tesseract_ocr::renderer::detect_paragraph_gaps(&binary, w, h, &lines);
-    let text = tesseract_ocr::renderer::render_text_with_gaps(
-        &lines,
-        &model.recognizer.charset,
-        &para_gaps,
-    )
-    .trim_end()
-    .to_string();
+    let text = tesseract_ocr::renderer::render_text_with_gaps(&lines, charset, &para_gaps)
+        .trim_end()
+        .to_string();
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let page = DocPage::from_line_words(&lines, &model.recognizer.charset, w as u32, h as u32);
+    let page = DocPage::from_line_words(&lines, charset, w as u32, h as u32);
     let mean = mean_word_confidence(&page);
     let char_count = text.chars().count();
     let line_count = text.lines().filter(|l| !l.trim().is_empty()).count();
@@ -287,17 +390,13 @@ pub fn ocr_image_bytes_json(
     deskew: bool,
     rectify: bool,
 ) -> Result<OcrJsonOutcome, String> {
-    let (decoded, w, decoded_h) = decode_grey(bytes)?;
-    let (raw, w, h, _deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
+    let (decoded, w, h) = decode_grey(bytes)?;
     let (_lang, model) = state.model(lang);
 
     let t0 = Instant::now();
-    let mode = tesseract_ocr::xy_cut::binarize_mode_for(&raw, w, h);
-    let specs = german_invoice_fields();
-    let doc = model
-        .recognizer
-        .recognize_document_with_mode(&raw, w, h, model.dict.as_ref(), Some(&specs), mode)
-        .map_err(|e| format!("recognition failed: {e}"))?;
+    let page = read_document(model, decoded, w, h, (deskew, rectify))?;
+    let doc = page.out;
+    let (w, h, rectified) = (page.w, page.h, page.rectified);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     Ok(OcrJsonOutcome {
@@ -393,17 +492,14 @@ pub fn ocr_image_bytes_debug(
     deskew: bool,
     rectify: bool,
 ) -> Result<OcrDebugOutcome, String> {
-    let (decoded, w, decoded_h) = decode_grey(bytes)?;
-    let (raw, w, h, deskewed, rectified) = preprocess(&decoded, w, decoded_h, deskew, rectify);
+    let (decoded, w, h) = decode_grey(bytes)?;
     let (lang, model) = state.model(lang);
 
     let t0 = Instant::now();
-    let mode = tesseract_ocr::xy_cut::binarize_mode_for(&raw, w, h);
-    let specs = german_invoice_fields();
-    let doc = model
-        .recognizer
-        .recognize_document_with_mode(&raw, w, h, model.dict.as_ref(), Some(&specs), mode)
-        .map_err(|e| format!("recognition failed: {e}"))?;
+    let page = read_document(model, decoded, w, h, (deskew, rectify))?;
+    let doc = page.out;
+    let (raw, w, h) = (page.grey, page.w, page.h);
+    let (deskewed, rectified) = (page.deskewed, page.rectified);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     Ok(OcrDebugOutcome {
@@ -441,6 +537,46 @@ mod tests {
     #[test]
     fn output_format_from_field_recognizes_json() {
         assert_eq!(OutputFormat::from_field(Some("json")), OutputFormat::Json);
+    }
+
+    fn state() -> AppState {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        AppState::load(&root.join("../../corpus/model")).expect("the committed models")
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(root.join("../../corpus").join(name)).expect("fixture")
+    }
+
+    /// A page lying on its side is read as if it were not, by all ways of
+    /// reading. Disable: skip the turning in `read_page`.
+    #[test]
+    fn a_page_on_its_side_is_read_as_the_right_way_up() {
+        let state = state();
+        let upright = fixture("pages/page_02.pgm");
+        let (grey, w, h) = tesseract_ocr::parse_pgm(&upright).expect("PGM");
+        let (grey, w, h) = turn::Turn::Right.apply(&grey, w, h);
+        let mut lying = format!("P5\n{w} {h}\n255\n").into_bytes();
+        lying.extend(grey);
+        let text = |bytes: &[u8]| ocr_image_bytes(&state, bytes, None, false, false).expect("text");
+        let json =
+            |bytes: &[u8]| ocr_image_bytes_json(&state, bytes, None, false, false).expect("json");
+        assert!(text(&upright).char_count > 200);
+        assert_eq!(text(&lying).text, text(&upright).text);
+        assert_eq!(json(&lying).json, json(&upright).json);
+    }
+
+    /// The large initial, which only the second reader reads, is in the text of
+    /// every way of reading. Disable: `second` left out in `AppState::load`.
+    #[test]
+    fn doubtful_lines_go_to_the_second_reader() {
+        let state = state();
+        let page = fixture("quality/initial.pgm");
+        let text = ocr_image_bytes(&state, &page, None, false, false).expect("text");
+        assert!(text.text.starts_with("Alice was"), "{}", text.text);
+        let json = ocr_image_bytes_json(&state, &page, None, false, false).expect("json");
+        assert!(json.json.contains("Alice"), "{}", json.json);
     }
 
     // -----------------------------------------------------------------

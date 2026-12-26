@@ -37,6 +37,7 @@ use crate::fetch::fetch_image_url;
 use crate::ingest::{ingest_for_customer, now_unix_ms, read_again, IngestError, IngestOutcome};
 use crate::state::{AppState, AutoSlot, OcrLang};
 use crate::tasks::{Task, TaskStatus};
+use tesseract_ogar::READER_VERSION;
 
 /// Gives every page template access to the deployment's branding
 /// ([`crate::branding`]) as `self.brand()`, so no handler has to pass it in.
@@ -890,6 +891,7 @@ struct DocumentListItem {
     page_count: u16,
     confidence: String,
     low_confidence: bool,
+    outdated: bool,
     /// The link that shows this document in the document list's preview pane,
     /// keeping the list's filters and page; empty where there is no pane (the
     /// inbox).
@@ -932,6 +934,7 @@ impl DocumentListItem {
     /// Build a row from text already derived from its IR, so the IR is
     /// parsed once per row rather than once per field.
     fn from_row_with_text(r: DocumentRow, text: &str) -> Self {
+        let outdated = outdated(&r);
         Self {
             hash_hex: r.content_sha256_hex,
             filename: r.filename.unwrap_or_else(|| "(untitled)".to_string()),
@@ -940,6 +943,7 @@ impl DocumentListItem {
             page_count: r.page_count,
             confidence: confidence_str(r.mean_confidence, text),
             low_confidence: unreadable(r.low_confidence, r.mean_confidence, text),
+            outdated,
             preview_href: String::new(),
             detail_href: String::new(),
         }
@@ -964,6 +968,13 @@ impl DocumentListItem {
 fn unreadable(flagged: bool, mean_confidence: u32, text: &str) -> bool {
     let limit = tesseract_ogar::LOW_CONFIDENCE_THRESHOLD;
     flagged || (!text.trim().is_empty() && (mean_confidence as f32) < limit)
+}
+
+/// Whether an older version of the recognition read the document, so reading it
+/// again may give a better text. A PDF's own text has no confidence, and none
+/// is better.
+fn outdated(row: &DocumentRow) -> bool {
+    row.mean_confidence > 0 && row.reader_version.is_none_or(|v| v < READER_VERSION)
 }
 
 /// Whether the document was read in English: facts were looked for, which only
@@ -1048,6 +1059,7 @@ struct FilterView {
     tags_value: String,
     added_from: String,
     added_to: String,
+    outdated: bool,
     /// The sort order's query value; empty when none was asked for.
     sort: &'static str,
     /// The search text and filters as a query string, without `page` and
@@ -1132,6 +1144,8 @@ struct DocumentsQuery {
     /// `YYYY-MM-DD`, inclusive, UTC.
     added_from: Option<String>,
     added_to: Option<String>,
+    /// `1`: only documents an older version of the recognition read.
+    outdated: Option<String>,
     sort: Option<String>,
     page: Option<String>,
     /// The hash of the document shown in the preview pane.
@@ -1157,6 +1171,7 @@ struct ListFilter {
     /// `YYYY-MM-DD`, already validated; the whole day counts.
     added_from: Option<String>,
     added_to: Option<String>,
+    outdated: bool,
     /// `None`: not asked for (or not a known order).
     sort: Option<SortOrder>,
 }
@@ -1194,6 +1209,7 @@ impl ListFilter {
             tags,
             added_from,
             added_to,
+            outdated: non_empty(&q.outdated) == Some("1"),
             sort: non_empty(&q.sort).and_then(SortOrder::parse),
         };
         (filter, problems)
@@ -1206,7 +1222,10 @@ impl ListFilter {
 
     /// Whether any filter is set; the sort order is not one.
     fn is_active(&self) -> bool {
-        self.needs_assignments() || self.added_from.is_some() || self.added_to.is_some()
+        self.needs_assignments()
+            || self.added_from.is_some()
+            || self.added_to.is_some()
+            || self.outdated
     }
 
     fn tags_csv(&self) -> String {
@@ -1292,6 +1311,7 @@ fn filter_documents(
                     .all(|id| held.contains(&(h, MetaKind::Tag, *id)))
                 && from.is_none_or(|ms| r.ingested_at_unix_ms >= ms)
                 && to.is_none_or(|ms| r.ingested_at_unix_ms <= ms)
+                && (!f.outdated || outdated(r))
         })
         .collect()
 }
@@ -1376,6 +1396,9 @@ fn filter_query(query: &str, f: &ListFilter) -> String {
     if let Some(d) = &f.added_to {
         parts.push(format!("added_to={}", pct(d)));
     }
+    if f.outdated {
+        parts.push("outdated=1".to_string());
+    }
     if let Some(order) = f.sort {
         parts.push(format!("sort={}", order.as_str()));
     }
@@ -1423,6 +1446,7 @@ fn parse_list_query(list: &str) -> DocumentsQuery {
             "tag_add" => q.tag_add = v,
             "added_from" => q.added_from = v,
             "added_to" => q.added_to = v,
+            "outdated" => q.outdated = v,
             "sort" => q.sort = v,
             "more_like" => q.more_like = v,
             _ => {}
@@ -1499,6 +1523,7 @@ impl FilterView {
             tags_value: f.tags_csv(),
             added_from: f.added_from.clone().unwrap_or_default(),
             added_to: f.added_to.clone().unwrap_or_default(),
+            outdated: f.outdated,
             sort: f.sort.map_or("", SortOrder::as_str),
             filter_query: filter_query(query, f),
             filtered: f.is_active(),
@@ -2077,6 +2102,7 @@ struct DocumentDetailTemplate {
     page_count: u16,
     confidence: String,
     low_confidence: bool,
+    outdated: bool,
     ingested_at: String,
     text: String,
     regions: Vec<RegionView>,
@@ -2417,6 +2443,7 @@ fn not_found_detail(hash_hex: &str, error: impl Into<String>) -> DocumentDetailT
         page_count: 0,
         confidence: String::new(),
         low_confidence: false,
+        outdated: false,
         ingested_at: String::new(),
         text: String::new(),
         regions: Vec::new(),
@@ -2704,6 +2731,7 @@ async fn document_detail_page(
         .into_iter()
         .partition(|r| r.applied);
     let in_english = read_in_english(&row);
+    let outdated = outdated(&row);
     render(&DocumentDetailTemplate {
         groups: kind_groups(&defs, &assigns),
         reviewed,
@@ -2730,6 +2758,7 @@ async fn document_detail_page(
         page_count: row.page_count,
         confidence: confidence_str(row.mean_confidence, &text),
         low_confidence: unreadable(row.low_confidence, row.mean_confidence, &text),
+        outdated,
         ingested_at: format_unix_ms(row.ingested_at_unix_ms),
         text,
         regions,
@@ -6340,6 +6369,30 @@ mod tests {
         assert_eq!(confidence_str(0, "hello"), "0");
     }
 
+    /// A document an older version read is marked, and found by the filter; a PDF's
+    /// own text, which nothing read, is not. Disable: `outdated` without its first
+    /// condition, or without its second.
+    #[test]
+    fn a_document_read_by_an_older_version_is_marked_and_found() {
+        let read_by = |hash: &str, version, confidence| DocumentRow {
+            reader_version: version,
+            ..list_row(hash, Some("a.png"), 1, 1, confidence)
+        };
+        let rows = vec![
+            read_by("before", None, 97),
+            read_by("older", Some(READER_VERSION - 1), 97),
+            read_by("now", Some(READER_VERSION), 97),
+            read_by("own-text", None, 0),
+        ];
+        let (f, _) = ListFilter::from_query(&query_of(&[("outdated", "1")]));
+        assert!(f.is_active());
+        let found = filter_documents(rows.clone(), &[], &f);
+        assert_eq!(hashes(&found), ["before", "older"]);
+        let marked = |r: DocumentRow| DocumentListItem::from_row_with_text(r, "text").outdated;
+        let marked: Vec<bool> = rows.into_iter().map(marked).collect();
+        assert_eq!(marked, [true, true, false, false]);
+    }
+
     /// Below 95 a document is unreadable, also when the flag stored with it says
     /// otherwise; one without words is not. Disable: return `flagged`.
     #[test]
@@ -8655,6 +8708,7 @@ mod tests {
             ingested_at_unix_ms,
             spo_json: None,
             recalled_json: None,
+            reader_version: None,
         }
     }
 
@@ -8683,6 +8737,7 @@ mod tests {
                 "tag_add" => q.tag_add = v,
                 "added_from" => q.added_from = v,
                 "added_to" => q.added_to = v,
+                "outdated" => q.outdated = v,
                 "sort" => q.sort = v,
                 other => panic!("unknown key {other}"),
             }
@@ -8963,12 +9018,13 @@ mod tests {
             tags: vec![3, 4],
             added_from: Some("2024-01-01".to_string()),
             added_to: Some("2024-02-01".to_string()),
+            outdated: true,
             sort: Some(SortOrder::TitleAsc),
         };
         assert_eq!(
             filter_query("a b&c=ä", &f),
             "q=a%20b%26c%3D%C3%A4&correspondent=1&document_type=2&tags=3,4\
-             &added_from=2024-01-01&added_to=2024-02-01&sort=title_asc"
+             &added_from=2024-01-01&added_to=2024-02-01&outdated=1&sort=title_asc"
         );
         assert_eq!(filter_query("", &ListFilter::default()), "");
         assert_eq!(documents_href("", &ListFilter::default()), "/documents");

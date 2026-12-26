@@ -28,7 +28,7 @@ use tesseract_ogar::recall::{recall, Recalled, TextMemory};
 use tesseract_ogar::sentences::assemble_sentences;
 use tesseract_ogar::{
     best_turn, binarize_mode_for, may_be_turned, straighten_turned, OcrExecError, OcrExecutor,
-    OcrRequest, OcrResponse, Straightened, Turn,
+    OcrRequest, OcrResponse, Straightened, Turn, READER_VERSION,
 };
 use tesseract_paperless::archive_meta::Collection;
 use tesseract_paperless::blobs::{BlobError, PutOutcome};
@@ -400,6 +400,7 @@ pub async fn ingest_into(
             ingested_at_unix_ms,
             reading.spo_json.as_deref(),
             reading.recalled_json.as_deref(),
+            Some(READER_VERSION),
         )
         .await
         .map_err(IngestError::Store)?;
@@ -586,6 +587,7 @@ async fn store_reading(
             row.ingested_at_unix_ms,
             reading.spo_json.as_deref(),
             reading.recalled_json.as_deref(),
+            Some(READER_VERSION),
         )
         .await
         .map_err(IngestError::Store)?;
@@ -608,6 +610,7 @@ async fn store_reading(
                 row.ingested_at_unix_ms,
                 row.spo_json.as_deref(),
                 row.recalled_json.as_deref(),
+                row.reader_version,
             )
             .await
             .map_err(IngestError::Store)?;
@@ -1788,6 +1791,36 @@ pub(crate) mod tests {
         assert!(after.contains(second_line), "{after}");
         let clean = (clean.0.as_slice(), clean.1, clean.2);
         assert_eq!(read(&both, clean), read(&alone, clean));
+    }
+
+    /// Whoever changes what a page is read as raises [`READER_VERSION`], or
+    /// archives never learn that their texts are out of date. The pages: a
+    /// large initial, a clean text and a table. Disable:
+    /// change any of the texts, for instance by not reading the initial.
+    #[test]
+    fn a_changed_reading_gets_a_new_version() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+        let second = tesseract_ogar::SecondReader::from_dir(&root.join("model")).expect("model");
+        let executor = english_executor().with_second_reader(second.into());
+        let mut texts = String::new();
+        for name in [
+            "quality/initial.pgm",
+            "pages/page_02.pgm",
+            "lab/lab_table_ruled.pgm",
+        ] {
+            let bytes = std::fs::read(root.join(name)).expect("fixture");
+            let (grey, w, h) = tesseract_ogar::parse_pgm(&bytes).expect("PGM");
+            let (json, _) = recognize_page(&executor, None, &grey, w, h).expect("recognized");
+            let doc: Value = serde_json::from_str(&json).expect("JSON");
+            texts += doc["pages"][0]["plain_text"].as_str().expect("text");
+            texts.push('\n');
+        }
+        let digest = format!("{:?}", ContentSha256::of(texts.as_bytes()));
+        assert_eq!(
+            (READER_VERSION, &digest[..16]),
+            (1, "fcb6863a4b6bb795"),
+            "the reading changed: raise READER_VERSION and note the new digest\n{texts}"
+        );
     }
 
     /// A row in which our own reader finds no word is missing from the page, so
