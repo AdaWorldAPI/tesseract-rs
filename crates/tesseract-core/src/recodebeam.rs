@@ -436,6 +436,9 @@ pub struct RecodeBeamSearch<'a> {
 pub struct WordResult {
     /// Per-character unichar ids, `unichar_ids[word_start..word_end)`.
     pub unichar_ids: Vec<i32>,
+    /// The word's text when another reader read it, whose characters need not
+    /// be in the charset; `None` means the text is that of `unichar_ids`.
+    pub text: Option<String>,
     /// Per-character certainties (log-prob), same range.
     pub certs: Vec<f32>,
     /// Per-character CTC ratings (negative summed log-prob), same range.
@@ -1885,6 +1888,7 @@ impl<'a> RecodeBeamSearch<'a> {
 
             words.push(WordResult {
                 unichar_ids: unichar_ids[word_start..word_end].to_vec(),
+                text: None,
                 certs: certs[word_start..word_end].to_vec(),
                 ratings: ratings[word_start..word_end].to_vec(),
                 char_boxes,

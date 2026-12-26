@@ -36,6 +36,7 @@ pub mod page_furniture;
 pub mod pageseg;
 pub mod rectify;
 pub mod renderer;
+pub mod second_reader;
 pub mod seedfill;
 mod segment;
 pub mod shadow;

@@ -353,6 +353,11 @@ pub fn straighten_turned(grey: &[u8], w: usize, h: usize, turn: Turn) -> Option<
     })
 }
 
+/// The least rotation worth redrawing a page for, in pixels along its longer
+/// side. leptonica's angle is off by about that much: ten straight pages of 512
+/// by 720 were turned by one or two pixels.
+const MIN_ROTATION: f64 = 2.5;
+
 /// Detect the skew as leptonica does and rotate on a canvas large enough to
 /// hold every source pixel. Blank padding is trimmed again, never the page's
 /// own margin.
@@ -368,6 +373,9 @@ fn rotate_uncropped(
     let angle = (std::f64::consts::PI / 180.0) as f32 * detected.angle;
     let (sin, cos) = f64::from(angle).sin_cos();
     let (wf, hf) = (w as f64, h as f64);
+    if wf.max(hf) * sin.abs() < MIN_ROTATION {
+        return None;
+    }
     let pad_for = |grown: f64, side: f64| ((grown - side) / 2.0).max(0.0).ceil() as usize + 2;
     let px = pad_for(wf * cos.abs() + hf * sin.abs(), wf);
     let py = pad_for(hf * cos.abs() + wf * sin.abs(), hf);
@@ -613,5 +621,16 @@ mod tests {
             straighten(&text_page(420, 300, 30), 420, 300, false, true),
             None
         );
+    }
+
+    /// leptonica turned these straight pages by a pixel or two.
+    #[test]
+    fn a_straight_page_is_not_redrawn() {
+        let pages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/pages");
+        for n in ["page_01.pgm", "page_10.pgm"] {
+            let bytes = std::fs::read(pages.join(n)).expect("fixture");
+            let (grey, w, h) = crate::image_input::parse_pgm(&bytes).expect("PGM");
+            assert!(straighten(&grey, w, h, true, true).is_none(), "{n}");
+        }
     }
 }

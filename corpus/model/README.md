@@ -29,6 +29,15 @@ path — see the top-level `CLAUDE.md`, "B2 is DONE").
 The three DAWGs are consumed together by `tesseract-core`'s DAWG walker
 (`DictLite`) for the dictionary-beam path (plan Phase 1, Batch 1A / "C1").
 
+## The second reader
+
+| File | Source | Role |
+|---|---|---|
+| `latin_ppocrv5_rec.onnx` | [`PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx`](https://huggingface.co/PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx), `inference.onnx`, unchanged | PaddleOCR's line reader for Latin scripts (German included). Reads the lines the Tesseract models are unsure of (`tesseract_ocr::second_reader`). |
+| `latin_ppocrv5_rec.dict.txt` | [`PaddlePaddle/PaddleOCR`](https://github.com/PaddlePaddle/PaddleOCR), `ppocr/utils/dict/ppocrv5_latin_dict.txt`, unchanged | Its characters, one per line. |
+
+Both are under the Apache License 2.0, copyright PaddlePaddle Authors.
+
 ## Falsifier fixtures (not part of the `eng` or `deu` model)
 
 Two components from *other* traineddata files live here for one reason: they
@@ -80,6 +89,8 @@ committed to this directory:
 | `eng.lstm-punc-dawg` | `c3e90e22c6bfc25365e5f5cdf09397e9e3fd58e07903b6d1f76a4450893601bf` |
 | `eng.lstm-number-dawg` | `7104fc60ebd9093f2ebfefd5bd27347a68fe9b6ce03be3135c8cbdabcdd99994` |
 | `chi_sim.lstm-recoder` | `7ee2c195d397aa4fccd5efc5ab5e71d21d8e94425151d5f978cd74b546c4bb12` |
+| `latin_ppocrv5_rec.onnx` | `7888113072263cb471b93f66dd5e2ad70548dc526fa1ace760d0d973dd121498` |
+| `latin_ppocrv5_rec.dict.txt` | `ccbcc45730b3fbbd9050c5bc74db6a99067141ef1035e3d14889a84a6b9b1aff` |
 | `eng.unicharset` (legacy) | `c55602aa6fcff8461491ef52362a176bacc9950ad9b6eb4ccf8b78e46f504179` |
 
 ## Why these files are here

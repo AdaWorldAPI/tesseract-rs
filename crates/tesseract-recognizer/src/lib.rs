@@ -28,6 +28,7 @@ pub mod input;
 pub mod layers2d;
 pub mod lstm;
 pub mod networkio;
+pub mod onnx;
 pub mod stridemap;
 pub mod trand;
 pub mod weight_matrix;

@@ -31,6 +31,7 @@ use tesseract_recognizer::{from_grey_pix, NetworkIo, TRand};
 
 use crate::image_input::{parse_pgm, prescale_grey_to_height, PgmError};
 use crate::network::{NetError, Network};
+use crate::second_reader::SecondReader;
 use crate::table_grid::{read_tables, FoundTable};
 use crate::xy_cut::BinarizeMode;
 
@@ -139,6 +140,10 @@ pub struct DocumentOptions {
     /// holds a ruled table: a page without one is recognized exactly as with
     /// both flags off, so the pair is safe to switch on for every page.
     pub ruled_tables_only: bool,
+    /// Give the lines our own reader is unsure of to the second one
+    /// ([`crate::second_reader`]), if one was added
+    /// ([`LstmRecognizer::second`]).
+    pub second_reader: bool,
 }
 
 /// The result of [`LstmRecognizer::recognize_document`] — the rendered
@@ -181,6 +186,9 @@ pub struct Document {
     /// no current path recovers. Recovering it needs the cap recognized as its
     /// OWN unit and reattached — filed, not attempted.
     pub drop_caps: usize,
+    /// Rows of ink in which no word was found. They are missing from `page`,
+    /// so its confidences say nothing about them.
+    pub unread_rows: usize,
 }
 
 /// A loaded LSTM recognizer — the network plus the char-set / recoder tissue and
@@ -211,6 +219,28 @@ pub struct LstmRecognizer {
     pub charset: UniCharSet,
     /// The unichar recoder (`E-CPP-PARITY-7`).
     pub recoder: UnicharCompress,
+    /// The second reader for [`DocumentOptions::second_reader`], if there is
+    /// one.
+    pub second: Option<std::sync::Arc<SecondReader>>,
+}
+
+/// What a row is read with.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    dict: Option<&'a DictLite>,
+    second: Option<&'a SecondReader>,
+    /// Counts the rows in which nobody found a word.
+    unread: Option<&'a AtomicUsize>,
+}
+
+impl<'a> From<Option<&'a DictLite>> for Reading<'a> {
+    fn from(dict: Option<&'a DictLite>) -> Self {
+        Self {
+            dict,
+            second: None,
+            unread: None,
+        }
+    }
 }
 
 /// Where one text line ends and its neighbours begin, in the block's units.
@@ -1189,7 +1219,19 @@ impl LstmRecognizer {
         dict: Option<&DictLite>,
         binarize_mode: BinarizeMode,
     ) -> Result<Vec<crate::renderer::LineWords>, RecognizerError> {
-        self.read_rows(&self.makerow_row_crops(grey, w, h, binarize_mode), dict)
+        self.read_whole(grey, w, h, dict.into(), binarize_mode)
+    }
+
+    /// The page's rows, found and read without looking for blocks.
+    fn read_whole(
+        &self,
+        grey: &[u8],
+        w: usize,
+        h: usize,
+        with: Reading<'_>,
+        binarize_mode: BinarizeMode,
+    ) -> Result<Vec<crate::renderer::LineWords>, RecognizerError> {
+        self.read_rows(&self.makerow_row_crops(grey, w, h, binarize_mode), with)
             .map(|lines| lines.into_iter().flatten().collect())
     }
 
@@ -1201,19 +1243,19 @@ impl LstmRecognizer {
     fn read_rows(
         &self,
         rows: &[MakerowRowCrop],
-        dict: Option<&DictLite>,
+        with: Reading<'_>,
     ) -> Result<Vec<Option<crate::renderer::LineWords>>, RecognizerError> {
         static BUSY: AtomicUsize = AtomicUsize::new(0);
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let threads = ReadingThreads::claim(&BUSY, cores, rows.len());
-        self.read_rows_on(threads.count, rows, dict)
+        self.read_rows_on(threads.count, rows, with)
     }
 
     fn read_rows_on(
         &self,
         threads: usize,
         rows: &[MakerowRowCrop],
-        dict: Option<&DictLite>,
+        with: Reading<'_>,
     ) -> Result<Vec<Option<crate::renderer::LineWords>>, RecognizerError> {
         let next = AtomicUsize::new(0);
         let work = || {
@@ -1223,7 +1265,11 @@ impl LstmRecognizer {
                 let Some(row) = rows.get(i) else {
                     return done;
                 };
-                done.push((i, self.read_row(row, dict)));
+                let line = self.read_row(row, with);
+                if let (Ok(None), Some(unread)) = (&line, with.unread) {
+                    unread.fetch_add(1, Ordering::Relaxed);
+                }
+                done.push((i, line));
             }
         };
         let helpers = threads.min(rows.len()).saturating_sub(1);
@@ -1246,8 +1292,39 @@ impl LstmRecognizer {
     }
 
     /// Recognize one row; `None` when it is too small to scale or holds no
-    /// words.
+    /// words. A row our own reader is unsure of, or finds nothing in, goes to
+    /// the second one.
     fn read_row(
+        &self,
+        row: &MakerowRowCrop,
+        with: Reading<'_>,
+    ) -> Result<Option<crate::renderer::LineWords>, RecognizerError> {
+        let own = self.read_row_ourselves(row, with.dict)?;
+        let sure = |l: &crate::renderer::LineWords| {
+            let mut words = l.words.iter().map(crate::renderer::word_confidence);
+            words.all(|c| c >= crate::second_reader::UNSURE)
+        };
+        let Some(second) = with.second.filter(|_| !own.as_ref().is_some_and(sure)) else {
+            return Ok(own);
+        };
+        let (w, h) = (row.band_w, row.band_h);
+        let ours = own.as_ref().map_or(&[][..], |l| &l.words);
+        let words = second.read(&row.crop, w, h, row.line_box, &self.charset, ours);
+        // In a row without words for us it may only have seen a pattern.
+        let found = |w: &tesseract_core::WordResult| {
+            crate::renderer::word_confidence(w) >= crate::structured::LOW_CONFIDENCE_THRESHOLD
+        };
+        if words.is_empty() || (own.is_none() && !words.iter().all(found)) {
+            return Ok(own);
+        }
+        Ok(Some(crate::renderer::LineWords {
+            words,
+            line_box: row.line_box,
+            metrics: Some(row.metrics),
+        }))
+    }
+
+    fn read_row_ourselves(
         &self,
         row: &MakerowRowCrop,
         dict: Option<&DictLite>,
@@ -1385,7 +1462,7 @@ impl LstmRecognizer {
         if blocks.len() <= 1 {
             return self.recognize_page_makerow_words_with_mode(grey, w, h, dict, binarize_mode);
         }
-        self.recognize_blocks_words(grey, w, h, dict, binarize_mode, &blocks)
+        self.recognize_blocks_words(grey, w, h, dict.into(), binarize_mode, &blocks)
     }
 
     /// The per-block crop → makerow → shift-back → no-content-loss-guard
@@ -1409,11 +1486,11 @@ impl LstmRecognizer {
         grey: &[u8],
         w: usize,
         h: usize,
-        dict: Option<&DictLite>,
+        with: Reading<'_>,
         binarize_mode: BinarizeMode,
         blocks: &[crate::xy_cut::PageRect],
     ) -> Result<Vec<crate::renderer::LineWords>, RecognizerError> {
-        let read = self.read_blocks(grey, w, h, dict, binarize_mode, blocks)?;
+        let read = self.read_blocks(grey, w, h, with, binarize_mode, blocks)?;
         let any_block_empty = read.iter().any(Vec::is_empty);
         let out: Vec<crate::renderer::LineWords> = read.into_iter().flatten().collect();
 
@@ -1428,8 +1505,7 @@ impl LstmRecognizer {
         // better). The extra whole-page pass costs one recognition, paid only
         // in the suspicious case, never on a cleanly-split page.
         if any_block_empty || out.is_empty() {
-            let whole =
-                self.recognize_page_makerow_words_with_mode(grey, w, h, dict, binarize_mode)?;
+            let whole = self.read_whole(grey, w, h, with, binarize_mode)?;
             let words_of =
                 |ls: &[crate::renderer::LineWords]| ls.iter().map(|l| l.words.len()).sum::<usize>();
             if words_of(&whole) > words_of(&out) {
@@ -1446,7 +1522,7 @@ impl LstmRecognizer {
         grey: &[u8],
         w: usize,
         h: usize,
-        dict: Option<&DictLite>,
+        with: Reading<'_>,
         binarize_mode: BinarizeMode,
         blocks: &[crate::xy_cut::PageRect],
     ) -> Result<Vec<Vec<crate::renderer::LineWords>>, RecognizerError> {
@@ -1483,7 +1559,7 @@ impl LstmRecognizer {
             found.push((dx, dy, rows.len()));
         }
 
-        let mut lines = self.read_rows(&rows, dict)?.into_iter();
+        let mut lines = self.read_rows(&rows, with)?.into_iter();
         let mut out: Vec<Vec<crate::renderer::LineWords>> = Vec::new();
         let mut start = 0;
         for (dx, dy, end) in found {
@@ -1613,6 +1689,12 @@ impl LstmRecognizer {
         opts: DocumentOptions,
     ) -> Result<Document, RecognizerError> {
         let binarize_mode = opts.binarize_mode;
+        let unread = AtomicUsize::new(0);
+        let with = Reading {
+            dict,
+            second: self.second.as_deref().filter(|_| opts.second_reader),
+            unread: Some(&unread),
+        };
         // The ORIGINAL page's binarization — hoisted above recognition
         // because layout, table detection and figure detection must all see
         // the page AS PRINTED. `strip_borders` (below) changes only what the
@@ -1692,7 +1774,7 @@ impl LstmRecognizer {
         // and read without them.
         let ruled = |t: &FoundTable| opts.strip_borders && is_ruled_table(&binary, w, h, t.rect);
         let mut tables = read_tables(&recog_binary, w, h, |t| {
-            self.read_table(recog_grey, w, h, dict, binarize_mode, t, ruled(t))
+            self.read_table(recog_grey, w, h, with, binarize_mode, t, ruled(t))
         })?;
         let ruled_rects: Vec<_> = tables
             .iter()
@@ -1743,9 +1825,9 @@ impl LstmRecognizer {
             let rec_blocks =
                 segment_for_document(rest_recog, w, h, &xy_params, rest_binary, rest_opts);
             if rec_blocks.len() <= 1 {
-                self.recognize_page_makerow_words_with_mode(rest_recog, w, h, dict, binarize_mode)?
+                self.read_whole(rest_recog, w, h, with, binarize_mode)?
             } else {
-                self.recognize_blocks_words(rest_recog, w, h, dict, binarize_mode, &rec_blocks)?
+                self.recognize_blocks_words(rest_recog, w, h, with, binarize_mode, &rec_blocks)?
             }
         };
         for (t, rows) in &mut tables {
@@ -1886,6 +1968,7 @@ impl LstmRecognizer {
             mean_confidence,
             low_confidence,
             drop_caps,
+            unread_rows: unread.load(Ordering::Relaxed),
         })
     }
 
@@ -1898,12 +1981,12 @@ impl LstmRecognizer {
         grey: &[u8],
         w: usize,
         h: usize,
-        dict: Option<&DictLite>,
+        with: Reading<'_>,
         binarize_mode: BinarizeMode,
         table: &FoundTable,
         ruled: bool,
     ) -> Result<Option<Vec<crate::renderer::LineWords>>, RecognizerError> {
-        let columns = self.read_blocks(grey, w, h, dict, binarize_mode, &table.columns())?;
+        let columns = self.read_blocks(grey, w, h, with, binarize_mode, &table.columns())?;
         if table.unproven && !ruled {
             let text = |l| crate::renderer::render_text(std::slice::from_ref(l), &self.charset);
             let cells: Vec<Vec<String>> = columns
@@ -2228,6 +2311,7 @@ impl LstmRecognizer {
             momentum,
             charset,
             recoder,
+            second: None,
         })
     }
 }
@@ -2618,10 +2702,10 @@ mod makerow_page_tests {
         let (grey, w, h) = crate::image_input::parse_pgm(&read("pages/page_01.pgm")).expect("page");
         let rows = r.makerow_row_crops(&grey, w, h, BinarizeMode::default());
         assert!(rows.len() > 4, "enough rows to share out: {}", rows.len());
-        let one = r.read_rows_on(1, &rows, None).expect("read");
+        let one = r.read_rows_on(1, &rows, None.into()).expect("read");
         assert!(one.iter().flatten().count() > 4);
         for threads in [3, 64] {
-            let many = r.read_rows_on(threads, &rows, None).expect("read");
+            let many = r.read_rows_on(threads, &rows, None.into()).expect("read");
             assert_eq!(format!("{one:?}"), format!("{many:?}"), "{threads} threads");
         }
     }

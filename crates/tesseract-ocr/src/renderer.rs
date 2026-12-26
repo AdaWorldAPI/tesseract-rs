@@ -209,7 +209,13 @@ fn to_image_rect(bx: (i32, i32, i32, i32), page_w: i32, page_h: i32) -> (i32, i3
 /// A word's unichar ids as text — `AppendUTF8WordText` (`resultiterator.cpp:705-719`):
 /// concatenate `word->BestUTF8(i, false)` for every character in the word,
 /// which for our transcode is exactly [`ids_to_text`] over the word's ids.
-pub(crate) fn word_text(charset: &CharSet, word: &WordResult) -> String {
+///
+/// A word another reader read ([`crate::second_reader`]) brings its own text.
+#[must_use]
+pub fn word_text(charset: &CharSet, word: &WordResult) -> String {
+    if let Some(text) = &word.text {
+        return text.clone();
+    }
     let ids: Vec<u32> = word.unichar_ids.iter().map(|&id| id as u32).collect();
     ids_to_text(charset, &ids)
 }
@@ -733,6 +739,7 @@ mod tests {
     fn word(ids: &[i32], leading_space: bool, cert: f32, box_: (i32, i32, i32, i32)) -> WordResult {
         WordResult {
             unichar_ids: ids.to_vec(),
+            text: None,
             certs: ids.iter().map(|_| cert).collect(),
             ratings: ids.iter().map(|_| 0.0).collect(),
             char_boxes: ids.iter().map(|_| box_).collect(),

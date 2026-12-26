@@ -49,7 +49,8 @@ use std::path::Path;
 
 use lopdf::Document;
 use tesseract_core::dawg::DawgError;
-use tesseract_core::{ids_to_text, CharSet, DictLite, WordResult};
+use tesseract_core::{CharSet, DictLite, WordResult};
+use tesseract_ocr::renderer::word_text;
 use tesseract_ocr::{LstmRecognizer, RecognizerError};
 
 mod image_extract;
@@ -377,8 +378,7 @@ impl OcrPipeline {
 /// box; [`render_searchable_pdf`]'s existing zero/negative-area guard
 /// already skips it, so no separate check is needed here.
 fn word_result_to_placed(word: &WordResult, charset: &CharSet, page_h: i32) -> PlacedWord {
-    let ids: Vec<u32> = word.unichar_ids.iter().map(|&id| id as u32).collect();
-    let text = ids_to_text(charset, &ids);
+    let text = word_text(charset, word);
 
     let (mut left, mut bottom, mut right, mut top) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for &(l, b, r, t) in &word.char_boxes {

@@ -186,6 +186,8 @@ pub use deepnsm::vocabulary::{Token, Vocabulary};
 /// crate, same reasoning as [`DocPage`] above.
 pub use tesseract_ocr::parse_pgm;
 
+/// The reader for lines our own one is unsure of.
+pub use tesseract_ocr::second_reader::{SecondReader, SecondReaderError, UNSURE};
 /// Fold, rotation and trapezoid correction without cropping, plus the map from a
 /// straightened box back to the original page, re-exported so a caller can
 /// straighten a page before [`OcrRequest::RecognizeDocument`].
@@ -326,6 +328,9 @@ pub enum OcrRequest<'a> {
         /// Safe to switch on for every page: a page without a ruled table
         /// segments as it does with `false`, only the stripped rules differ.
         ruled_tables: bool,
+        /// Give the lines our own reader is unsure of to the second one
+        /// ([`OcrExecutor::with_second_reader`]). No effect without one.
+        second_reader: bool,
     },
     /// `harvest_fields` — the typed field harvest over an already-recognized
     /// page's word output. `harvest_profile` is required (unknown / empty
@@ -434,6 +439,9 @@ pub enum OcrResponse {
         page: DocPage,
         /// The harvested typed fields (empty when no harvest ran).
         fields: Vec<HarvestedField>,
+        /// Rows of ink in which no word was found
+        /// ([`tesseract_ocr::Document::unread_rows`]); not in `page`.
+        unread_rows: usize,
     },
     /// `harvest_fields`'s `fields` output.
     Fields(Vec<HarvestedField>),
@@ -686,6 +694,20 @@ impl OcrExecutor {
         Ok(Self { recognizer, dict })
     }
 
+    /// Adds the second reader, which [`OcrRequest::RecognizeDocument`] can ask
+    /// for. Several executors can share one.
+    #[must_use]
+    pub fn with_second_reader(mut self, reader: std::sync::Arc<SecondReader>) -> Self {
+        self.recognizer.second = Some(reader);
+        self
+    }
+
+    /// Whether [`Self::with_second_reader`] was used.
+    #[must_use]
+    pub fn has_second_reader(&self) -> bool {
+        self.recognizer.second.is_some()
+    }
+
     /// The declared capability name this request implements — the join key
     /// to [`ogar_vocab::ocr_actions::ocr_actions`]'s `def.predicate`.
     #[must_use]
@@ -872,11 +894,16 @@ impl OcrExecutor {
                 harvest_profile,
                 binarize,
                 ruled_tables,
+                second_reader,
             } => {
                 let dict = if with_dict { self.dict.as_ref() } else { None };
                 let specs = harvest_specs(harvest_profile)?;
                 let Document {
-                    json, page, fields, ..
+                    json,
+                    page,
+                    fields,
+                    unread_rows,
+                    ..
                 } = self
                     .recognizer
                     .recognize_document_with_options(
@@ -889,6 +916,7 @@ impl OcrExecutor {
                             binarize_mode: binarize,
                             strip_borders: ruled_tables,
                             ruled_tables_only: ruled_tables,
+                            second_reader,
                         },
                     )
                     .map_err(OcrExecError::Recognizer)?;
@@ -896,6 +924,7 @@ impl OcrExecutor {
                     doc_json: json,
                     page,
                     fields,
+                    unread_rows,
                 })
             }
             OcrRequest::HarvestFields {
@@ -1057,6 +1086,7 @@ mod tests {
                 harvest_profile: None,
                 binarize: BinarizeMode::default(),
                 ruled_tables: false,
+                second_reader: false,
             },
             OcrRequest::HarvestFields {
                 line_words: &[],
@@ -1427,6 +1457,7 @@ mod tests {
                 harvest_profile: None,
                 binarize: BinarizeMode::default(),
                 ruled_tables: false,
+                second_reader: false,
             })
             .expect("recognize_document via BinarizeMode::default()");
         let via_explicit_otsu = executor
@@ -1438,6 +1469,7 @@ mod tests {
                 harvest_profile: None,
                 binarize: BinarizeMode::Otsu,
                 ruled_tables: false,
+                second_reader: false,
             })
             .expect("recognize_document via explicit BinarizeMode::Otsu");
         assert_eq!(

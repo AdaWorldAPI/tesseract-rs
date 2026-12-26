@@ -146,7 +146,20 @@ impl ShearRamp {
         const MIN_SLOPE: f32 = 0.0087;
         self.m0.abs() > MIN_SLOPE || (self.m1.abs() * h as f32) > MIN_SLOPE
     }
+
+    /// Whether the ramp moves the ends of some line on a page of this size
+    /// apart by at least [`MIN_DRIFT`].
+    fn is_measurable(&self, w: usize, h: usize) -> bool {
+        self.at(0.0).abs().max(self.at(h as f32).abs()) * w as f32 >= MIN_DRIFT
+    }
 }
+
+/// The least drift, in pixels from one end of a line to the other, that is
+/// believed. A baseline is known to a pixel or two, so on a narrow page noise
+/// looks like a tilt: a straight block 128 pixels wide was sheared by three, and
+/// its wrong characters went from 0.6 to 17 %. Only matters below 575 pixels;
+/// on wider pages [`ShearRamp::is_significant`] asks for more.
+const MIN_DRIFT: f32 = 5.0;
 
 /// Fewest rows that may show a trapezoid; fewer can only show a common tilt.
 const MIN_RAMP_ROWS: usize = 5;
@@ -518,7 +531,7 @@ pub fn auto_rectify_traced(
         let Some(ramp) = fit_shear_ramp(&detect_row_shears(page, w, page_h)) else {
             break;
         };
-        if !ramp.is_significant(page_h) {
+        if !ramp.is_significant(page_h) || !ramp.is_measurable(w, page_h) {
             break;
         }
         let (out, out_h, step) = rectify_grey_traced(page, w, page_h, &ramp);
@@ -967,5 +980,20 @@ mod tests {
             m1: 0.001 / 600.0
         }
         .is_significant(600));
+    }
+
+    /// A tilt of three pixels on a page 128 wide is what noise looks like; the
+    /// same slope on a wide page is real.
+    #[test]
+    fn a_tilt_of_a_few_pixels_is_not_believed() {
+        let ramp = ShearRamp {
+            m0: 0.0233,
+            m1: 0.0,
+        };
+        assert!(ramp.is_significant(139));
+        assert!(!ramp.is_measurable(128, 139));
+        assert!(ramp.is_measurable(512, 720));
+        // The slope may come from the far end alone.
+        assert!(ShearRamp { m0: 0.0, m1: 1e-4 }.is_measurable(512, 720));
     }
 }
