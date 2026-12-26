@@ -144,18 +144,16 @@ impl SecondReader {
         if w < 3 || h < 6 || crop.len() != w * h {
             return Vec::new();
         }
-        let crop = own_rows(crop, w);
-        let first = self.look(&crop, w, 1.0);
-        let seen = if certainty(&first) < SURE {
-            let wider = self.look(&crop, w, WIDER);
-            if certainty(&wider) > certainty(&first) {
-                wider
-            } else {
-                first
+        let mut crop = std::borrow::Cow::Borrowed(crop);
+        let mut seen = self.best_look(&crop, w);
+        // Ink at the edge is a neighbouring line's, or an accent of this one's.
+        // Only the reading tells: the neighbour's makes it less sure.
+        if let Some(own) = own_rows(&crop, w) {
+            let without = self.best_look(&own, w);
+            if certainty(&without) > certainty(&seen) {
+                (crop, seen) = (own.into(), without);
             }
-        } else {
-            first
-        };
+        }
         let ink = ink_columns(&crop, w);
         let scale = w as f64 / f64::from((line_box.2 - line_box.0).max(1));
         let edge = |x: i32| f64::from(x - line_box.0) * scale;
@@ -171,6 +169,21 @@ impl SecondReader {
             line_box,
             charset,
         )
+    }
+
+    /// The surer one of the line as it is and drawn wider, which is only tried
+    /// when needed.
+    fn best_look(&self, crop: &[u8], w: usize) -> Vec<Seen> {
+        let first = self.look(crop, w, 1.0);
+        if certainty(&first) >= SURE {
+            return first;
+        }
+        let wider = self.look(crop, w, WIDER);
+        if certainty(&wider) > certainty(&first) {
+            wider
+        } else {
+            first
+        }
     }
 
     /// One reading of the line, at `stretch` times its width.
@@ -249,10 +262,11 @@ fn ink_level(grey: &[u8]) -> u8 {
 /// The line's own rows. A crop is generous, so it often holds slices of the
 /// neighbouring lines. Where ink touches the crop's upper or lower edge, the
 /// crop ends at the emptiest row of the outer third, with some paper put on.
-fn own_rows(crop: &[u8], w: usize) -> Vec<u8> {
+/// `None` when there is nothing to cut off.
+fn own_rows(crop: &[u8], w: usize) -> Option<Vec<u8>> {
     let h = crop.len() / w;
     if h < 12 {
-        return crop.to_vec();
+        return None;
     }
     let level = ink_level(crop);
     let ink: Vec<usize> = crop
@@ -269,6 +283,9 @@ fn own_rows(crop: &[u8], w: usize) -> Vec<u8> {
     };
     let top = emptiest(&mut ink.iter());
     let bottom = h - emptiest(&mut ink.iter().rev());
+    if top == 0 && bottom == h {
+        return None;
+    }
     let own = &crop[top * w..bottom * w];
     let paper = {
         let mut g = own.to_vec();
@@ -284,7 +301,7 @@ fn own_rows(crop: &[u8], w: usize) -> Vec<u8> {
     if bottom < h {
         out.extend_from_slice(&room);
     }
-    out
+    Some(out)
 }
 
 /// Lanczos, one direction after the other; a smaller result averages over
@@ -453,7 +470,7 @@ mod tests {
         (0..w * h).map(|i| if on(i) { 20 } else { 230 }).collect()
     }
 
-    /// Disable: return the crop unchanged.
+    /// Disable: return `None`.
     #[test]
     fn slices_of_the_neighbouring_lines_are_cut_off() {
         let ink_rows = |c: &[u8]| {
@@ -463,7 +480,7 @@ mod tests {
                 .filter(|r| r.contains(&20))
                 .count()
         };
-        let own = own_rows(&crop(40, 40, &[0..4, 12..28, 37..40]), 40);
+        let own = own_rows(&crop(40, 40, &[0..4, 12..28, 37..40]), 40).expect("cut");
         assert_eq!(ink_rows(&own), 16);
         assert_eq!(own[..40], [230; 40]);
     }
@@ -472,7 +489,7 @@ mod tests {
     #[test]
     fn a_line_alone_keeps_every_row() {
         let alone = crop(40, 40, &[6..20, 20..34]);
-        assert_eq!(own_rows(&alone, 40), alone);
+        assert_eq!(own_rows(&alone, 40), None);
     }
 
     #[test]

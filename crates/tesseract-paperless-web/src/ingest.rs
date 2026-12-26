@@ -877,23 +877,23 @@ fn recognize_page(
         let (page, pw, ph) = straightened
             .as_ref()
             .map_or((grey, w, h), |s| (s.grey.as_slice(), s.w, s.h));
-        let (doc_json, words) = recognize_raster(executor, page, pw, ph, false)?;
-        Ok::<_, IngestError>((straightened, doc_json, words))
+        let (doc_json, words, unread) = recognize_raster(executor, page, pw, ph, false)?;
+        Ok::<_, IngestError>((straightened, doc_json, words, unread))
     };
-    let (mut straightened, mut doc_json, mut words) = read(Turn::None)?;
+    let (mut straightened, mut doc_json, mut words, mut unread) = read(Turn::None)?;
     if may_be_turned(&words) {
         let turn = upright(executor, &words, grey, w, h)?;
         if turn != Turn::None {
-            (straightened, doc_json, words) = read(turn)?;
+            (straightened, doc_json, words, unread) = read(turn)?;
         }
     }
     // Only now, with the page the right way up: the second reader would find
     // something to read in the wrong directions too.
-    if executor.has_second_reader() && is_unsure(&words) {
+    if executor.has_second_reader() && is_unsure(&words, unread) {
         let (page, pw, ph) = straightened
             .as_ref()
             .map_or((grey, w, h), |s| (s.grey.as_slice(), s.w, s.h));
-        (doc_json, words) = recognize_raster(executor, page, pw, ph, true)?;
+        (doc_json, words, _) = recognize_raster(executor, page, pw, ph, true)?;
     }
     if let Some(s) = &straightened {
         doc_json = restore_frame(s, &doc_json, w, h)?;
@@ -925,10 +925,11 @@ fn recognize_page(
     Ok((doc_json, Some(read)))
 }
 
-/// Whether our own reader doubts a word of the page, or found none.
-fn is_unsure(page: &tesseract_ogar::DocPage) -> bool {
+/// Whether our own reader doubts a word of the page, or found none in one of its
+/// rows (`unread`) or in all of them.
+fn is_unsure(page: &tesseract_ogar::DocPage, unread: usize) -> bool {
     let mut words = page.lines.iter().flat_map(|l| &l.words).peekable();
-    words.peek().is_none() || words.any(|w| w.conf < tesseract_ogar::UNSURE)
+    unread > 0 || words.peek().is_none() || words.any(|w| w.conf < tesseract_ogar::UNSURE)
 }
 
 /// The direction a page has to be turned in to be read: tried on the
@@ -944,7 +945,7 @@ fn upright(
         let runs = Turn::OTHERS.map(|turn| {
             scope.spawn(move || {
                 let (page, w, h) = turn.apply(grey, w, h);
-                recognize_raster(executor, &page, w, h, false).map(|(_, words)| (turn, words))
+                recognize_raster(executor, &page, w, h, false).map(|(_, words, _)| (turn, words))
             })
         });
         runs.into_iter()
@@ -1020,7 +1021,7 @@ fn recognize_raster(
     w: usize,
     h: usize,
     second_reader: bool,
-) -> Result<(String, tesseract_ogar::DocPage), IngestError> {
+) -> Result<(String, tesseract_ogar::DocPage, usize), IngestError> {
     match executor.execute(OcrRequest::RecognizeDocument {
         grey,
         width: w,
@@ -1031,7 +1032,12 @@ fn recognize_raster(
         ruled_tables: true,
         second_reader,
     }) {
-        Ok(OcrResponse::DocumentOut { doc_json, page, .. }) => Ok((doc_json, page)),
+        Ok(OcrResponse::DocumentOut {
+            doc_json,
+            page,
+            unread_rows,
+            ..
+        }) => Ok((doc_json, page, unread_rows)),
         Ok(_) => unreachable!("RecognizeDocument always returns DocumentOut"),
         Err(e) => Err(IngestError::Recognize(e)),
     }
@@ -1691,7 +1697,7 @@ pub(crate) mod tests {
             tesseract_ogar::parse_pgm(&bytes).expect("PGM")
         };
         let (grey, w, h) = page("pages/page_01.pgm");
-        let (json, _) = recognize_raster(&executor, &grey, w, h, false).expect("recognized");
+        let (json, ..) = recognize_raster(&executor, &grey, w, h, false).expect("recognized");
         let straight = ink_under_words(&json, &grey, w, h);
 
         // 2.5 degrees goes through deskew; at 5 degrees leptonica's confidence
@@ -1711,7 +1717,7 @@ pub(crate) mod tests {
             assert_eq!(doc["pages"][0]["height"], h);
             let mapped = ink_under_words(&json, &grey, w, h);
 
-            let (raw, _) =
+            let (raw, ..) =
                 recognize_raster(&executor, &s.grey, s.w, s.h, false).expect("recognized");
             let unmapped = ink_under_words(&raw, &grey, w, h);
             eprintln!("{name}: straight {straight:.3} mapped {mapped:.3} unmapped {unmapped:.3}");
@@ -1782,6 +1788,28 @@ pub(crate) mod tests {
         assert!(after.contains(second_line), "{after}");
         let clean = (clean.0.as_slice(), clean.1, clean.2);
         assert_eq!(read(&both, clean), read(&alone, clean));
+    }
+
+    /// A row in which our own reader finds no word is missing from the page, so
+    /// its words cannot show it: it is counted, and one makes the surest page
+    /// doubtful. Disable: drop the `unread` count in `read_rows_on`, or
+    /// `unread > 0` in `is_unsure`.
+    #[test]
+    fn an_unread_row_makes_a_sure_page_doubtful() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+        let executor = english_executor();
+        let read = |name: &str| {
+            let bytes = std::fs::read(root.join(name)).expect("fixture");
+            let (grey, w, h) = tesseract_ogar::parse_pgm(&bytes).expect("PGM");
+            let read = recognize_raster(&executor, &grey, w, h, false);
+            let (_, words, unread) = read.expect("recognized");
+            (words, unread)
+        };
+        assert_eq!(read("quality/unreadable_row.pgm").1, 1);
+        let (sure, unread) = read("pages/page_02.pgm");
+        assert_eq!(unread, 0);
+        assert!(!is_unsure(&sure, 0));
+        assert!(is_unsure(&sure, 1));
     }
 
     /// A page lying on its side or upside down reads like the upright one, and

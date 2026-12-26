@@ -5351,6 +5351,12 @@ on 40 of 40 lines, about as fast (0.05 to 0.07 s a line).
   table 210 to 215 of 216 numbers.
 - **It needs** a crop without slices of the neighbouring lines, a wider look at narrow
   letters, and our word gaps: it swallows spaces in small print, which breaks search.
+- **Ink at a crop's edge** is a neighbouring line's or the dots of our own `Ä`: both
+  crops are read and the surer reading counts. Always cutting it off read `Arzte ...
+  Osterreich`; now 410 instead of 389 of 480 capitals keep their marks, scans as before.
+- **A row without a word is not on the page**, so its confidences cannot show it:
+  `Document::unread_rows` counts them, and one is enough for the second reader (6 of 82
+  pages have one).
 - Its confidence is honest: unreadable blocks 40 and 89, ours gave them 89 and 90. Below 95
   is still "unlesbar".
 - `WordResult::text` holds its text, since its characters need not be in our charset. Get a

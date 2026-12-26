@@ -439,6 +439,9 @@ pub enum OcrResponse {
         page: DocPage,
         /// The harvested typed fields (empty when no harvest ran).
         fields: Vec<HarvestedField>,
+        /// Rows of ink in which no word was found
+        /// ([`tesseract_ocr::Document::unread_rows`]); not in `page`.
+        unread_rows: usize,
     },
     /// `harvest_fields`'s `fields` output.
     Fields(Vec<HarvestedField>),
@@ -896,7 +899,11 @@ impl OcrExecutor {
                 let dict = if with_dict { self.dict.as_ref() } else { None };
                 let specs = harvest_specs(harvest_profile)?;
                 let Document {
-                    json, page, fields, ..
+                    json,
+                    page,
+                    fields,
+                    unread_rows,
+                    ..
                 } = self
                     .recognizer
                     .recognize_document_with_options(
@@ -917,6 +924,7 @@ impl OcrExecutor {
                     doc_json: json,
                     page,
                     fields,
+                    unread_rows,
                 })
             }
             OcrRequest::HarvestFields {

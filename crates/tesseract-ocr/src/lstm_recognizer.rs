@@ -186,6 +186,9 @@ pub struct Document {
     /// no current path recovers. Recovering it needs the cap recognized as its
     /// OWN unit and reattached — filed, not attempted.
     pub drop_caps: usize,
+    /// Rows of ink in which no word was found. They are missing from `page`,
+    /// so its confidences say nothing about them.
+    pub unread_rows: usize,
 }
 
 /// A loaded LSTM recognizer — the network plus the char-set / recoder tissue and
@@ -226,11 +229,17 @@ pub struct LstmRecognizer {
 struct Reading<'a> {
     dict: Option<&'a DictLite>,
     second: Option<&'a SecondReader>,
+    /// Counts the rows in which nobody found a word.
+    unread: Option<&'a AtomicUsize>,
 }
 
 impl<'a> From<Option<&'a DictLite>> for Reading<'a> {
     fn from(dict: Option<&'a DictLite>) -> Self {
-        Self { dict, second: None }
+        Self {
+            dict,
+            second: None,
+            unread: None,
+        }
     }
 }
 
@@ -1256,7 +1265,11 @@ impl LstmRecognizer {
                 let Some(row) = rows.get(i) else {
                     return done;
                 };
-                done.push((i, self.read_row(row, with)));
+                let line = self.read_row(row, with);
+                if let (Ok(None), Some(unread)) = (&line, with.unread) {
+                    unread.fetch_add(1, Ordering::Relaxed);
+                }
+                done.push((i, line));
             }
         };
         let helpers = threads.min(rows.len()).saturating_sub(1);
@@ -1676,9 +1689,11 @@ impl LstmRecognizer {
         opts: DocumentOptions,
     ) -> Result<Document, RecognizerError> {
         let binarize_mode = opts.binarize_mode;
+        let unread = AtomicUsize::new(0);
         let with = Reading {
             dict,
             second: self.second.as_deref().filter(|_| opts.second_reader),
+            unread: Some(&unread),
         };
         // The ORIGINAL page's binarization — hoisted above recognition
         // because layout, table detection and figure detection must all see
@@ -1953,6 +1968,7 @@ impl LstmRecognizer {
             mean_confidence,
             low_confidence,
             drop_caps,
+            unread_rows: unread.load(Ordering::Relaxed),
         })
     }
 

@@ -85,3 +85,16 @@ fn a_clean_page_stays_as_it_is() {
     assert!(text.lines().count() > 5);
     assert_eq!(read(&r, &page, true), text);
 }
+
+/// The dots of a capital umlaut touch the crop's edge like a neighbouring
+/// line does, and are not cut off. Disable: always take the reading without
+/// the edge's ink in `SecondReader::read`.
+#[test]
+fn umlauts_at_the_edge_keep_their_dots() {
+    let (grey, w, h) = page("quality/umlaut_line.pgm");
+    let r = recognizer();
+    let second = r.second.as_ref().expect("the second reader");
+    let words = second.read(&grey, w, h, (0, 0, w as i32, h as i32), &r.charset, &[]);
+    let text: Vec<&str> = words.iter().filter_map(|w| w.text.as_deref()).collect();
+    assert_eq!(text.join(" "), "Ärzte führen Übungen in Österreich");
+}
