@@ -5335,3 +5335,31 @@ Operator: "If you rotate it also needs lanczos or none at all."
 - A tilted page is therefore no longer pixel for pixel leptonica's; `deskew.rs` still is.
 - Open: a creased newspaper photo reads a little better without straightening (6.2 against
   8.1 % wrong characters).
+
+## ★ Lines our reader is unsure of go to a second reader (2026-12-26)
+
+Operator: "Can't you delegate confidence<98 to it". `tesseract_ocr::second_reader`:
+PaddleOCR's `latin_PP-OCRv5_mobile_rec` (8 MB, Apache-2.0, German included), run by our own
+`tesseract_recognizer::onnx`. No C, no ONNX Runtime, no tract; the same text as ONNX Runtime
+on 40 of 40 lines, about as fast (0.05 to 0.07 s a line).
+
+- **Rule:** a line with one word below 98, or without words, is handed over. The line's
+  average hides bad words. Clean pages: 1 line of 70.
+- Measured on 22 hard scans and blurred blocks and ten clean pages: wrong characters 12.2 to
+  6.9 %, wrong words on the hard ones 27.4 to 13.2 %. A page with such lines is read twice
+  by the archive: about 3 s more, the big benchmark table 14. Benchmark
+  table 210 to 215 of 216 numbers.
+- **It needs** a crop without slices of the neighbouring lines, a wider look at narrow
+  letters, and our word gaps: it swallows spaces in small print, which breaks search.
+- Its confidence is honest: unreadable blocks 40 and 89, ours gave them 89 and 90. Below 95
+  is still "unlesbar".
+- `WordResult::text` holds its text, since its characters need not be in our charset. Get a
+  word's text with `renderer::word_text`, never from `unichar_ids` alone.
+- The archive uses it (`ingest::recognize_page`), after the page's direction is known. The
+  web demo and `tesseract-ocr-python` do not yet.
+- **Straightening:** a tilt smaller than what can be measured is left alone
+  (`rectify::MIN_DRIFT`, `straighten::MIN_ROTATION`). A straight block 128 px wide was
+  sheared by three pixels: 17 % wrong instead of 0.6. Ten straight pages were redrawn for a
+  pixel or two.
+- Open: a block 12 cut out alone merges three touching lines; pages in Greek, Cyrillic or
+  Asian scripts need another model.

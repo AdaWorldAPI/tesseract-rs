@@ -243,6 +243,7 @@ pub fn ingest_image<I: DedupIndex>(
             harvest_profile: None,
             binarize: BinarizeMode::default(),
             ruled_tables: false,
+            second_reader: false,
         })
         .map_err(IntakeError::Ocr)?;
     let OcrResponse::DocumentOut { doc_json, .. } = resp else {

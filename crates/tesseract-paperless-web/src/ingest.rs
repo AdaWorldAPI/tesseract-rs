@@ -877,7 +877,7 @@ fn recognize_page(
         let (page, pw, ph) = straightened
             .as_ref()
             .map_or((grey, w, h), |s| (s.grey.as_slice(), s.w, s.h));
-        let (doc_json, words) = recognize_raster(executor, page, pw, ph)?;
+        let (doc_json, words) = recognize_raster(executor, page, pw, ph, false)?;
         Ok::<_, IngestError>((straightened, doc_json, words))
     };
     let (mut straightened, mut doc_json, mut words) = read(Turn::None)?;
@@ -886,6 +886,14 @@ fn recognize_page(
         if turn != Turn::None {
             (straightened, doc_json, words) = read(turn)?;
         }
+    }
+    // Only now, with the page the right way up: the second reader would find
+    // something to read in the wrong directions too.
+    if executor.has_second_reader() && is_unsure(&words) {
+        let (page, pw, ph) = straightened
+            .as_ref()
+            .map_or((grey, w, h), |s| (s.grey.as_slice(), s.w, s.h));
+        (doc_json, words) = recognize_raster(executor, page, pw, ph, true)?;
     }
     if let Some(s) = &straightened {
         doc_json = restore_frame(s, &doc_json, w, h)?;
@@ -917,6 +925,12 @@ fn recognize_page(
     Ok((doc_json, Some(read)))
 }
 
+/// Whether our own reader doubts a word of the page, or found none.
+fn is_unsure(page: &tesseract_ogar::DocPage) -> bool {
+    let mut words = page.lines.iter().flat_map(|l| &l.words).peekable();
+    words.peek().is_none() || words.any(|w| w.conf < tesseract_ogar::UNSURE)
+}
+
 /// The direction a page has to be turned in to be read: tried on the
 /// page as it is, without straightening, which is enough to tell.
 fn upright(
@@ -930,7 +944,7 @@ fn upright(
         let runs = Turn::OTHERS.map(|turn| {
             scope.spawn(move || {
                 let (page, w, h) = turn.apply(grey, w, h);
-                recognize_raster(executor, &page, w, h).map(|(_, words)| (turn, words))
+                recognize_raster(executor, &page, w, h, false).map(|(_, words)| (turn, words))
             })
         });
         runs.into_iter()
@@ -998,12 +1012,14 @@ fn bbox_of(v: &Value) -> Option<[f64; 4]> {
 
 /// One `RecognizeDocument` call over a grey raster, returning its `doc.v1`
 /// JSON (always a single page) and the page it was rendered from, for the memory
-/// of [`recall_words`] and the [`facts`].
+/// of [`recall_words`] and the [`facts`]. With `second_reader` the lines our own
+/// reader is unsure of are read by the other one.
 fn recognize_raster(
     executor: &OcrExecutor,
     grey: &[u8],
     w: usize,
     h: usize,
+    second_reader: bool,
 ) -> Result<(String, tesseract_ogar::DocPage), IngestError> {
     match executor.execute(OcrRequest::RecognizeDocument {
         grey,
@@ -1013,6 +1029,7 @@ fn recognize_raster(
         harvest_profile: None,
         binarize: binarize_mode_for(grey, w, h),
         ruled_tables: true,
+        second_reader,
     }) {
         Ok(OcrResponse::DocumentOut { doc_json, page, .. }) => Ok((doc_json, page)),
         Ok(_) => unreachable!("RecognizeDocument always returns DocumentOut"),
@@ -1674,7 +1691,7 @@ pub(crate) mod tests {
             tesseract_ogar::parse_pgm(&bytes).expect("PGM")
         };
         let (grey, w, h) = page("pages/page_01.pgm");
-        let (json, _) = recognize_raster(&executor, &grey, w, h).expect("recognized");
+        let (json, _) = recognize_raster(&executor, &grey, w, h, false).expect("recognized");
         let straight = ink_under_words(&json, &grey, w, h);
 
         // 2.5 degrees goes through deskew; at 5 degrees leptonica's confidence
@@ -1694,7 +1711,8 @@ pub(crate) mod tests {
             assert_eq!(doc["pages"][0]["height"], h);
             let mapped = ink_under_words(&json, &grey, w, h);
 
-            let (raw, _) = recognize_raster(&executor, &s.grey, s.w, s.h).expect("recognized");
+            let (raw, _) =
+                recognize_raster(&executor, &s.grey, s.w, s.h, false).expect("recognized");
             let unmapped = ink_under_words(&raw, &grey, w, h);
             eprintln!("{name}: straight {straight:.3} mapped {mapped:.3} unmapped {unmapped:.3}");
             assert!(
@@ -1727,6 +1745,43 @@ pub(crate) mod tests {
             Some(&model("lstm-number-dawg")),
         )
         .expect("model")
+    }
+
+    /// A blurred cell of the resolution grid that our own reader gets wrong is
+    /// read by the second one, and a clean page is not touched by it.
+    /// Disable: drop the `has_second_reader` branch in `recognize_page`.
+    #[test]
+    fn a_blurred_page_goes_to_the_second_reader() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+        let page = |name: &str| {
+            let bytes = std::fs::read(root.join(name)).expect("fixture");
+            tesseract_ogar::parse_pgm(&bytes).expect("PGM")
+        };
+        let (grid, w, _) = page("quality/resgrid.pgm");
+        // The cell in the sixth column of the lower row, as wide as its text.
+        let (x, y, cw, ch) = (2029, 191, 353, 111);
+        let cell: Vec<u8> = (y..y + ch)
+            .flat_map(|y| &grid[y * w + x..y * w + x + cw])
+            .copied()
+            .collect();
+        let clean = page("pages/page_02.pgm");
+        let read = |executor: &OcrExecutor, (grey, w, h): (&[u8], usize, usize)| {
+            let (json, _) = recognize_page(executor, None, grey, w, h).expect("recognized");
+            let doc: Value = serde_json::from_str(&json).expect("JSON");
+            doc["pages"][0]["plain_text"]
+                .as_str()
+                .expect("text")
+                .to_string()
+        };
+        let second = tesseract_ogar::SecondReader::from_dir(&root.join("model")).expect("model");
+        let alone = english_executor();
+        let both = english_executor().with_second_reader(second.into());
+        let (before, after) = (read(&alone, (&cell, cw, ch)), read(&both, (&cell, cw, ch)));
+        let second_line = "printed pages into machine";
+        assert!(!before.contains(second_line), "{before}");
+        assert!(after.contains(second_line), "{after}");
+        let clean = (clean.0.as_slice(), clean.1, clean.2);
+        assert_eq!(read(&both, clean), read(&alone, clean));
     }
 
     /// A page lying on its side or upside down reads like the upright one, and

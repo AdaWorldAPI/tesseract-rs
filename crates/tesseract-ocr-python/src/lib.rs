@@ -163,6 +163,7 @@ impl Engine {
                 height,
                 binarize: tesseract_ogar::BinarizeMode::default(),
                 ruled_tables: false,
+                second_reader: false,
                 with_dict: false,
                 harvest_profile: None,
             })

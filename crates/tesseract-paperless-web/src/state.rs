@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tesseract_ogar::correction::Lexicon;
 use tesseract_ogar::reasoning::SentenceReasoner;
 use tesseract_ogar::word_class::WordClasses;
-use tesseract_ogar::OcrExecutor;
+use tesseract_ogar::{OcrExecutor, SecondReader};
 use tesseract_paperless::auto_match::AutoMatchParams;
 use tesseract_paperless::auto_model::{index_tokenizer, AutoModel, MineInputs};
 use tesseract_paperless::auto_rows::VocabParams;
@@ -216,6 +216,23 @@ impl AppState {
                 model_dir.display()
             );
             None
+        };
+
+        // Reads the lines the models above are unsure of. Without it the
+        // archive reads them alone, as before.
+        let second = SecondReader::from_dir(model_dir).map(Arc::new);
+        let (executor, executor_deu) = match second {
+            Ok(r) => (
+                executor.with_second_reader(r.clone()),
+                executor_deu.map(|e| e.with_second_reader(r)),
+            ),
+            Err(e) => {
+                eprintln!(
+                    "warning: no second reader from {}: {e}",
+                    model_dir.display()
+                );
+                (executor, executor_deu)
+            }
         };
 
         let store = LanceStore::connect(lancedb_uri)

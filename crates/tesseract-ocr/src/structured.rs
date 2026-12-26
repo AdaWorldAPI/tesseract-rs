@@ -1803,6 +1803,7 @@ mod tests {
         use tesseract_core::WordResult;
         let word = WordResult {
             unichar_ids: vec![1],
+            text: None,
             certs: vec![-0.1],
             ratings: vec![0.1],
             char_boxes: vec![(10, 60, 30, 80)],
@@ -2805,6 +2806,7 @@ mod tests {
 
         let word = |ids: &[i32], cert: f32, box_: (i32, i32, i32, i32)| WordResult {
             unichar_ids: ids.to_vec(),
+            text: None,
             certs: ids.iter().map(|_| cert).collect(),
             ratings: ids.iter().map(|_| 0.0).collect(),
             char_boxes: ids.iter().map(|_| box_).collect(),
@@ -2987,6 +2989,7 @@ mod tests {
         let char_boxes: Vec<(i32, i32, i32, i32)> = (0..12).map(|i| (i, 4, i + 1, 10)).collect();
         let word = WordResult {
             unichar_ids: vec![1; 12],
+            text: None,
             certs: vec![0.0; 12],
             ratings: vec![0.0; 12],
             char_boxes,

@@ -36,6 +36,7 @@ fn document(ex: &OcrExecutor, grey: &[u8], w: usize, h: usize, ruled_tables: boo
         harvest_profile: None,
         binarize: BinarizeMode::default(),
         ruled_tables,
+        second_reader: false,
     }) {
         Ok(OcrResponse::DocumentOut { doc_json, .. }) => doc_json,
         other => panic!("{other:?}"),

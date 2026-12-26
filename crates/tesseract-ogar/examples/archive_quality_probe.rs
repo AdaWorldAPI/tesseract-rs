@@ -93,6 +93,7 @@ fn main() {
             harvest_profile: None,
             binarize: BinarizeMode::default(),
             ruled_tables: false,
+            second_reader: false,
         }) {
             Ok(OcrResponse::DocumentOut { doc_json, .. }) => plain_text(&doc_json),
             other => panic!("{other:?}"),
