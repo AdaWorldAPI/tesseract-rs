@@ -369,10 +369,41 @@ pub fn xy_cut_table_aware_with(
         Some((&rest, require_ruled)),
         &mut out,
     );
+    // A line above a table is too little for a region of its own; with one below, its
+    // region would hold the table, which would then be read twice.
+    for &(left, top, right, bottom) in &tables {
+        let around = |r: PageRect| {
+            let holds = r.left < right && left < r.right && r.top < bottom && top < r.bottom;
+            if !holds {
+                return vec![r];
+            }
+            let (upper, lower) = (top.max(r.top), bottom.min(r.bottom));
+            let part = |left, top, right, bottom| PageRect {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let parts = [
+                part(r.left, r.top, r.right, upper),
+                part(r.left, upper, left.max(r.left), lower),
+                part(right.min(r.right), upper, r.right, lower),
+                part(r.left, lower, r.right, r.bottom),
+            ];
+            let inked = parts.into_iter().filter_map(|p| ink_bbox(&binary, w, p));
+            inked.collect()
+        };
+        out = out.into_iter().flat_map(around).collect();
+    }
     for (left, top, right, bottom) in tables {
-        // After what stands above it in its column.
-        let above = |r: &PageRect| r.top < top && r.left < right && left < r.right;
-        let at = out.iter().rposition(above).map_or(0, |i| i + 1);
+        // After what stands above it in its column, else before what stands below
+        // it there, else after the columns to its left.
+        let column = |r: &PageRect| r.left < right && left < r.right;
+        let last = |test: &dyn Fn(&PageRect) -> bool| out.iter().rposition(test).map(|i| i + 1);
+        let at = last(&|r| column(r) && r.top < top)
+            .or_else(|| out.iter().position(column))
+            .or_else(|| last(&|r| r.right <= left))
+            .unwrap_or(0);
         let table = PageRect {
             left,
             top,

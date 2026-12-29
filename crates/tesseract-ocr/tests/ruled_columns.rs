@@ -233,3 +233,63 @@ fn a_table_reaches_as_far_as_its_rules() {
     let above = blocks.iter().position(|b| b.left == 480 && b.top == 40);
     assert!(at.is_some() && above < at, "{blocks:?}");
 }
+
+/// A table at the top of the second column, with text below it or without, comes
+/// after the first column. Disable: the place without a block above is 0.
+#[test]
+fn a_table_that_opens_a_column_does_not_open_the_page() {
+    let (w, h) = (900, 700);
+    for text_below in [true, false] {
+        let mut g = vec![255u8; w * h];
+        let mut mark = |x: usize, y: usize, wide: usize, high: usize| {
+            for y in y..y + high {
+                g[y * w + x..][..wide].fill(0);
+            }
+        };
+        for (line, i) in (0..20).flat_map(|l| (0..24).map(move |i| (l, i))) {
+            mark(30 + i * 16, 40 + line * 32, 12, 16);
+            let cell = line < 6 && i % 8 < 5;
+            if cell || line > 7 && text_below {
+                mark(480 + i * 16, 40 + line * 32, 12, 16);
+            }
+        }
+        for y in [30, 62, 222] {
+            mark(480, y, 380, 2);
+        }
+        let xy = tesseract_ocr::xy_cut::xy_cut_table_aware_with;
+        let blocks = xy(&g, w, h, &Default::default(), &g, true);
+        let lefts: Vec<_> = blocks.iter().map(|b| (b.left, b.top)).collect();
+        let below = text_below.then_some((480, 296));
+        let expected = [(30, 40), (480, 30)].into_iter().chain(below);
+        assert_eq!(lefts, expected.collect::<Vec<_>>());
+    }
+}
+
+/// The heading and the note of a table are one line each, too little for a region,
+/// and stand close to it. Disable: `around` returns `vec![r]`.
+#[test]
+fn no_other_region_holds_a_table() {
+    let (w, h) = (460, 330);
+    let mut g = vec![255u8; w * h];
+    let mut mark = |x: usize, y: usize, wide: usize, high: usize| {
+        for y in y..y + high {
+            g[y * w + x..][..wide].fill(0);
+        }
+    };
+    for (line, i) in (0..9).flat_map(|l| (0..24).map(move |i| (l, i))) {
+        if line == 0 || line == 8 || i % 8 < 5 {
+            mark(30 + i * 16, 20 + line * 32, 12, 16);
+        }
+    }
+    for y in [42, 74, 266] {
+        mark(30, y, 380, 2);
+    }
+    let xy = tesseract_ocr::xy_cut::xy_cut_table_aware_with;
+    let params = tesseract_ocr::xy_cut::XyCutParams {
+        max_depth: 0,
+        ..Default::default()
+    };
+    let blocks = xy(&g, w, h, &params, &g, true);
+    let rows: Vec<_> = blocks.iter().map(|b| (b.top, b.bottom)).collect();
+    assert_eq!(rows, [(20, 36), (42, 268), (276, 292)]);
+}
