@@ -591,7 +591,8 @@ fn flooded_areas(binary: &[u8], w: usize, h: usize) -> f32 {
 
 /// Whether `binary` can be what is printed on the page, rather than a page gone
 /// blank or black.
-fn is_plausible(binary: &[u8], w: usize, h: usize, ink_frac: f32) -> bool {
+pub(crate) fn is_plausible(binary: &[u8], w: usize, h: usize) -> bool {
+    let ink_frac = ink_fraction(binary);
     is_plausible_ink_frac(ink_frac)
         || (PLAUSIBLE_INK_FRAC_HI..=DENSEST_INK_FRAC).contains(&ink_frac)
             && flooded_areas(binary, w, h) <= FLOODED_AREAS
@@ -682,7 +683,7 @@ pub fn binarize_page_escalating(
 ) -> EscalatedBinarization {
     let otsu = binarize_page_with(grey, w, h, BinarizeMode::Otsu);
     let otsu_frac = ink_fraction(&otsu);
-    if is_plausible(&otsu, w, h, otsu_frac) {
+    if is_plausible(&otsu, w, h) {
         return EscalatedBinarization {
             binary: otsu,
             mode: EscalatedMode::Otsu,
@@ -692,7 +693,7 @@ pub fn binarize_page_escalating(
 
     let sauvola = binarize_page_with(grey, w, h, BinarizeMode::Sauvola { whsize, k: 0.34 });
     let sauvola_frac = ink_fraction(&sauvola);
-    if is_plausible(&sauvola, w, h, sauvola_frac) {
+    if is_plausible(&sauvola, w, h) {
         return EscalatedBinarization {
             binary: sauvola,
             mode: EscalatedMode::Sauvola,
@@ -702,7 +703,7 @@ pub fn binarize_page_escalating(
 
     let wolf = binarize_page_with(grey, w, h, BinarizeMode::Wolf { whsize, k: 0.5 });
     let wolf_frac = ink_fraction(&wolf);
-    if is_plausible(&wolf, w, h, wolf_frac) {
+    if is_plausible(&wolf, w, h) {
         return EscalatedBinarization {
             binary: wolf,
             mode: EscalatedMode::Wolf,
@@ -730,7 +731,7 @@ pub fn binarize_mode_for(grey: &[u8], w: usize, h: usize) -> BinarizeMode {
     let whsize = 16;
     let found = binarize_page_escalating(grey, w, h, whsize);
     match found.mode {
-        _ if !is_plausible(&found.binary, w, h, found.ink_frac) => BinarizeMode::Otsu,
+        _ if !is_plausible(&found.binary, w, h) => BinarizeMode::Otsu,
         EscalatedMode::Otsu => BinarizeMode::Otsu,
         EscalatedMode::Sauvola => BinarizeMode::Sauvola { whsize, k: 0.34 },
         EscalatedMode::Wolf => BinarizeMode::Wolf { whsize, k: 0.5 },
@@ -1223,10 +1224,12 @@ fn split_rect_inner(
             rect.right as i32,
             rect.bottom as i32,
         );
-        let is_table = crate::pageseg::region_table_decision(tb, w, h, region).is_some_and(|d| {
-            d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD
-                && (!require_ruled || d.has_ruled_evidence())
-        });
+        let is_table = if require_ruled {
+            crate::pageseg::region_is_ruled_table(tb, w, h, region)
+        } else {
+            crate::pageseg::region_table_decision(tb, w, h, region)
+                .is_some_and(|d| d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD)
+        };
         if is_table {
             if let Some(bb) = ink_bbox(binary, w, rect) {
                 out.push(bb);

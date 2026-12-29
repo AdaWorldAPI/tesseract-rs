@@ -573,13 +573,8 @@ fn page_has_ruled_table(
 
 /// Whether one layout block is a table with printed rules on `binary`.
 fn is_ruled_table(binary: &[u8], w: usize, h: usize, r: crate::xy_cut::PageRect) -> bool {
-    crate::pageseg::region_table_decision(
-        binary,
-        w,
-        h,
-        (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32),
-    )
-    .is_some_and(|d| d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD && d.has_ruled_evidence())
+    let region = (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32);
+    crate::pageseg::region_is_ruled_table(binary, w, h, region)
 }
 
 /// The layout blocks [`LstmRecognizer::recognize_document_with_options`]
@@ -1811,6 +1806,9 @@ impl LstmRecognizer {
             binarize_mode,
             ..crate::xy_cut::XyCutParams::default()
         };
+        // A rule down the page, or the dark edge of a scan, leaves no row blank,
+        // so nothing could be cut across it. The layout is found without them.
+        let layout_without_rules = opts.strip_borders;
         // `ruled_tables_only`: strip only when the page holds a ruled table.
         // A page without one then takes exactly the default path, so the
         // option is a no-op there (stripping an unevenly lit page removes
@@ -1925,11 +1923,22 @@ impl LstmRecognizer {
             Some((r, g, b)) => (r, g, b),
             None => (recog_grey, grey, &binary),
         };
+        let without_rules = |grey: &[u8]| {
+            let wanted = layout_without_rules && !rest_opts.strip_borders;
+            let ink = wanted.then(|| Self::binarize_page_with(grey, w, h, binarize_mode))?;
+            // On a page gone black the dark paper would count as a line, and take
+            // the text on it along.
+            if !crate::xy_cut::is_plausible(&ink, w, h) {
+                return None;
+            }
+            crate::pageseg::strip_borders_grey(grey, &ink, w, h)
+        };
         let mut lines = if !tables.is_empty() && !blank(&recog_binary, &recog_binary).contains(&0) {
             Vec::new()
         } else {
-            let rec_blocks =
-                segment_for_document(rest_recog, w, h, &xy_params, rest_binary, rest_opts);
+            let layout = without_rules(rest_recog);
+            let layout = layout.as_deref().unwrap_or(rest_recog);
+            let rec_blocks = segment_for_document(layout, w, h, &xy_params, rest_binary, rest_opts);
             if rec_blocks.len() <= 1 {
                 self.read_whole(rest_recog, w, h, with, binarize_mode)?
             } else {
@@ -1982,7 +1991,9 @@ impl LstmRecognizer {
         // rect — `grey` (not `recog_grey`) is used here deliberately,
         // unchanged from before this fix, since classification block
         // BOUNDARIES for non-table regions are not part of this fix's scope.
-        let mut rects = segment_for_document(rest_grey, w, h, &xy_params, rest_binary, rest_opts);
+        let layout = without_rules(rest_grey);
+        let layout = layout.as_deref().unwrap_or(rest_grey);
+        let mut rects = segment_for_document(layout, w, h, &xy_params, rest_binary, rest_opts);
         for (t, _) in &tables {
             let middle = t.rect.top + t.rect.bottom;
             let at = rects
@@ -2230,13 +2241,11 @@ impl LstmRecognizer {
         block: (i32, i32, i32, i32),
         require_ruled: bool,
     ) -> bool {
-        match crate::pageseg::region_table_decision(binary, w, h, block) {
-            Some(d) => {
-                d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD
-                    && (!require_ruled || d.has_ruled_evidence())
-            }
-            None => false,
+        if require_ruled {
+            return crate::pageseg::region_is_ruled_table(binary, w, h, block);
         }
+        crate::pageseg::region_table_decision(binary, w, h, block)
+            .is_some_and(|d| d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD)
     }
 
     /// `LSTMRecognizer::SetRandomSeed` (`lstmrecognizer.h:287-291`): the exact

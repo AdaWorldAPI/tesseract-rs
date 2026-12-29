@@ -825,6 +825,46 @@ pub fn region_table_decision(
     h: usize,
     region: (i32, i32, i32, i32),
 ) -> Option<TableDecision> {
+    let (crop, cw, ch) = region_crop(binary, w, h, region)?;
+    Some(decide_if_table(&crop, cw, ch))
+}
+
+/// Whether `region` is a table with printed rules: it clears
+/// [`TABLE_SCORE_THRESHOLD`], has the rules ([`TableDecision::has_ruled_evidence`])
+/// and holds something else than running text.
+///
+/// The last one is what a page needs. Two long rules, one under the header and
+/// one over the footer, used to make the whole page one table: 30 of 40 pages set
+/// in columns of olmOCR-bench and 37 of 40 pages with a table on them.
+#[must_use]
+pub fn region_is_ruled_table(
+    binary: &[u8],
+    w: usize,
+    h: usize,
+    region: (i32, i32, i32, i32),
+) -> bool {
+    let Some((crop, cw, ch)) = region_crop(binary, w, h, region) else {
+        return false;
+    };
+    let d = decide_if_table(&crop, cw, ch);
+    d.score >= TABLE_SCORE_THRESHOLD
+        && d.has_ruled_evidence()
+        && crate::table_grid::running_text(&crop, cw, ch).is_none_or(|t| t < MOSTLY_TEXT)
+}
+
+/// The share of running text ([`crate::table_grid::running_text`]) from which a
+/// region is text, whatever rules it has. Whole pages of olmOCR-bench: at most
+/// `0.28` where a table fills the page, `0.34` to `0.98` (median `0.88`) for text
+/// in columns.
+const MOSTLY_TEXT: f32 = 0.5;
+
+/// The part of `binary` in `region`, if it is large enough to be judged.
+fn region_crop(
+    binary: &[u8],
+    w: usize,
+    h: usize,
+    region: (i32, i32, i32, i32),
+) -> Option<(Vec<u8>, usize, usize)> {
     let (l, t, r, b) = region;
     let l = l.max(0) as usize;
     let t = t.max(0) as usize;
@@ -839,7 +879,7 @@ pub fn region_table_decision(
         let row = (t + y) * w + l;
         crop[y * cw..(y + 1) * cw].copy_from_slice(&binary[row..row + cw]);
     }
-    Some(decide_if_table(&crop, cw, ch))
+    Some((crop, cw, ch))
 }
 
 #[cfg(test)]

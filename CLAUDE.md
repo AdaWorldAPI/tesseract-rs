@@ -5409,6 +5409,17 @@ Tesseract 5.3.4 with the same model file, say how much of both is left.
   method. Dense small print has 15 to 30 %. Forced to Otsu, twelve such pages passed 29 of 63
   tests instead of 17; Sauvola 16. What tells a flooded page is that its paper has become ink
   (`xy_cut::flooded_areas`), not how much ink there is.
-- **Open, the largest loss:** `xy_cut_table_aware_with` asks about the whole page first, and two
-  long rules anywhere (header, footer) make the page one table: 30 of 40 multi-column pages and
-  37 of 40 pages with a table.
+- **Columns are not a table:** two long rules, under the header and over the footer, made the
+  whole page one table on 30 of 40 multi-column pages and 37 of 40 pages with a table. A ruled
+  region whose print is mostly running text (`table_grid::running_text`, 0.5) is text now. That
+  measure needs no rows, which columns beside each other do not share.
+- **A rule down the page, or a scan's dark edge,** leaves no row blank, so no heading could be
+  cut off and the columns stayed one. The layout is found without printed lines
+  (`without_rules`); what is read, and what is known as a table, is the page as before.
+- **Straight pages were tilted:** set small in columns, the row finder joins lines of two
+  columns and reports a tilt (up to 14 %) that is not there; 14 of 40 pages. A correction counts
+  only when the rows line up better after it, in four strips side by side (`row_sharpness`).
+  Over the full width two columns half a line apart also line up when tilted.
+- **Measured** on 24 pages without the second reader, tests passed: small print 27 to 44 %,
+  multi-column 33 to 74 %. That was before the last two points; three small-print pages went
+  from 1 to 16 of 22 with them. The original Tesseract has 65 % and 81 %.
