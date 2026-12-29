@@ -5392,3 +5392,23 @@ on 40 of 40 lines, about as fast (0.05 to 0.07 s a line).
   does not turn pages, which needs the dictionaries.
 - Six of the seven documents in the live archive had been read before 2026-12-08. Before
   judging the reader by an archived text, look at when it was read.
+
+## ★ Measured on olmOCR-bench: stops at line ends, and ink for dense print (2026-12-29)
+
+Operator: smaller marks at the end of a line keep getting cut off, and ink and grey need
+different methods. 200 pages of olmOCR-bench (English), read by us and by the original
+Tesseract 5.3.4 with the same model file, say how much of both is left.
+
+- **Tool:** `pages_to_doc_v1` (tesseract-ogar example) reads a folder as the archive does. The
+  pages are fetched, never committed. Same model, so what we lose is lost before the network:
+  columns, lines, binarization, order.
+- **Stops:** 4.1 % of the marks at line ends were lost, 0.5 % within lines. After a `1` or a
+  closing quote the gap to the stop is wider than half a letter step, the limit in
+  `makerow_row_crops`. What stands on the line behind its last letter has a whole step now.
+- **Ink or grey:** a page with over 15 % ink counted as flooded and was read with a local
+  method. Dense small print has 15 to 30 %. Forced to Otsu, twelve such pages passed 29 of 63
+  tests instead of 17; Sauvola 16. What tells a flooded page is that its paper has become ink
+  (`xy_cut::flooded_areas`), not how much ink there is.
+- **Open, the largest loss:** `xy_cut_table_aware_with` asks about the whole page first, and two
+  long rules anywhere (header, footer) make the page one table: 30 of 40 multi-column pages and
+  37 of 40 pages with a table.

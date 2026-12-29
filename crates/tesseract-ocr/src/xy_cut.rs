@@ -554,17 +554,48 @@ pub struct EscalatedBinarization {
 /// must still pass (`faded_060.pgm`'s Sauvola result, `0.0246`).
 const PLAUSIBLE_INK_FRAC_LO: f32 = 0.005;
 
-/// Upper edge of the plausible-ink-fraction band. Above this, a method has
-/// classified roughly HALF the page as ink — Otsu's measured catastrophic
-/// mode under uneven illumination (`0.45`–`0.50` across all four
-/// `uneven_*.pgm` fixtures, vs. a healthy reading around `0.026`–`0.030`).
-///
-/// `0.15` sits strictly between the two real numbers it must separate: the
-/// highest healthy reading measured across every fixture in this file's own
-/// test corpus (`0.0303`) and the lowest flood reading measured
-/// (`uneven_vignette_060.pgm`'s Otsu result, `0.4566`) — five times the
-/// healthy ceiling, nowhere near the flood floor.
+/// Up to this much ink a page needs no second look: ordinary print has
+/// `0.026` to `0.030`, a flooded page `0.45` and more.
 const PLAUSIBLE_INK_FRAC_HI: f32 = 0.15;
+
+/// Above that it depends on where the ink is. On a flooded page the paper itself
+/// has become ink: in some of [`TILES`] x [`TILES`] areas nine pixels of ten and
+/// more. This is the largest share of such areas on a page that is only printed
+/// densely.
+///
+/// Measured on 200 pages of olmOCR-bench: 27 have 15 to 30 % ink, all on even
+/// paper, most of them newspapers, and at most `0.05` of their areas are black
+/// (pictures). On the `uneven_*.pgm` pages `0.31` and more are. Without this
+/// check dense print was read with a local method, which is worse at it: 17
+/// instead of 29 of 63 tests passed on twelve such pages.
+const FLOODED_AREAS: f32 = 0.15;
+/// More ink than on any of those pages (`0.303`): noise, spread evenly.
+const DENSEST_INK_FRAC: f32 = 0.35;
+const TILES: usize = 8;
+
+/// The share of the page's areas that are ink almost all over.
+fn flooded_areas(binary: &[u8], w: usize, h: usize) -> f32 {
+    let side = |n: usize, i: usize| i * n / TILES..(i + 1) * n / TILES;
+    let flooded = |i: usize| {
+        let (rows, cols) = (side(h, i / TILES), side(w, i % TILES));
+        let all = rows.len() * cols.len();
+        let ink: usize = rows
+            .map(|y| y * w)
+            .map(|y| binary[y + cols.start..y + cols.end].iter())
+            .map(|row| row.filter(|&&p| p == 0).count())
+            .sum();
+        all > 0 && 10 * ink >= 9 * all
+    };
+    (0..TILES * TILES).filter(|&i| flooded(i)).count() as f32 / (TILES * TILES) as f32
+}
+
+/// Whether `binary` can be what is printed on the page, rather than a page gone
+/// blank or black.
+fn is_plausible(binary: &[u8], w: usize, h: usize, ink_frac: f32) -> bool {
+    is_plausible_ink_frac(ink_frac)
+        || (PLAUSIBLE_INK_FRAC_HI..=DENSEST_INK_FRAC).contains(&ink_frac)
+            && flooded_areas(binary, w, h) <= FLOODED_AREAS
+}
 
 /// Fraction of pixels classified as ink (`0`) in a binarized `{0, 255}`
 /// buffer. `0.0` for an empty buffer (never divides by zero).
@@ -651,7 +682,7 @@ pub fn binarize_page_escalating(
 ) -> EscalatedBinarization {
     let otsu = binarize_page_with(grey, w, h, BinarizeMode::Otsu);
     let otsu_frac = ink_fraction(&otsu);
-    if is_plausible_ink_frac(otsu_frac) {
+    if is_plausible(&otsu, w, h, otsu_frac) {
         return EscalatedBinarization {
             binary: otsu,
             mode: EscalatedMode::Otsu,
@@ -661,7 +692,7 @@ pub fn binarize_page_escalating(
 
     let sauvola = binarize_page_with(grey, w, h, BinarizeMode::Sauvola { whsize, k: 0.34 });
     let sauvola_frac = ink_fraction(&sauvola);
-    if is_plausible_ink_frac(sauvola_frac) {
+    if is_plausible(&sauvola, w, h, sauvola_frac) {
         return EscalatedBinarization {
             binary: sauvola,
             mode: EscalatedMode::Sauvola,
@@ -671,7 +702,7 @@ pub fn binarize_page_escalating(
 
     let wolf = binarize_page_with(grey, w, h, BinarizeMode::Wolf { whsize, k: 0.5 });
     let wolf_frac = ink_fraction(&wolf);
-    if is_plausible_ink_frac(wolf_frac) {
+    if is_plausible(&wolf, w, h, wolf_frac) {
         return EscalatedBinarization {
             binary: wolf,
             mode: EscalatedMode::Wolf,
@@ -699,7 +730,7 @@ pub fn binarize_mode_for(grey: &[u8], w: usize, h: usize) -> BinarizeMode {
     let whsize = 16;
     let found = binarize_page_escalating(grey, w, h, whsize);
     match found.mode {
-        _ if !is_plausible_ink_frac(found.ink_frac) => BinarizeMode::Otsu,
+        _ if !is_plausible(&found.binary, w, h, found.ink_frac) => BinarizeMode::Otsu,
         EscalatedMode::Otsu => BinarizeMode::Otsu,
         EscalatedMode::Sauvola => BinarizeMode::Sauvola { whsize, k: 0.34 },
         EscalatedMode::Wolf => BinarizeMode::Wolf { whsize, k: 0.5 },

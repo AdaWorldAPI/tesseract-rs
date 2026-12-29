@@ -243,10 +243,24 @@ fn a_page_is_read_with_the_method_that_suits_it() {
         BinarizeMode::Sauvola { .. }
     ));
     let dense = page(&|_| 235, 10);
-    assert_ne!(
-        binarize_page_escalating(&dense, 400, 400, 16).mode,
-        EscalatedMode::Otsu,
-        "the fixture must be denser than usual print"
-    );
     assert_eq!(mode(&dense), BinarizeMode::Otsu);
+}
+
+/// Dense small print on even paper has over 15 % ink and is no flooded page. A
+/// local method loses the grey edges of its strokes.
+/// Disable: `is_plausible` is `is_plausible_ink_frac` alone.
+#[test]
+fn dense_print_is_read_as_ink() {
+    // Strokes of 1 px with an edge on both sides, in lines of 12 px every 16 px.
+    let page: Vec<u8> = (0..400 * 400)
+        .map(|i| (i % 400, i / 400))
+        .map(|(x, y)| match (x % 8, y % 16 < 12) {
+            (1, true) => 50,
+            (0 | 2, true) => 150,
+            _ => 215,
+        })
+        .collect();
+    let found = binarize_page_escalating(&page, 400, 400, 16);
+    assert!(found.ink_frac > 0.25, "{}", found.ink_frac);
+    assert_eq!(binarize_mode_for(&page, 400, 400), BinarizeMode::Otsu);
 }
