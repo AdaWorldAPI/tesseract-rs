@@ -1090,12 +1090,23 @@ impl LstmRecognizer {
                     seen = Some((left, right));
                     for &(nl, nb, nr, nt) in &block.noise {
                         let vcenter = (nb + nt) as f32 / 2.0;
-                        // Down to where descenders reach, also on a line without
-                        // any: a comma hangs below the letters.
-                        let descent = row.line_m() * nl as f32 + row.parallel_c() + row.descdrop;
-                        if vcenter < bottom.min(descent.max(lines.floor)) || vcenter > top {
+                        // Down to where descenders reach and up to where
+                        // ascenders do, also on a line without any: a comma
+                        // hangs below the letters, a quote stands above them.
+                        let line = row.line_m() * nl as f32 + row.parallel_c();
+                        let descent = (line + row.descdrop).max(lines.floor);
+                        let ascent = (line + row.xheight + row.ascrise).min(lines.ceiling);
+                        if vcenter < bottom.min(descent) || vcenter > top.max(ascent) {
                             continue;
                         }
+                        // What stands on the line after its last letter is a
+                        // stop, and after a `1` or a quote it stands further off.
+                        let on_line = nt as f32 >= line && nb as f32 <= line + 0.2 * row.xheight;
+                        let reach = if on_line && nl > right {
+                            2.0 * reach
+                        } else {
+                            reach
+                        };
                         let dist = if nr < left {
                             (left - nr) as f32
                         } else if nl > right {
