@@ -112,3 +112,85 @@ fn columns_at_different_heights_are_not_tilted() {
         assert!(auto_rectify_traced(&g, w, h).is_none(), "{down} px lower");
     }
 }
+
+/// A space between paragraphs larger than the gap between the columns does not
+/// have the upper halves of both read first.
+/// Disable: `long_gutter` counts only without another cut.
+#[test]
+fn a_wide_space_across_does_not_come_before_the_columns() {
+    let (g, w, h) = columns(0);
+    let blank = |y: &usize| g[y * w..(y + 1) * w].iter().all(|&p| p > 200);
+    let at = (h / 3..).find(blank).expect("a gap") * w;
+    let apart = [&g[..at], &vec![255; 500 * w], &g[at..]].concat();
+    assert_eq!(words(&(apart, w, h + 500)), words(&(g, w, h)));
+}
+
+/// Lines a third taller than they are apart, with ascenders over twice the height
+/// of the small letters, are high enough for regions of their own.
+/// Disable: `usual_leading` returns 0.
+#[test]
+fn lines_set_wide_apart_stay_together() {
+    let (w, h) = (700, 7 * 64 + 40);
+    let mut g = vec![255u8; w * h];
+    for (line, mark) in (0..7).flat_map(|l| (0..30).map(move |m| (l, m))) {
+        let base = 20 + line * 64 + 46;
+        let tall = if mark % 4 == 0 { 46 } else { 20 };
+        for y in base - tall..base {
+            g[y * w + 20 + mark * 22..][..12].fill(0);
+        }
+    }
+    let blocks = tesseract_ocr::xy_cut::xy_cut(&g, w, h, &Default::default());
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+}
+
+/// The spaces of a justified line are as wide as a gap between columns.
+/// Disable: `LINE_GAP_GLYPHS` is 1.
+#[test]
+fn a_single_line_is_not_cut_at_its_wide_spaces() {
+    let (g, w, _) = page("page_01");
+    let blank = |y: usize| g[y * w..(y + 1) * w].iter().all(|&p| p > 200);
+    let top = (0..).find(|&y| !blank(y)).expect("ink");
+    let end = (top..).find(|&y| blank(y)).expect("a gap") + 12;
+    // Three of its spaces 20 px wider.
+    let line = &g[(top - 12) * w..end * w];
+    let h = line.len() / w;
+    let mut wide = vec![255; (w + 60) * h];
+    let paper = |x: usize| (0..h).all(|y| line[y * w + x] > 200);
+    let first = (0..w).find(|&x| !paper(x)).expect("ink");
+    let mut gaps = Vec::new();
+    let mut run = 0;
+    for x in first..w {
+        run = if paper(x) { run + 1 } else { 0 };
+        if run == 6 && gaps.len() < 3 {
+            gaps.push(x);
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let to = x + 20 * gaps.iter().filter(|&&g| x >= g).count();
+            wide[y * (w + 60) + to] = line[y * w + x];
+        }
+    }
+    let blocks = tesseract_ocr::xy_cut::xy_cut(&wide, w + 60, h, &Default::default());
+    assert_eq!(blocks.len(), 1, "{gaps:?} {blocks:?}");
+}
+
+/// Cells full of text are running text, but rules above and below the heading and
+/// at the end say it is a table; two rules do not.
+/// Disable: `region_is_ruled_table` without `framed`.
+#[test]
+fn a_table_of_long_cells_is_a_table() {
+    let (g, w, h) = columns(0);
+    let ink = |y: &usize| g[y * w..(y + 1) * w].iter().any(|&p| p < 200);
+    let last = (0..h).rfind(ink).expect("ink") + 8;
+    let first = (0..h).find(ink).expect("ink");
+    let below_heading = (first..h).find(|y| !ink(y)).expect("a gap") + 4;
+    let table = |rules: &[usize]| {
+        let (g, w, h) = ruled((g.clone(), w, h), rules, &[]);
+        let grey = tesseract_ocr::xy_cut::binarize_page_with(&g, w, h, Default::default());
+        let part = (0, first as i32 - 12, w as i32, last as i32 + 4);
+        tesseract_ocr::pageseg::region_is_ruled_table(&grey, w, h, part)
+    };
+    assert!(table(&[first - 8, below_heading, last]));
+    assert!(!table(&[first - 8, last]));
+}

@@ -805,6 +805,44 @@ const GUTTER_MIN_COLUMN_FRAC: f32 = 0.05;
 /// accidental word-gap alignments, and a real column of text holds many more.
 const GUTTER_MIN_LINES: usize = 3;
 
+/// How much larger than the usual space between the lines of a rect a space has to
+/// be to part two regions, in tenths, and from how many lines on there is a usual
+/// one.
+const LEADING_TENTHS: usize = 14;
+const LEADING_LINES: usize = 5;
+
+/// The least space that parts regions in a rect with these rows: clearly more than
+/// its lines usually have, or text set with wide leading comes apart into lines.
+/// 0 with too few lines to tell.
+fn usual_leading(row: &[bool]) -> usize {
+    let mut spaces: Vec<usize> = row
+        .split(|&ink| ink)
+        .map(<[bool]>::len)
+        .filter(|&n| n > 0)
+        .collect();
+    // The blank margins above and below are no line space.
+    if row.first() == Some(&false) {
+        spaces.remove(0);
+    }
+    if row.last() == Some(&false) {
+        spaces.pop();
+    }
+    if spaces.len() + 1 < LEADING_LINES {
+        return 0;
+    }
+    spaces.sort_unstable();
+    (spaces[spaces.len() / 2] * LEADING_TENTHS).div_ceil(10)
+}
+
+/// How wide a gap within one line has to be, in glyph heights, to part it: a page
+/// number from a running title. The spaces of a justified line reach three in
+/// narrow columns.
+const LINE_GAP_GLYPHS: usize = 4;
+
+/// One line is less than this many glyph heights high, from its ascenders to its
+/// descenders.
+const FLAT_GLYPHS: usize = 3;
+
 /// How wide a gap between two columns is, in glyph heights, and through how many
 /// lines it has to run. Word spaces do not line up that often by chance. The same
 /// numbers part the columns of a table (`table_grid`).
@@ -1245,17 +1283,23 @@ fn split_rect_inner(
     // vertical axis passes `true`".
     // ... and only in a rect with several text lines (`GUTTER_MIN_LINES`):
     // on a single line the word gaps look like a column grid.
+    // For the same reason only a wide gap parts such a line at all.
+    let lines = ink_runs(&row) >= GUTTER_MIN_LINES;
+    // Blurred lines touch, and then many are one run: one line is flat.
+    let first = row.iter().position(|&ink| ink).unwrap_or(0);
+    let last = row.iter().rposition(|&ink| ink).unwrap_or(0);
+    let flat = !lines && last - first < FLAT_GLYPHS * params.glyph_px;
     let vcut = axis_cuts(
         &col,
         params.min_gap_frac,
-        params.glyph_px,
+        if flat { LINE_GAP_GLYPHS } else { 1 } * params.glyph_px,
         params.min_region_px,
-        ink_runs(&row) >= GUTTER_MIN_LINES,
+        lines,
     );
     let hcut = axis_cuts(
         &row,
         params.min_gap_frac,
-        params.min_row_gap_px,
+        params.min_row_gap_px.max(usual_leading(&row)),
         params.min_region_px,
         false,
     )
@@ -1264,15 +1308,13 @@ fn split_rect_inner(
         none.then(|| heading_cut(binary, w, rect, &row, params))?
     });
 
-    // Before a cut across, which may only be the space between two lines.
-    let gutter = match &vcut {
-        None => long_gutter(binary, w, rect, params),
-        Some(_) => None,
-    };
-    let (vcut, hcut) = match gutter {
-        Some(Cut::Down(x)) => (Some((1, vec![x])), None),
-        Some(Cut::Across(ys)) => (None, Some((1, ys))),
-        None => (vcut, hcut),
+    // A gap between columns comes before any cut across, which may only be the
+    // space between two lines or paragraphs.
+    let (vcut, hcut) = match long_gutter(binary, w, rect, params) {
+        // With all others that go all the way down: `max_depth` is no width.
+        Some(Cut::Down(x)) => (Some(vcut.unwrap_or((1, vec![x]))), None),
+        Some(Cut::Across(ys)) if vcut.is_none() => (None, Some((1, ys))),
+        _ => (vcut, hcut),
     };
 
     // Choose the axis with the thickest valid valley; tie → vertical.

@@ -393,6 +393,8 @@ pub struct TableDecision {
     /// Whether at least two of them are long enough to be printed rules rather
     /// than letters that touch ([`RULE_MIN_GLYPHS`]).
     pub printed_hb: bool,
+    /// Whether three rules and more run from side to side, the first at its top.
+    pub framed: bool,
     /// `nvb` — vertical black lines (`o1.100 + c4.1` components).
     pub nvb: usize,
     /// `nvw` — long vertical whitespace corridors (width ≥ 5 after `r1 + o1.100`).
@@ -449,6 +451,20 @@ const RULE_MIN_GLYPHS: usize = 15;
 /// conditions (`pageseg.c`, `pixDecideIfTable`).
 pub const TABLE_SCORE_THRESHOLD: i32 = 2;
 
+/// From the first inked column to the last.
+fn ink_width(binary: &[u8], w: usize) -> usize {
+    let rows = || binary.chunks(w);
+    let left = rows().filter_map(|r| r.iter().position(|&p| p == 0)).min();
+    let right = rows().filter_map(|r| r.iter().rposition(|&p| p == 0)).max();
+    left.zip(right).map_or(0, |(l, r)| r + 1 - l)
+}
+
+/// A table is framed by at least this many rules from side to side (above and
+/// below its heading, and at its end), the first one in the top part of it
+/// (one in this many). Pages have two, or one table further down.
+const FRAMING_RULES: usize = 3;
+const FRAME_TOP: usize = 6;
+
 /// What [`border_analysis`] recovers from a region in one pass: the two printed
 /// rule counts and the region with those rules removed.
 struct BorderAnalysis {
@@ -456,6 +472,8 @@ struct BorderAnalysis {
     nhb: usize,
     /// Width of the second longest of them, 0 with fewer than two.
     second_hb: usize,
+    /// Whether its rules frame it ([`FRAMING_RULES`]).
+    framed: bool,
     /// `nvb` — vertical black lines (`o1.100 + c4.1` components).
     nvb: usize,
     /// The region with both rule families subtracted (`pix1 - (pix3 | pix5)`).
@@ -487,10 +505,12 @@ fn border_analysis(binary: &[u8], w: usize, h: usize) -> Option<BorderAnalysis> 
     // Horizontal + vertical black lines (dims preserved — no reduce/expand op).
     let (pix2, _, _) = morph_sequence(binary, w, h, "o100.1 + c1.4")?;
     let (pix4, _, _) = morph_sequence(binary, w, h, "o1.100 + c4.1")?;
-    let mut hb: Vec<usize> = conn_comp_bb(&pix2, w, h, 8)
-        .iter()
-        .map(|c| c.w as usize)
-        .collect();
+    let lines = conn_comp_bb(&pix2, w, h, 8);
+    // Those from one side of the ink to the other.
+    let across = |c: &&crate::conncomp::ConnCompBox| 10 * c.w as usize >= 9 * ink_width(binary, w);
+    let framing: Vec<usize> = lines.iter().filter(across).map(|c| c.y as usize).collect();
+    let framed = framing.len() >= FRAMING_RULES && FRAME_TOP * framing[0] <= h;
+    let mut hb: Vec<usize> = lines.iter().map(|c| c.w as usize).collect();
     let nhb = hb.len();
     hb.sort_unstable_by(|a, b| b.cmp(a));
     let second_hb = hb.get(1).copied().unwrap_or(0);
@@ -504,6 +524,7 @@ fn border_analysis(binary: &[u8], w: usize, h: usize) -> Option<BorderAnalysis> 
     Some(BorderAnalysis {
         nhb,
         second_hb,
+        framed,
         nvb,
         delined,
     })
@@ -709,6 +730,7 @@ pub fn decide_if_table(binary: &[u8], w: usize, h: usize) -> TableDecision {
     let empty = TableDecision {
         nhb: 0,
         printed_hb: false,
+        framed: false,
         nvb: 0,
         nvw: 0,
         score: 0,
@@ -717,6 +739,7 @@ pub fn decide_if_table(binary: &[u8], w: usize, h: usize) -> TableDecision {
     let Some(BorderAnalysis {
         nhb,
         second_hb,
+        framed,
         nvb,
         delined,
     }) = border_analysis(binary, w, h)
@@ -766,6 +789,7 @@ pub fn decide_if_table(binary: &[u8], w: usize, h: usize) -> TableDecision {
     TableDecision {
         nhb,
         printed_hb,
+        framed,
         nvb,
         nvw,
         score,
@@ -831,7 +855,8 @@ pub fn region_table_decision(
 
 /// Whether `region` is a table with printed rules: it clears
 /// [`TABLE_SCORE_THRESHOLD`], has the rules ([`TableDecision::has_ruled_evidence`])
-/// and holds something else than running text.
+/// and holds something else than running text, or is framed by its rules, for
+/// the cells of a table can be full of text.
 ///
 /// The last one is what a page needs. Two long rules, one under the header and
 /// one over the footer, used to make the whole page one table: 30 of 40 pages set
@@ -849,7 +874,8 @@ pub fn region_is_ruled_table(
     let d = decide_if_table(&crop, cw, ch);
     d.score >= TABLE_SCORE_THRESHOLD
         && d.has_ruled_evidence()
-        && crate::table_grid::running_text(&crop, cw, ch).is_none_or(|t| t < MOSTLY_TEXT)
+        && (d.framed
+            || crate::table_grid::running_text(&crop, cw, ch).is_none_or(|t| t < MOSTLY_TEXT))
 }
 
 /// The share of running text ([`crate::table_grid::running_text`]) from which a

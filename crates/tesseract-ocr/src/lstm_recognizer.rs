@@ -577,6 +577,16 @@ fn is_ruled_table(binary: &[u8], w: usize, h: usize, r: crate::xy_cut::PageRect)
     crate::pageseg::region_is_ruled_table(binary, w, h, region)
 }
 
+/// Whether a reading of the whole page found clearly more than one block by block,
+/// each given as its sure letters and its words. The words only have to do when
+/// neither has a sure letter.
+fn finds_more(whole: (usize, usize), blocks: (usize, usize)) -> bool {
+    if whole.0 + blocks.0 == 0 {
+        return whole.1 > blocks.1;
+    }
+    10 * whole.0 > 11 * blocks.0
+}
+
 /// The layout blocks [`LstmRecognizer::recognize_document_with_options`]
 /// segments `grey` into, for both its recognition and its classification
 /// lists (the two must agree on where a table falls).
@@ -1599,17 +1609,24 @@ impl LstmRecognizer {
         // a genuine non-text block (a figure — fine) or a degenerate
         // over-split crop the row finder cannot handle (e.g. XY-cut carving a
         // sparse page into per-glyph micro-blocks) — which would silently
-        // LOSE text the whole-page reading finds. Arbitrate by total
-        // recognized words: only when a block came back empty, run the
-        // whole-page surface too and keep whichever recognized MORE words
-        // (ties → the blocked reading, whose column order is strictly
-        // better). The extra whole-page pass costs one recognition, paid only
-        // in the suspicious case, never on a cleanly-split page.
+        // LOSE text the whole-page reading finds. Arbitrate by the letters read
+        // surely, only when a block came back empty. Every page with a figure
+        // or a formula gets here, and across two columns their marks make many
+        // more words than there are: counted by words, the whole-page reading
+        // won and mixed the lines of the columns. It has to find clearly more.
         if any_block_empty || out.is_empty() {
             let whole = self.read_whole(grey, w, h, with, binarize_mode)?;
-            let words_of =
-                |ls: &[crate::renderer::LineWords]| ls.iter().map(|l| l.words.len()).sum::<usize>();
-            if words_of(&whole) > words_of(&out) {
+            // Its sure letters, and its words.
+            let found = |ls: &[crate::renderer::LineWords]| {
+                let words = || ls.iter().flat_map(|l| &l.words);
+                let sure = words()
+                    .filter(|w| crate::renderer::word_confidence(w) >= crate::turn::SURE)
+                    .map(|w| crate::renderer::word_text(&self.charset, w))
+                    .map(|t| t.chars().filter(|c| c.is_alphanumeric()).count())
+                    .sum();
+                (sure, words().count())
+            };
+            if finds_more(found(&whole), found(&out)) {
                 return Ok(whole);
             }
         }
@@ -3160,6 +3177,26 @@ mod makerow_page_tests {
     /// under the 100 px structural-scale floor is skipped. Cropping the block —
     /// not the text-line union — is what keeps the borders and column corridors
     /// the decision keys on (the #39 fix).
+    /// Three pages of olmOCR-bench with formulas or pictures between their columns.
+    /// Read across the columns they give more words and fewer sure letters.
+    /// Disable: compare the words.
+    #[test]
+    fn more_words_are_not_more_text() {
+        for (whole, blocks) in [
+            ((3798, 1012), (4405, 972)),
+            ((2736, 628), (2957, 609)),
+            ((2118, 538), (2329, 512)),
+        ] {
+            assert!(!finds_more(whole, blocks));
+        }
+        assert!(finds_more((200, 40), (20, 4)), "blocks that lost text");
+        assert!(
+            finds_more((0, 9), (0, 0)),
+            "nothing sure, but only one read"
+        );
+        assert!(!finds_more((0, 0), (0, 0)));
+    }
+
     #[test]
     fn block_is_table_detects_grid_not_paragraph() {
         let (w, h) = (480usize, 280usize);
