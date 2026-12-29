@@ -28,6 +28,8 @@ members = [
     # DocIr -> lancedb, with a paperless-ngx-shaped browse/search/delete UI.
     # Depends on `tesseract-paperless` with the `ocr`+`store` features on.
     "crates/tesseract-paperless-web",
+    # Lab only: which concerns upstream's layout code has, judged by the benchmark.
+    "crates/codegraph-propose",
 ]
 resolver = "2"
 

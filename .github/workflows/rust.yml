@@ -276,6 +276,14 @@ jobs:
     - name: Clippy (paperless-web)
       working-directory: tesseract-rs
       run: cargo clippy -p tesseract-paperless-web --all-targets -- -D warnings
+    # The layout codegraph (lab only): the proposer, the ledger, and that the
+    # committed files under codegraph/harvest are up to date.
+    - name: Test (codegraph-propose)
+      working-directory: tesseract-rs
+      run: cargo test -p codegraph-propose --verbose
+    - name: Clippy (codegraph-propose)
+      working-directory: tesseract-rs
+      run: cargo clippy -p codegraph-propose --all-targets -- -D warnings
     - name: Check formatting
       # SCOPED to -p (NOT --all): the path deps would walk into the sibling
       # lance-graph / ndarray workspaces.
@@ -289,6 +297,7 @@ jobs:
         cargo fmt -p tesseract-ocr-web -- --check
         cargo fmt -p tesseract-paperless -- --check
         cargo fmt -p tesseract-paperless-web -- --check
+        cargo fmt -p codegraph-propose -- --check
 
   quality:
     # Slow end-to-end quality-regression tests (~10 min total): the 8+7+0
