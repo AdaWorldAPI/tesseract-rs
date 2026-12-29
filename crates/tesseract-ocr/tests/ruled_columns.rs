@@ -194,3 +194,42 @@ fn a_table_of_long_cells_is_a_table() {
     assert!(table(&[first - 8, below_heading, last]));
     assert!(!table(&[first - 8, last]));
 }
+
+/// A table in one of two columns reaches from its first rule to its last. Rules
+/// between paragraphs have no columns between them, and frame nothing.
+/// Disable: `has_columns` returns `true`; or `framed_tables` returns nothing.
+#[test]
+fn a_table_reaches_as_far_as_its_rules() {
+    let (w, h) = (900, 700);
+    let mut g = vec![255u8; w * h];
+    let mut mark = |x: usize, y: usize, wide: usize, high: usize| {
+        for y in y..y + high {
+            g[y * w + x..][..wide].fill(0);
+        }
+    };
+    // Text on the left, with rules between its paragraphs.
+    for line in 0..20 {
+        for i in 0..24 {
+            mark(30 + i * 16, 40 + line * 32, 12, 16);
+        }
+    }
+    for y in [30, 190, 350, 510] {
+        mark(30, y, 380, 2);
+    }
+    // On the right three columns of cells between rules, text above and below.
+    for (line, i) in (0..20).flat_map(|l| (0..24).map(move |i| (l, i))) {
+        if !(6..14).contains(&line) || i % 8 < 5 {
+            mark(480 + i * 16, 40 + line * 32, 12, 16);
+        }
+    }
+    for y in [222, 254, 478] {
+        mark(480, y, 380, 2);
+    }
+    let found = tesseract_ocr::pageseg::framed_tables(&g, w, h);
+    assert_eq!(found, [(480, 222, 860, 480)]);
+    let xy = tesseract_ocr::xy_cut::xy_cut_table_aware_with;
+    let blocks = xy(&g, w, h, &Default::default(), &g, true);
+    let at = blocks.iter().position(|b| (b.left, b.top) == (480, 222));
+    let above = blocks.iter().position(|b| b.left == 480 && b.top == 40);
+    assert!(at.is_some() && above < at, "{blocks:?}");
+}

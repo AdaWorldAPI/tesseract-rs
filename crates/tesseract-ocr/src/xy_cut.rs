@@ -338,7 +338,20 @@ pub fn xy_cut_table_aware_with(
         "table_binary must be the SAME w*h as grey — it is the ORIGINAL \
          page's binarization, not a crop"
     );
-    let binary = binarize_page_with(grey, w, h, params.binarize_mode);
+    let mut binary = binarize_page_with(grey, w, h, params.binarize_mode);
+    let mut rest = std::borrow::Cow::Borrowed(table_binary);
+    // A table its own rules frame is one region, wherever it stands; the page is
+    // laid out without it.
+    let tables = match require_ruled {
+        true => crate::pageseg::framed_tables(table_binary, w, h),
+        false => Vec::new(),
+    };
+    for &(l, t, r, b) in &tables {
+        for y in t..b {
+            binary[y * w + l..y * w + r].fill(255);
+            rest.to_mut()[y * w + l..y * w + r].fill(255);
+        }
+    }
     let root = PageRect {
         left: 0,
         top: 0,
@@ -353,9 +366,21 @@ pub fn xy_cut_table_aware_with(
         root,
         params.max_depth,
         params,
-        Some((table_binary, require_ruled)),
+        Some((&rest, require_ruled)),
         &mut out,
     );
+    for (left, top, right, bottom) in tables {
+        // After what stands above it in its column.
+        let above = |r: &PageRect| r.top < top && r.left < right && left < r.right;
+        let at = out.iter().rposition(above).map_or(0, |i| i + 1);
+        let table = PageRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        out.insert(at, table);
+    }
     out
 }
 

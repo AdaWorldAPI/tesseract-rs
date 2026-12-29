@@ -878,6 +878,64 @@ pub fn region_is_ruled_table(
             || crate::table_grid::running_text(&crop, cw, ch).is_none_or(|t| t < MOSTLY_TEXT))
 }
 
+/// The tables of a page that their own rules show: at least [`FRAMING_RULES`] of one
+/// width one below the other, with columns in every space between them. Each
+/// reaches from its first rule to its last, as (left, top, right, bottom).
+///
+/// Rules between the sections of a text column have no columns between them.
+#[must_use]
+pub fn framed_tables(binary: &[u8], w: usize, h: usize) -> Vec<(usize, usize, usize, usize)> {
+    let glyph = crate::xy_cut::text_height(binary, w, h, 5).unwrap_or(0);
+    let Some((lines, _, _)) = morph_sequence(binary, w, h, "o100.1 + c1.4") else {
+        return Vec::new();
+    };
+    let mut rules: Vec<_> = conn_comp_bb(&lines, w, h, 8)
+        .iter()
+        .map(|c| (c.y as usize, c.x as usize, c.w as usize, c.h as usize))
+        .filter(|r| glyph > 0 && r.2 >= RULE_MIN_GLYPHS * glyph && r.3 <= glyph)
+        .collect();
+    rules.sort_unstable();
+    let alike = |a: usize, b: usize| a.abs_diff(b) <= glyph;
+    let mut tables = Vec::new();
+    while !rules.is_empty() {
+        let (_, x, width, _) = rules[0];
+        let same = |r: &(usize, usize, usize, usize)| alike(r.1, x) && alike(r.1 + r.2, x + width);
+        let group: Vec<_> = rules.iter().copied().filter(same).collect();
+        rules.retain(|r| !same(r));
+        let mut run = vec![group[0]];
+        for &rule in group.iter().skip(1).chain([&(h, x, 0, 0)]) {
+            let above = run[run.len() - 1];
+            let part = (x, above.0 + above.3, x + width, rule.0);
+            if rule.2 > 0 && has_columns(binary, w, part, glyph) {
+                run.push(rule);
+                continue;
+            }
+            if run.len() >= FRAMING_RULES {
+                let last = run[run.len() - 1];
+                tables.push((x, run[0].0, x + width, last.0 + last.3));
+            }
+            run = vec![rule];
+        }
+    }
+    tables.sort_unstable_by_key(|t| (t.1, t.0));
+    tables
+}
+
+/// Whether a gap at least a glyph wide runs down all of this part, with print on
+/// either side of it.
+fn has_columns(binary: &[u8], w: usize, part: (usize, usize, usize, usize), glyph: usize) -> bool {
+    let (left, top, right, bottom) = part;
+    let blank = |x: &usize| (top..bottom).all(|y| binary[y * w + x] != 0);
+    let blanks: Vec<bool> = (left..right).map(|x| blank(&x)).collect();
+    let Some(first) = blanks.iter().position(|b| !b) else {
+        return false;
+    };
+    let last = blanks.iter().rposition(|b| !b).unwrap_or(first);
+    blanks[first..last]
+        .split(|b| !b)
+        .any(|gap| gap.len() >= glyph)
+}
+
 /// The share of running text ([`crate::table_grid::running_text`]) from which a
 /// region is text, whatever rules it has. Whole pages of olmOCR-bench: at most
 /// `0.28` where a table fills the page, `0.34` to `0.98` (median `0.88`) for text

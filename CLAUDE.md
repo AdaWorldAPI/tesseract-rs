@@ -5420,6 +5420,16 @@ Tesseract 5.3.4 with the same model file, say how much of both is left.
   columns and reports a tilt (up to 14 %) that is not there; 14 of 40 pages. A correction counts
   only when the rows line up better after it, in four strips side by side (`row_sharpness`).
   Over the full width two columns half a line apart also line up when tilted.
-- **Measured** on 24 pages without the second reader, tests passed: small print 27 to 44 %,
-  multi-column 33 to 74 %. That was before the last two points; three small-print pages went
-  from 1 to 16 of 22 with them. The original Tesseract has 65 % and 81 %.
+- **More words are not more text.** A block without text (a figure, a formula) had the page
+  read across as well, and the reading with more words won: across two columns that is the
+  garbled one. Sure letters decide now (`finds_more`). This was the largest loss on
+  two-column pages.
+- **Order of cuts:** a gap down the page comes before the space between paragraphs, all such
+  gaps at once (one by one uses up `max_depth`). Lines set wide apart stay together
+  (`usual_leading`), and one line is cut only at a gap wider than a word space
+  (`LINE_GAP_GLYPHS`).
+- **A ruled table reaches from its first rule to its last** (`pageseg::framed_tables`): three or
+  more rules of one width with columns between them. It is taken out before the layout and put
+  back after what stands above it.
+- **Judge every layout change on the tables too.** The columns fix alone cost 17 of 60 table
+  tests; it looked like a pure gain on the other pages.
