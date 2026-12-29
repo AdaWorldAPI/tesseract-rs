@@ -2,6 +2,8 @@
 //!
 //! `<in dir>` holds `*.pgm`; `<out dir>` gets `<name>.json`. Pages already
 //! written are skipped, so a stopped run can go on. English model.
+//! For scoring text: boxes and page size are those of the turned and
+//! straightened page, which the archive maps back and this does not.
 //!
 //! ```text
 //! cargo run --release -p tesseract-ogar --example pages_to_doc_v1 -- <in dir> <out dir> [threads]
@@ -111,7 +113,10 @@ fn main() {
                     let start = Instant::now();
                     let json = read(&ex, &g, w, h);
                     println!("{name}\t{w}x{h}\t{:.2}s", start.elapsed().as_secs_f64());
-                    std::fs::write(out, json).expect("write");
+                    // A stopped run must not leave half a page under this name.
+                    let part = out.with_extension("part");
+                    std::fs::write(&part, json).expect("write");
+                    std::fs::rename(part, out).expect("rename");
                 }
             });
         }
