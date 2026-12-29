@@ -231,7 +231,7 @@ fn a_table_reaches_as_far_as_its_rules() {
     let blocks = xy(&g, w, h, &Default::default(), &g, true);
     let at = blocks.iter().position(|b| (b.left, b.top) == (480, 222));
     let above = blocks.iter().position(|b| b.left == 480 && b.top == 40);
-    assert!(at.is_some() && above < at, "{blocks:?}");
+    assert!(above.is_some() && above < at, "{blocks:?}");
 }
 
 /// A table at the top of the second column, with text below it or without, comes
