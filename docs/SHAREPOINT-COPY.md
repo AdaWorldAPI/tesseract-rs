@@ -68,3 +68,29 @@ copy on.
 Spear holds the plan for a shared Graph client (`sharepoint-features-v1.md`) and the types of an
 upload, but no network code yet. This client is the one that plan starts from; names with umlauts
 and spaces are its step D-SPF-2.
+
+## Later: the client secret from OpenBao
+
+Decided 2026-12-11 (EXO-603): the archive's Graph credentials come from OpenBao, and from a Railway
+variable only in kiosk mode. State on 2026-12-30:
+
+- OpenBao runs in the report-rs Railway project, private network only, initialised and unsealed,
+  with the KV store and the Zitadel login mounted.
+- `powershell-rs/crates/ps-openbao` is the working pattern: the service's Zitadel key, then a
+  ten-minute OpenBao token, then the read through OGAR's `ogar-secrets-vault`. It is written for
+  ps-studio alone (path and variable names), and ps-studio is not configured to use it yet.
+
+What the archive needs:
+
+1. The login part of `ps-openbao` in OGAR, next to `ogar-secrets-vault`, with the consumer as a
+   parameter. Not a second copy here.
+2. In OpenBao a role and a policy for the archive alone, reading only
+   `kv/data/production/tenants/<tenant>/paperless/graph/app`. Self-initialisation ran once, so an
+   administrator adds them.
+3. A Zitadel service user for the archive. Its key is then the one secret left in Railway.
+4. `GraphStore` asks for the secret when it needs a new Microsoft token instead of holding it from
+   the start, so a new secret in OpenBao needs no restart. Without OpenBao it uses the variable, as
+   ps-studio does.
+5. A decision: every release of a tenant credential needs a second person's approval, at most 90
+   days old (EXO-571). The copy runs every 15 minutes with nobody present. Either switching it on
+   counts as that approval and is renewed every 90 days, or the archive is named as an exception.

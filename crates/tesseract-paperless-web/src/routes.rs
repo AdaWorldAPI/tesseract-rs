@@ -14626,6 +14626,76 @@ mod tests {
         assert!(!String::from_utf8_lossy(&page).contains("drive-copy"));
     }
 
+    /// Turning the copy off stops a pass that is already running: the upload
+    /// under way ends, no other starts.
+    /// Disable: drop the second `collections_for` in `cold::graph_pass`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_the_copy_off_stops_a_running_pass() {
+        use crate::s3::{ObjectError, ObjectStore};
+        use tesseract_paperless::archive_meta::{Collection, Tier};
+
+        /// Someone turns the copy off while the first upload is under way.
+        #[derive(Default)]
+        struct TurnedOffMeanwhile {
+            state: std::sync::OnceLock<Arc<AppState>>,
+            uploads: std::sync::atomic::AtomicUsize,
+        }
+        impl ObjectStore for TurnedOffMeanwhile {
+            fn get(&self, _: &str) -> Result<Vec<u8>, ObjectError> {
+                Err(ObjectError::new("not_found"))
+            }
+            fn put(&self, _: &str, _: &[u8], _: &str) -> Result<(), ObjectError> {
+                self.uploads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let state = self.state.get().expect("state");
+                tokio::runtime::Handle::current()
+                    .block_on(state.store.meta().set_cold_choice(
+                        Collection::Archive,
+                        None,
+                        "op",
+                        2,
+                    ))
+                    .expect("off");
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> Result<(), ObjectError> {
+                Ok(())
+            }
+            fn list(&self, _: &str) -> Result<Vec<String>, ObjectError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let Harness { state, app, _dirs } = harness_with(None).await;
+        drop(app);
+        let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("shared"));
+        let drive = Arc::new(TurnedOffMeanwhile::default());
+        state.cold_graph = Some(crate::cold::GraphCold {
+            cfg: crate::graph::GraphConfig::for_tests(Tier::SharePoint),
+            store: drive.clone(),
+        });
+        let state = Arc::new(state);
+        assert!(drive.state.set(state.clone()).is_ok());
+        let h = Harness {
+            app: router(state.clone()),
+            state,
+            _dirs,
+        };
+        for bytes in [&b"one"[..], b"two", b"three"] {
+            let hash = seed_in(&h, bytes, Collection::Archive, None).await;
+            let key = ContentSha256::from_hex(&hash).expect("hex");
+            h.state.blobs.put(&key, bytes).expect("put");
+        }
+        h.state
+            .store
+            .meta()
+            .set_cold_choice(Collection::Archive, Some(Tier::SharePoint), "op", 1)
+            .await
+            .expect("on");
+        crate::cold::graph_pass_now(&h.state).await;
+        assert_eq!(drive.uploads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     const POLICY_COLD: &str = r#"{"version": 2,
         "cold_stores": {"contract": ["sharepoint", "s3"], "docs": ["onedrive"]},
         "grants": [

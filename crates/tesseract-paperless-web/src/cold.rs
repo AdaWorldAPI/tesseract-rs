@@ -173,6 +173,11 @@ pub async fn graph_pass(
             report.placed += 1;
             continue;
         }
+        // Asked again before every upload: a first pass can run for hours, and
+        // turning the copy off must stop it, not only the next one.
+        if !collections_for(state, g.cfg.tier).await?.contains(&c) {
+            continue;
+        }
         match copy_to_graph(state, g, c, &hash).await {
             Ok(true) => {
                 report.copied += 1;
