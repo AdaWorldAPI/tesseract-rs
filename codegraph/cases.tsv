@@ -9,9 +9,9 @@ headers_footers@0ed74b112dde3b3ce5e3a3d6c69a930afaad342c_page_1_processed	2	0	1
 headers_footers@0ef848c61a9c9a0e190e70dcd1220839d300ff54_page_6_processed	2	0	1
 headers_footers@0f004b7dab6cf329cf5a4b07ed6127c1e6e866dc_page_1	2	0	0
 headers_footers@1245af60e0a4e29dd0df5b748b1ff8e9e2ff3be2_page_6_processed	3	0	2
-headers_footers@12cf936d94737c51bca20ddc7b2a500267b94c9b_page_9	2	0	1
+headers_footers@12cf936d94737c51bca20ddc7b2a500267b94c9b_page_9	2	0	0
 headers_footers@189831e217cff468a410a9d07f666f8d0d6adfbe_page_40	3	0	0
-headers_footers@1fbe22f08958fb7d1a071b42b940f7d273f8c165_page_6	4	0	0
+headers_footers@1fbe22f08958fb7d1a071b42b940f7d273f8c165_page_6	4	0	1
 headers_footers@2922a0d2d1542d959a34d3f566779606b56b7bd7_page_6	3	0	0
 headers_footers@2cb8b9fbe5aaac3d7f95d110a3b08132ee09d103_page_2	2	0	2
 headers_footers@36456b9633b5673928677897b94734c9f50663f9_page_9	1	0	0
@@ -20,7 +20,7 @@ headers_footers@3e59698077f4a2e70afc371359842898894baf06_page_11	2	0	1
 headers_footers@3f9326384e1b58fdacd27b7a7056dbf550c243ad_page_1	4	0	0
 headers_footers@451431d13066daad9f4ba592952451dd07f542d9_page_1	16	0	6
 headers_footers@4b6eb432bc6c5d780bd95418be74a5f98ad00feb_page_3	1	0	1
-headers_footers@4f4c20ab94dda3045bedc9bbcd3f4f41d3ff237a_page_1	4	0	2
+headers_footers@4f4c20ab94dda3045bedc9bbcd3f4f41d3ff237a_page_1	4	0	0
 headers_footers@526f5d467f36aa2f5fa93a48e82d64f4f5f38de9_page_4	2	0	2
 headers_footers@73071ef7a5ee312f508597e66b364774c2159236_page_1	2	0	2
 headers_footers@7ddc63ce970c711b4878066619ed6ac5faea8e35_page_72	1	0	0
@@ -143,7 +143,7 @@ old_scans@54	3	0	0
 old_scans@56	4	0	0
 old_scans@60	7	0	0
 old_scans@63	8	3	0
-old_scans@65	6	3	2
+old_scans@65	6	1	2
 old_scans@67	3	1	2
 old_scans@68	7	1	1
 old_scans@70	8	1	0
@@ -153,7 +153,7 @@ old_scans@80	6	0	0
 old_scans@82	6	0	0
 old_scans@83	7	0	0
 old_scans@85	6	0	0
-old_scans@88	3	0	0
+old_scans@88	3	1	0
 old_scans@89	7	0	0
 old_scans@91	3	0	0
 old_scans@93	5	0	0
