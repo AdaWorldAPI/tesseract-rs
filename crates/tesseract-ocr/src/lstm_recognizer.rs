@@ -461,6 +461,9 @@ fn noise_readmit_reach(blob_spans: &[(i32, i32)]) -> Option<f32> {
 /// of text holds several lines; a glyph holds one. So the raster is applied
 /// only when its cells (the blocks spanning exactly one of its columns) hold at
 /// least [`RASTER_MIN_LINES`] text lines at the median, counted on `binary`.
+///
+/// A block with letters on a border of the raster is text set wider than the
+/// columns, not a row of cells run together, and stays whole ([`through_letters`]).
 fn apply_grid_raster(
     blocks: Vec<crate::xy_cut::PageRect>,
     binary: &[u8],
@@ -504,10 +507,51 @@ fn apply_grid_raster_keeping(
         if *k {
             out.push(b);
         } else {
-            out.extend(crate::grid_raster::split_nonconforming(&[b], &r));
+            let cells = crate::grid_raster::split_nonconforming(&[b], &r);
+            let whole = cells.len() > 1 && {
+                let borders: Vec<usize> = cells[1..].iter().map(|c| c.left).collect();
+                through_letters(binary, w, b, &borders)
+            };
+            if whole {
+                out.push(b);
+            } else {
+                out.extend(cells);
+            }
         }
     }
     out
+}
+
+/// Whether one of `borders` runs through letters in at least half of the lines of
+/// `block`. Noise that joins two cells is smaller or longer than a letter.
+fn through_letters(
+    binary: &[u8],
+    w: usize,
+    block: crate::xy_cut::PageRect,
+    borders: &[usize],
+) -> bool {
+    let (bw, bh) = (block.width(), block.height());
+    let mut crop = Vec::with_capacity(bw * bh);
+    for y in block.top..block.bottom {
+        crop.extend_from_slice(&binary[y * w + block.left..y * w + block.right]);
+    }
+    let Some(text) = crate::xy_cut::text_height(&crop, bw, bh, 1) else {
+        return false;
+    };
+    let is_letter = |c: &crate::conncomp::ConnCompBox| {
+        let (cw, ch) = (c.w as usize, c.h as usize);
+        2 * ch >= text && ch <= 2 * text && cw <= 2 * text
+    };
+    let letters: Vec<_> = crate::conncomp::conn_comp_bb(&crop, bw, bh, 8)
+        .into_iter()
+        .filter(is_letter)
+        .collect();
+    let lines = text_lines_in(binary, w, block);
+    borders.iter().any(|x| {
+        let x = (x - block.left) as i32;
+        let on = letters.iter().filter(|c| c.x <= x && x < c.x + c.w);
+        2 * on.count() >= lines.max(1)
+    })
 }
 
 /// Paints `r` in the average colour of its own paper. `ink` is the page's
@@ -2593,6 +2637,24 @@ mod tests {
     fn multi_line_cells_still_re_split_a_merged_block() {
         let (binary, w, blocks) = raster_page(3);
         assert!(apply_grid_raster(blocks.clone(), &binary, w).len() > blocks.len());
+    }
+
+    /// Text set wider than the columns has letters where they part, and stays
+    /// whole. Disable: `through_letters` returns `false`.
+    #[test]
+    fn text_wider_than_the_columns_is_not_cut() {
+        let (mut binary, w, blocks) = raster_page(3);
+        let merged = blocks[blocks.len() - 1];
+        for l in 0..8 {
+            for y in 200 + 25 * l..218 + 25 * l {
+                let row = &mut binary[y * w + 100..y * w + 800];
+                // Letters of 10 px, 14 px apart, other ones in every line.
+                for (x, p) in row.iter_mut().enumerate() {
+                    *p = if (x + 5 * l) % 14 < 10 { 0 } else { 255 };
+                }
+            }
+        }
+        assert!(apply_grid_raster(blocks, &binary, w).contains(&merged));
     }
 
     /// A kept table is never split by the raster, while the rest of the page

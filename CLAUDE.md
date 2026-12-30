@@ -5451,3 +5451,35 @@ they are under copyleft licences and this repository is not.
   ore: they were compared with the original by hand once, and no committed test does it again.
 - **After a change that moves a `file.cpp:line` comment** to another file run
   `codegraph/regenerate.sh proposals`; a test says when.
+
+## ★ Columns lost to line numbers, section rules and a cut limit (2026-12-30)
+
+The class proposer's first use: on the pages set in columns the groups for pictures and for
+adding text to columns stood out. Looking at the 18 tests there that only the original passes
+gave four faults, all our own; none needed one of its rules. Tests passed on those pages: 60 %
+to 67 % (the original 70 %).
+
+- **Numbers beside text are no values.** The line numbers of a manuscript or the numbers of a
+  reference list proved two text columns a table. Two columns of running text that take nine
+  tenths of the width are the page (`table_grid::PROSE_SHARE`). One is not enough: the dots of
+  a table of contents fill its column too, and that cost an old scan two tests.
+- **Rules between sections frame nothing:** a ruled region full of text is a table only with
+  columns between its rules or rules down it (`region_is_ruled_table`).
+- **`max_depth` was a layout rule by accident.** Crop marks, a footer and two pictures used up
+  its six cuts before the columns were parted. It is 32 now, a backstop.
+- **The column raster cut a box of text in half.** It leaves a block whole when letters stand on
+  its borders (`through_letters`).
+- **A speck of dirt ended a table.** One pixel at the page's edge, level with a row, was a
+  column of its own, and a table of contents came in two parts, text and table. A cell of
+  specks alone is none (`table_grid::text_rows`).
+- **A heading of two lines was cut at its word spaces,** which line up when it is justified, and
+  its words were read out of order. One line was safe already (`flat`).
+- **Look at the regions on the page they belong to.** Boxes are in the straightened page; drawn
+  on the original they seem to cut through words. Of 144,621 letters on the column pages a
+  region's border cuts 22 (48 before).
+- **Test a layout idea on the path the archive takes.** On the plain page a dark bar at the edge
+  seemed to be the cause; the archive takes it off with the lines, and there it was the depth.
+- Open: where a title crosses the gap, a page with line numbers is still a table; line numbers
+  are read as part of their lines; a chart beside a table of the same height
+  is taken into it; a page of text around a framed periodic table is one table; the dots of a
+  table of contents are read as letters; white text on a black box becomes tables of nonsense.

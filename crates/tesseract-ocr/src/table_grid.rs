@@ -50,6 +50,11 @@ const MIN_ROW: f32 = 0.5;
 const PROSE_WIDTH: f32 = 12.0;
 /// Running text fills this share of its column in at least half of its lines.
 const PROSE_FILL: f32 = 0.7;
+/// Two or more columns of running text that take this share of all columns are the
+/// text of a page. What stands beside them are the numbers of its lines or of a
+/// list. (The false tables of olmOCR-bench had 0.94 and 0.98.) One such column is
+/// none: a table of contents is filled by its dots.
+const PROSE_SHARE: f32 = 0.9;
 /// Fewer rows with two or more cells are not a table.
 const MIN_ROWS: usize = 3;
 /// Fewer glyphs are not a page to measure text on.
@@ -253,7 +258,8 @@ fn glyphs(binary: &[u8], w: usize, h: usize, text: f32) -> Vec<Glyph> {
 }
 
 /// The text rows of the page, top to bottom. Glyphs on a row less than `gap`
-/// apart are one cell.
+/// apart are one cell, unless they are all specks: dirt on the paper would be a column
+/// of its own and end the table there.
 fn text_rows(boxes: &[Glyph], text: f32, gap: usize) -> Vec<Row> {
     let low = (MIN_ROW * text) as usize;
     let mut bands: Vec<Span> = Vec::new();
@@ -273,16 +279,15 @@ fn text_rows(boxes: &[Glyph], text: f32, gap: usize) -> Vec<Row> {
         .into_iter()
         .filter(|b| b.1 - b.0 >= low)
         .map(|y| {
-            let ink = boxes
-                .iter()
-                .filter(|b| b.1 .0 >= y.0 && b.1 .1 <= y.1)
-                .map(|b| b.0)
-                .collect();
-            Row {
-                y,
-                cells: join(ink, gap),
-            }
+            let on = |b: &&Glyph| b.1 .0 >= y.0 && b.1 .1 <= y.1;
+            let ink: Vec<&Glyph> = boxes.iter().filter(on).collect();
+            let mut cells = join(ink.iter().map(|b| b.0).collect(), gap);
+            let mark = |b: &&&Glyph| (b.0 .1 - b.0 .0).max(b.1 .1 - b.1 .0) >= low;
+            let marks: Vec<usize> = ink.iter().filter(mark).map(|b| b.0 .0).collect();
+            cells.retain(|c| marks.iter().any(|x| (c.0..c.1).contains(x)));
+            Row { y, cells }
         })
+        .filter(|row| !row.cells.is_empty())
         .collect()
 }
 
@@ -310,14 +315,19 @@ fn is_wide(col: Span, text: f32) -> bool {
 }
 
 /// Whether `cols` look like text set in columns: more than half of them are
-/// wide enough for running text and filled by it. (One of two may be: the long
-/// labels of a list, whose values are checked once they are read.)
+/// wide enough for running text and filled by it, or two and more take nearly all
+/// of the width ([`PROSE_SHARE`]). (One of two may be: the long labels of a list,
+/// whose values are checked once they are read.)
 fn is_prose(rows: &[Row], cols: &[Span], text: f32) -> bool {
-    let filled = cols
+    let width = |c: &Span| c.1 - c.0;
+    let filled: Vec<usize> = cols
         .iter()
         .filter(|c| is_wide(**c, text) && fill(rows, **c) >= PROSE_FILL)
-        .count();
-    2 * filled > cols.len()
+        .map(width)
+        .collect();
+    let all: usize = cols.iter().map(width).sum();
+    let share = filled.iter().sum::<usize>() as f32 / all.max(1) as f32;
+    2 * filled.len() > cols.len() || (filled.len() >= 2 && share >= PROSE_SHARE)
 }
 
 /// The best table in `rows[from..to]`: `(first, last + 1, columns)`. Its gaps are
@@ -616,6 +626,33 @@ mod tests {
         let line: &[(usize, usize)] = &[(20, 18), (310, 17), (600, 18)];
         let last: &[(usize, usize)] = &[(20, 9), (310, 17), (600, 12)];
         assert!(find_tables(&page(&[line, line, line, line, last], 24), W, H).is_empty());
+    }
+
+    /// The numbers of lines beside two columns of text are no column of values.
+    /// Disable: `is_prose` without `PROSE_SHARE`.
+    #[test]
+    fn line_numbers_beside_text_make_no_table() {
+        let line: &[(usize, usize)] = &[(10, 2), (80, 23), (440, 23), (820, 2)];
+        assert!(find_tables(&page(&[line; 8], 24), W, H).is_empty());
+    }
+
+    /// Dots fill the titles' column up to the page numbers. Disable: one column is
+    /// enough for `PROSE_SHARE`.
+    #[test]
+    fn a_table_of_contents_is_a_table() {
+        let line: &[(usize, usize)] = &[(10, 2), (80, 49), (820, 2)];
+        assert_eq!(find_tables(&page(&[line; 8], 24), W, H)[0].cols(), 3);
+    }
+
+    /// A speck beside one row is no column. Disable: `text_rows` keeps all cells.
+    #[test]
+    fn a_speck_does_not_end_a_table() {
+        let mut p = page(&LAB, 40);
+        for (y, x) in (0..4).flat_map(|y| (0..4).map(move |x| (y, x))) {
+            p[(40 + 2 * 40 + y + 5) * W + 800 + x] = 0;
+        }
+        let found = find_tables(&p, W, H);
+        assert_eq!((found[0].cols(), found[0].rows.len()), (3, 5));
     }
 
     /// A heading over the table and a paragraph under it stay outside, and a

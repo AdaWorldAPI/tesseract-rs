@@ -293,3 +293,34 @@ fn no_other_region_holds_a_table() {
     let rows: Vec<_> = blocks.iter().map(|b| (b.top, b.bottom)).collect();
     assert_eq!(rows, [(20, 36), (42, 268), (276, 292)]);
 }
+
+/// Rules between the sections of a text column part them and frame nothing.
+/// Disable: `region_is_ruled_table` takes `framed` alone.
+#[test]
+fn rules_between_sections_make_no_table() {
+    let (one, w, h) = page("page_01");
+    let inked = |y: &usize| one[y * w..(y + 1) * w].iter().any(|&p| p <= 200);
+    let last = (0..h).rfind(inked).expect("ink");
+    let mut g = one[..(last + 20) * w].repeat(6);
+    let h = g.len() / w;
+    let blank = |y: &usize| g[y * w..(y + 1) * w].iter().all(|&p| p > 200);
+    let ends = (1..h).filter(|y| blank(y) && !blank(&(y - 1)));
+    let gaps: Vec<usize> = ends.step_by(6).collect();
+    // Wide spaces in every other section only: no column runs through all.
+    for section in gaps.windows(2).step_by(2) {
+        for (y, x) in (section[0]..section[1]).flat_map(|y| [130, 230, 330].map(|x| (y, x))) {
+            g[y * w + x..][..30].fill(255);
+        }
+    }
+    let (g, ..) = ruled((g, w, h), &gaps, &[]);
+    let b = tesseract_ocr::xy_cut::binarize_page_with(&g, w, h, Default::default());
+    let region = (0, 0, w as i32, h as i32);
+    let d = tesseract_ocr::pageseg::region_table_decision(&b, w, h, region).expect("large enough");
+    assert!(
+        d.framed && d.score >= 2,
+        "the rules alone look like a table: {d:?}"
+    );
+    assert!(!tesseract_ocr::pageseg::region_is_ruled_table(
+        &b, w, h, region
+    ));
+}

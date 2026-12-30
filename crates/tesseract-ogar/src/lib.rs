@@ -199,7 +199,7 @@ pub use tesseract_ocr::structured::LOW_CONFIDENCE_THRESHOLD;
 /// which ones a new reading may improve. It goes up when old documents should be
 /// read again; the test `a_changed_reading_gets_a_new_version` in
 /// `tesseract-paperless-web` notices a changed reading.
-pub const READER_VERSION: u32 = 2;
+pub const READER_VERSION: u32 = 3;
 /// Finding out which way up a page is.
 pub use tesseract_ocr::turn::{best_turn, may_be_turned, Turn};
 

@@ -856,9 +856,10 @@ pub fn region_table_decision(
 /// Whether `region` is a table with printed rules: it clears
 /// [`TABLE_SCORE_THRESHOLD`], has the rules ([`TableDecision::has_ruled_evidence`])
 /// and holds something else than running text, or is framed by its rules, for
-/// the cells of a table can be full of text.
+/// the cells of a table can be full of text. Rules frame a table with columns between
+/// them ([`framed_tables`]) or rules down it; others part the sections of a text column.
 ///
-/// The last one is what a page needs. Two long rules, one under the header and
+/// The running text is what a page needs. Two long rules, one under the header and
 /// one over the footer, used to make the whole page one table: 30 of 40 pages set
 /// in columns of olmOCR-bench and 37 of 40 pages with a table on them.
 #[must_use]
@@ -874,7 +875,7 @@ pub fn region_is_ruled_table(
     let d = decide_if_table(&crop, cw, ch);
     d.score >= TABLE_SCORE_THRESHOLD
         && d.has_ruled_evidence()
-        && (d.framed
+        && (d.framed && (d.nvb > 2 || !framed_tables(&crop, cw, ch).is_empty())
             || crate::table_grid::running_text(&crop, cw, ch).is_none_or(|t| t < MOSTLY_TEXT))
 }
 
