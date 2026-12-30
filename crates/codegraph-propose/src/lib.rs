@@ -550,20 +550,57 @@ impl Inputs {
     }
 }
 
-/// Whether an oracle row holds: the program calls the C++ function, and ours and the
-/// test that compares them are where the row says.
+/// Whether an oracle row holds: the program calls the C++ function, ours exists, and
+/// the gate is a test that calls ours and asserts something. That it asserts equality
+/// with the program's output is for whoever writes the row to see to.
 pub fn witnessed(repo: &Path, o: &Oracle) -> Result<(), String> {
     let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap_or_default();
     if !read(&o.file).contains(&format!("{}(", token(&o.cpp))) {
         return Err(format!("{} does not call {}", o.file, o.cpp));
     }
-    for at in [&o.rust, &o.gate] {
+    let find = |at: &str| -> Result<(String, String, String), String> {
         let (file, name) = at.rsplit_once("::").ok_or(format!("{at}: no function"))?;
-        if !read(file).contains(&format!("fn {name}(")) {
-            return Err(format!("{at} does not exist"));
-        }
+        let found = function(&read(file), name).ok_or(format!("{at} does not exist"))?;
+        Ok((name.to_string(), found.0, found.1))
+    };
+    let (ours, ..) = find(&o.rust)?;
+    let (_, attributes, body) = find(&o.gate)?;
+    if !attributes.lines().any(|l| l.trim() == "#[test]") {
+        return Err(format!("{} is no test", o.gate));
+    }
+    if !body.contains(&format!("{ours}(")) || !body.contains("assert") {
+        return Err(format!("{} does not compare {ours}", o.gate));
     }
     Ok(())
+}
+
+/// The attributes and the body of a function in formatted Rust source.
+fn function(source: &str, name: &str) -> Option<(String, String)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let head = format!("fn {name}(");
+    let at = lines.iter().position(|l| {
+        let l = l.trim_start();
+        l.contains(&head) && !l.starts_with("//")
+    })?;
+    let above = lines[..at].iter().rev();
+    let attributes = above.take_while(|l| {
+        let l = l.trim_start();
+        l.starts_with("#[") || l.starts_with("//")
+    });
+    let indent = lines[at].len() - lines[at].trim_start().len();
+    let end = format!("{}}}", " ".repeat(indent));
+    // An empty function ends on its first line.
+    let rest = if lines[at].ends_with('}') {
+        lines.len()
+    } else {
+        at + 1
+    };
+    let body = lines[rest..].iter().take_while(|l| **l != end);
+    let join = |l: Vec<&str>| l.join("\n");
+    Some((
+        join(attributes.copied().collect()),
+        join(body.copied().collect()),
+    ))
 }
 
 /// The generated files, as path and text.

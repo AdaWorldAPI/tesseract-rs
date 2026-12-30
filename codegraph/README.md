@@ -36,4 +36,4 @@ correlation: a page with pictures runs the picture code *and* is hard to read.
 | `SLAG(NO_COUNTER)` | the trace does not know it |
 
 A function becomes ore through an `[[oracle]]` row in `tesseract.toml`: the program, our
-function, and the test that compares them. All three are checked.
+function, and the test that compares them. It is checked that the program calls the original, and that the test calls ours and asserts.
