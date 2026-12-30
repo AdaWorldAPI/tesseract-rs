@@ -5877,7 +5877,8 @@ struct DriveCopy {
     /// `SharePoint` or `OneDrive`.
     name: &'static str,
     folder: String,
-    on: bool,
+    /// `None` when the choice could not be read.
+    on: Option<bool>,
     placed: usize,
     failed: usize,
     checked: Option<String>,
@@ -5898,8 +5899,8 @@ async fn drive_copy(state: &AppState) -> Option<DriveCopy> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let (on, unread) = match crate::cold::collections_for(state, g.cfg.tier).await {
-        Ok(c) => (c.contains(&Collection::Archive), None),
-        Err(e) => (false, Some(e)),
+        Ok(c) => (Some(c.contains(&Collection::Archive)), None),
+        Err(e) => (None, Some(e)),
     };
     Some(DriveCopy {
         name: if g.cfg.tier == Tier::OneDrive {
@@ -5909,10 +5910,10 @@ async fn drive_copy(state: &AppState) -> Option<DriveCopy> {
         },
         folder: g.cfg.folder.clone(),
         on,
-        placed: status.report.placed,
-        failed: status.report.failed,
+        placed: status.archive.placed,
+        failed: status.archive.failed,
         checked: status.checked_at_unix_ms.map(format_unix_ms),
-        error: unread.or(status.error),
+        error: unread.or(status.incomplete).or(status.archive.error),
     })
 }
 
@@ -6656,6 +6657,28 @@ mod tests {
             state,
             app,
             _dirs: (archive, index, blobs),
+        }
+    }
+
+    /// [`harness_with`] and a `SharePoint` drive that is `store`.
+    async fn harness_with_drive(
+        policy: Option<&str>,
+        store: Arc<dyn crate::s3::ObjectStore>,
+    ) -> Harness {
+        let Harness { state, app, _dirs } = harness_with(policy).await;
+        drop(app);
+        let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("shared"));
+        state.cold_graph = Some(crate::cold::GraphCold {
+            cfg: crate::graph::GraphConfig::for_tests(
+                tesseract_paperless::archive_meta::Tier::SharePoint,
+            ),
+            store,
+        });
+        let state = Arc::new(state);
+        Harness {
+            app: router(state.clone()),
+            state,
+            _dirs,
         }
     }
 
@@ -7537,7 +7560,7 @@ mod tests {
         let meta = h.state.store.meta();
         use tesseract_paperless::archive_meta::Tier;
 
-        let r = crate::cold::graph_pass(&h.state, &mut None)
+        let r = crate::cold::graph_pass(&h.state, &mut Default::default())
             .await
             .expect("pass");
         assert_eq!((r.copied, r.failed), (0, 0), "nothing before a choice");
@@ -7550,7 +7573,7 @@ mod tests {
             .expect("choose");
 
         drive.down.store(true, Ordering::SeqCst);
-        let r = crate::cold::graph_pass(&h.state, &mut None)
+        let r = crate::cold::graph_pass(&h.state, &mut Default::default())
             .await
             .expect("pass");
         assert_eq!((r.copied, r.failed), (0, 1));
@@ -7563,7 +7586,7 @@ mod tests {
         );
 
         drive.down.store(false, Ordering::SeqCst);
-        let r = crate::cold::graph_pass(&h.state, &mut None)
+        let r = crate::cold::graph_pass(&h.state, &mut Default::default())
             .await
             .expect("pass");
         assert_eq!((r.copied, r.failed), (1, 0));
@@ -7596,7 +7619,7 @@ mod tests {
         );
         assert!(meta.placements_of(&bare).await.expect("read").is_empty());
         assert_eq!(
-            crate::cold::graph_pass(&h.state, &mut None)
+            crate::cold::graph_pass(&h.state, &mut Default::default())
                 .await
                 .expect("pass")
                 .copied,
@@ -7609,7 +7632,7 @@ mod tests {
             .await
             .expect("choose");
         assert_eq!(
-            crate::cold::graph_pass(&h.state, &mut None)
+            crate::cold::graph_pass(&h.state, &mut Default::default())
                 .await
                 .expect("pass")
                 .copied,
@@ -14266,7 +14289,7 @@ mod tests {
         )
         .await
         .expect("choose");
-        let r = crate::cold::graph_pass(&h.state, &mut None)
+        let r = crate::cold::graph_pass(&h.state, &mut Default::default())
             .await
             .expect("pass");
         assert_eq!(r.copied, 2);
@@ -14544,27 +14567,9 @@ mod tests {
     /// without a choice, or drop the `Scope::All` check in `drive_copy_switch`.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_archive_goes_to_the_drive_once_someone_turns_it_on() {
-        use tesseract_paperless::archive_meta::{Collection, Tier};
+        use tesseract_paperless::archive_meta::Collection;
         let drive = Arc::new(crate::s3::memory::MemoryStore::default());
-        let with_drive = |policy: Option<&'static str>| {
-            let drive = drive.clone();
-            async move {
-                let h = harness_with(policy).await;
-                let Harness { state, app, _dirs } = h;
-                drop(app);
-                let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("shared"));
-                state.cold_graph = Some(crate::cold::GraphCold {
-                    cfg: crate::graph::GraphConfig::for_tests(Tier::SharePoint),
-                    store: drive,
-                });
-                let state = Arc::new(state);
-                Harness {
-                    app: router(state.clone()),
-                    state,
-                    _dirs,
-                }
-            }
-        };
+        let with_drive = |policy: Option<&'static str>| harness_with_drive(policy, drive.clone());
         let switch = |to: &str| {
             Request::builder()
                 .method("POST")
@@ -14626,6 +14631,120 @@ mod tests {
         assert!(!String::from_utf8_lossy(&page).contains("drive-copy"));
     }
 
+    /// Turned off while the pass waits for a document (here for its lock; it may
+    /// as well be reading the original from another store), that document is not
+    /// uploaded any more.
+    /// Disable: drop the `collections_for` in `cold::copy_to_graph`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_document_the_pass_waited_for_is_not_uploaded_after_the_switch() {
+        use tesseract_paperless::archive_meta::{Collection, Tier};
+        let drive = Arc::new(crate::s3::memory::MemoryStore::default());
+        let h = harness_with_drive(None, drive.clone()).await;
+        let hash = seed_in(&h, b"waited for", Collection::Archive, None).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, b"waited for").expect("put");
+        let choose = |tier| {
+            let st = h.state.clone();
+            async move {
+                st.store
+                    .meta()
+                    .set_cold_choice(Collection::Archive, tier, "op", 1)
+                    .await
+                    .expect("choice");
+            }
+        };
+        choose(Some(Tier::SharePoint)).await;
+        let held = h.state.hash_lock(&key).lock_owned().await;
+        let st = h.state.clone();
+        let pass = tokio::spawn(async move { crate::cold::graph_pass_now(&st).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        choose(None).await;
+        drop(held);
+        pass.await.expect("pass");
+        assert!(drive.keys().is_empty(), "{:?}", drive.keys());
+    }
+
+    /// The card counts the archive's own documents: someone who sees all of them
+    /// need not learn that contracts are copied to the same drive.
+    /// Disable: count every collection into `ArchivePart`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_card_does_not_count_contracts() {
+        use tesseract_paperless::archive_meta::{Collection, Tier};
+        let drive = Arc::new(crate::s3::memory::MemoryStore::default());
+        let h = harness_with_drive(
+            Some(
+                r#"{"version": 2,
+                    "cold_stores": {"archive": ["sharepoint"], "contract": ["sharepoint"]},
+                    "grants": [{"org":"o1","role_key":"all","collection":"archive","customers":"*"}]}"#,
+            ),
+            drive.clone(),
+        )
+        .await;
+        for (bytes, c) in [
+            (&b"paperwork"[..], Collection::Archive),
+            (b"contract one", Collection::Contract),
+            (b"contract two", Collection::Contract),
+        ] {
+            let hash = seed_in(&h, bytes, c, None).await;
+            let key = ContentSha256::from_hex(&hash).expect("hex");
+            h.state.blobs.put(&key, bytes).expect("put");
+        }
+        for c in [Collection::Archive, Collection::Contract] {
+            h.state
+                .store
+                .meta()
+                .set_cold_choice(c, Some(Tier::SharePoint), "op", 1)
+                .await
+                .expect("choice");
+        }
+        for _ in 0..2 {
+            crate::cold::graph_pass_now(&h.state).await;
+            assert_eq!(drive.keys().len(), 3);
+            let card = drive_copy(&h.state).await.expect("card");
+            assert_eq!((card.on, card.placed, card.failed), (Some(true), 1, 0));
+        }
+        drive.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let hash = seed_in(&h, b"contract three", Collection::Contract, None).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, b"contract three").expect("put");
+        crate::cold::graph_pass_now(&h.state).await;
+        let card = drive_copy(&h.state).await.expect("card");
+        assert_eq!((card.placed, card.failed, card.error), (1, 0, None));
+    }
+
+    /// A choice that cannot be read is shown as unknown with its reason, never
+    /// as off: the copy may well be running.
+    /// Disable: show the off text when `on` is `None`.
+    #[test]
+    fn an_unreadable_choice_is_not_shown_as_off() {
+        let page = |on, error: Option<&str>| {
+            DashboardTemplate {
+                total: 0,
+                unreviewed: 0,
+                kinds: Vec::new(),
+                recent: Vec::new(),
+                replica: None,
+                drive: Some(DriveCopy {
+                    name: "SharePoint",
+                    folder: "f".into(),
+                    on,
+                    placed: 0,
+                    failed: 0,
+                    checked: None,
+                    error: error.map(str::to_string),
+                }),
+                widgets: Vec::new(),
+                error: None,
+            }
+            .render()
+            .expect("render")
+        };
+        let unknown = page(None, Some("metadata unreadable"));
+        assert!(unknown.contains("metadata unreadable"));
+        assert!(!unknown.contains("Ausgeschaltet."));
+        assert!(page(Some(false), None).contains("Ausgeschaltet."));
+    }
+
     /// Turning the copy off stops a pass that is already running: the upload
     /// under way ends, no other starts.
     /// Disable: drop the second `collections_for` in `cold::graph_pass`.
@@ -14666,21 +14785,9 @@ mod tests {
             }
         }
 
-        let Harness { state, app, _dirs } = harness_with(None).await;
-        drop(app);
-        let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("shared"));
         let drive = Arc::new(TurnedOffMeanwhile::default());
-        state.cold_graph = Some(crate::cold::GraphCold {
-            cfg: crate::graph::GraphConfig::for_tests(Tier::SharePoint),
-            store: drive.clone(),
-        });
-        let state = Arc::new(state);
-        assert!(drive.state.set(state.clone()).is_ok());
-        let h = Harness {
-            app: router(state.clone()),
-            state,
-            _dirs,
-        };
+        let h = harness_with_drive(None, drive.clone()).await;
+        assert!(drive.state.set(h.state.clone()).is_ok());
         for bytes in [&b"one"[..], b"two", b"three"] {
             let hash = seed_in(&h, bytes, Collection::Archive, None).await;
             let key = ContentSha256::from_hex(&hash).expect("hex");

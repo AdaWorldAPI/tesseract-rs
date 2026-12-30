@@ -11,6 +11,7 @@ assignments and everything else a restore needs.
 
 - A person turns it on, on the dashboard ("Kopie in SharePoint"). Until then nothing is copied.
 - Existing documents are copied at once, later ones within 15 minutes.
+- Turning it off stops a pass that is running. An upload that has already begun still finishes.
 - It only ever adds. A document deleted in the archive, or changed in SharePoint, does not change
   the other side. Whoever must delete a document for good has to delete both.
 - **Everyone with access to the library can open every copied document.** The archive's own sign-in
@@ -25,7 +26,8 @@ assignments and everything else a restore needs.
 2. API permissions, Microsoft Graph, **application** permission `Sites.Selected`, with admin
    consent. It gives access to nothing until step 3. (`Sites.ReadWrite.All` would also work, but
    reaches every site of the tenant.)
-3. Give the app write access to the one site, as a SharePoint administrator
+3. Give the app write access to the one site. Whoever does this must be a SharePoint administrator
+   **and** a member of that site, or the request is refused
    ([Microsoft's reference](https://learn.microsoft.com/en-us/graph/api/site-post-permissions?view=graph-rest-1.0)):
 
    ```powershell

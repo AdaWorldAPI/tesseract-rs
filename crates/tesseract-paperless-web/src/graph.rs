@@ -92,17 +92,24 @@ pub fn valid_path(s: &str) -> bool {
 /// Characters `SharePoint` and `OneDrive` refuse in a file or folder name.
 const REFUSED_IN_NAMES: &[char] = &['"', '*', ':', '<', '>', '?', '/', '\\', '|'];
 
+/// `SharePoint` keeps this for itself, anywhere in a name.
+const RESERVED_IN_NAMES: &str = "_vti_";
+
+/// The longest path under the drive root, in characters.
+const MAX_KEY: usize = 400;
+
 /// A path under the drive root whose segments may be names people read (spaces,
 /// umlauts, `#`); [`GraphStore::item_url`] escapes them. Refused: what the drive
 /// refuses in a name, control characters, a segment that starts or ends with a
 /// space or ends with a dot, and `.` and `..`.
 pub fn valid_key(s: &str) -> bool {
     !s.is_empty()
-        && s.chars().count() <= 400
+        && s.chars().count() <= MAX_KEY
         && s.split('/').all(|seg| {
             !seg.is_empty()
                 && seg.trim() == seg
                 && !seg.ends_with('.')
+                && !seg.to_ascii_lowercase().contains(RESERVED_IN_NAMES)
                 && !seg
                     .chars()
                     .any(|c| c.is_control() || REFUSED_IN_NAMES.contains(&c))
@@ -123,15 +130,15 @@ fn escape_key(key: &str) -> String {
     out
 }
 
-/// The longest document name kept in a file name, in characters: whole paths
-/// must stay under the drive's 400.
+/// The longest document name kept in a file name, in characters.
 const MAX_STEM: usize = 100;
 
 /// A file name people recognise and that no other document has: the uploaded
 /// name, then the start of the original's hash, then the extension
-/// (`Rechnung März 3f2a9c1d04be.pdf`). Characters the drive refuses become `_`.
+/// (`Rechnung März 3f2a9c1d04be.pdf`), in at most `room` characters as long as
+/// the hash and the extension fit. Characters the drive refuses become `_`.
 #[must_use]
-pub fn readable_name(filename: Option<&str>, hash: &str) -> String {
+pub fn readable_name(filename: Option<&str>, hash: &str, room: usize) -> String {
     let given = filename.unwrap_or_default();
     // Only the last part of a name that came with a path.
     let given = given.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -145,7 +152,8 @@ pub fn readable_name(filename: Option<&str>, hash: &str) -> String {
         }
         _ => (given, String::new()),
     };
-    let stem: String = stem
+    let short = hash.get(..12).unwrap_or(hash);
+    let mut stem: String = stem
         .chars()
         .map(|c| {
             if c.is_control() || REFUSED_IN_NAMES.contains(&c) {
@@ -154,11 +162,15 @@ pub fn readable_name(filename: Option<&str>, hash: &str) -> String {
                 c
             }
         })
-        .take(MAX_STEM)
+        .take(MAX_STEM.min(room.saturating_sub(1 + short.len() + ext.len())))
         .collect();
+    // `_vti_` becomes `-vti-`; replacing ASCII by ASCII keeps every position.
+    while let Some(at) = stem.to_ascii_lowercase().find(RESERVED_IN_NAMES) {
+        stem.replace_range(at..=at, "-");
+        stem.replace_range(at + 4..at + 5, "-");
+    }
     // A leading `~$` is the drive's mark for a temporary file.
     let stem = stem.trim().trim_start_matches(['~', '$']).trim_start();
-    let short = hash.get(..12).unwrap_or(hash);
     if stem.is_empty() {
         format!("{short}{ext}")
     } else {
@@ -284,12 +296,10 @@ impl GraphConfig {
     ) -> String {
         let day = crate::retention::day_of(ingested_ms);
         let month = day.get(..7).unwrap_or("0000-00");
-        format!(
-            "{}/{}/{month}/{}",
-            self.folder,
-            collection.as_str(),
-            readable_name(filename, hash)
-        )
+        let dir = format!("{}/{}/{month}/", self.folder, collection.as_str());
+        // The name gets what the folder leaves of the path.
+        let room = MAX_KEY.saturating_sub(dir.chars().count());
+        format!("{dir}{}", readable_name(filename, hash, room))
     }
 }
 
@@ -842,18 +852,22 @@ mod tests {
             (Some("a:b*c?.pdf"), "a_b_c_ 3f2a9c1d04be.pdf"),
             (Some("C:\\scans\\x.png"), "x 3f2a9c1d04be.png"),
             (Some("~$offen.docx"), "offen 3f2a9c1d04be.docx"),
+            (
+                Some("scan_vti_backup:VTI:.pdf"),
+                "scan-vti-backup-VTI- 3f2a9c1d04be.pdf",
+            ),
             (Some("Vertrag Nr. 5"), "Vertrag Nr. 5 3f2a9c1d04be"),
             (Some(".."), ".. 3f2a9c1d04be"),
             (Some(""), "3f2a9c1d04be"),
             (None, "3f2a9c1d04be"),
         ] {
-            let got = readable_name(given, h);
+            let got = readable_name(given, h, 400);
             assert_eq!(got, want, "{given:?}");
             assert!(valid_key(&got), "{got:?}");
         }
         assert_ne!(
-            readable_name(Some("scan.pdf"), "aaaaaaaaaaaa1"),
-            readable_name(Some("scan.pdf"), "bbbbbbbbbbbb1")
+            readable_name(Some("scan.pdf"), "aaaaaaaaaaaa1", 400),
+            readable_name(Some("scan.pdf"), "bbbbbbbbbbbb1", 400)
         );
         let long = "ü".repeat(500);
         let path = GraphConfig::for_tests(Tier::SharePoint).original_path(
@@ -864,6 +878,19 @@ mod tests {
         );
         assert!(path.starts_with("paperless/originals/archive/2026-12/ü"));
         assert!(valid_key(&path));
+
+        // The longest folder the hash-only paths allowed still leaves room for
+        // the hash and the extension; the name gives way.
+        let mut cfg = GraphConfig::for_tests(Tier::SharePoint);
+        cfg.folder = "f".repeat(335);
+        let path = cfg.original_path(
+            Collection::Contract,
+            1_798_657_611_000,
+            Some(&format!("{long}.numbers1")),
+            &"a".repeat(64),
+        );
+        assert!(valid_key(&path), "{} characters", path.chars().count());
+        assert!(path.ends_with("ü aaaaaaaaaaaa.numbers1"), "{path}");
     }
 
     /// A readable name is escaped in the address, so `#`, `%` or a space never
@@ -890,6 +917,7 @@ mod tests {
         let fake = Arc::new(FakeGraph::default());
         let s = store(&fake);
         for bad in [
+            "a_vti_b",
             "../secret",
             "a /b",
             "a/../b",

@@ -72,17 +72,19 @@
   {% if let Some(d) = drive %}
   <div class="card">
     <h2>{{ self.t("Copy to") }} {{ d.name }}</h2>
-    {% if d.on %}
+    {% if d.on == Some(true) %}
     <p>{{ self.t("On.") }} {{ d.placed }} {{ self.t("documents are on the drive, in the folder") }} <code>{{ d.folder }}</code>.</p>
     {% if d.failed > 0 %}<p class="error" role="alert">{{ d.failed }} {{ self.t("could not be copied; the archive tries again every 15 minutes.") }}{% if let Some(e) = d.error %} ({{ e }}){% endif %}</p>
     {% else if let Some(e) = d.error %}<p class="error" role="alert">{{ e }}</p>{% endif %}
     {% if let Some(at) = d.checked %}<p class="note">{{ self.t("Last checked:") }} {{ at }}</p>{% endif %}
+    {% else if d.on.is_none() %}
+    <p class="error" role="alert">{{ self.t("It could not be read whether the copy is on.") }}{% if let Some(e) = d.error %} ({{ e }}){% endif %}</p>
     {% else %}
     <p>{{ self.t("Off. When it is on, every original is copied to the folder") }} <code>{{ d.folder }}</code>. {{ self.t("Everyone with access to that folder can then open the documents.") }}</p>
     {% endif %}
     <p class="note">{{ self.t("Deleting a document here, or turning this off, leaves its copy on the drive.") }}</p>
     <form method="post" action="/dashboard/drive-copy">
-      <button type="submit" class="act" name="to" value="{% if d.on %}off{% else %}on{% endif %}">{% if d.on %}{{ self.t("Turn off") }}{% else %}{{ self.t("Turn on") }}{% endif %}</button>
+      <button type="submit" class="act" name="to" value="{% if d.on == Some(false) %}on{% else %}off{% endif %}">{% if d.on != Some(false) %}{{ self.t("Turn off") }}{% else %}{{ self.t("Turn on") }}{% endif %}</button>
     </form>
   </div>
   {% endif %}

@@ -258,6 +258,9 @@ pub fn de(en: &str) -> Option<&'static str> {
         "Deleting a document here, or turning this off, leaves its copy on the drive." => {
             "Beim Löschen eines Dokuments oder beim Ausschalten bleibt die Kopie dort erhalten."
         }
+        "It could not be read whether the copy is on." => {
+            "Ob die Kopie eingeschaltet ist, ließ sich nicht lesen."
+        }
         "Turn on" => "Einschalten",
         "Turn off" => "Ausschalten",
         // document

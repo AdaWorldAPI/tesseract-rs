@@ -59,46 +59,67 @@ pub struct GraphCold {
 pub struct GraphPassReport {
     pub copied: usize,
     pub failed: usize,
-    /// Documents of the chosen collections that have a copy on the drive now.
-    pub placed: usize,
 }
 
-/// What the last [`graph_pass`] ended with, for the dashboard.
+/// The archive collection's part of a pass. Kept apart, because whoever sees
+/// every document of the archive may not see that contracts are copied too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivePart {
+    /// Documents of the archive that have a copy on the drive now.
+    pub placed: usize,
+    pub failed: usize,
+    /// The class of the last failure, if there was one.
+    pub error: Option<String>,
+}
+
+/// What the passes ended with, for the dashboard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColdStatus {
-    /// When it ended, milliseconds since the Unix epoch.
+    /// When the last complete pass ended, milliseconds since the Unix epoch.
     pub checked_at_unix_ms: Option<i64>,
-    pub report: GraphPassReport,
-    /// The class of the last failure in that pass, if there was one.
-    pub error: Option<String>,
+    /// What that pass found.
+    pub archive: ArchivePart,
+    /// Why the pass after it could not be completed, if there was one.
+    pub incomplete: Option<String>,
 }
 
 /// Run [`graph_pass`] and keep its outcome for the dashboard.
 pub async fn graph_pass_now(state: &AppState) {
     // One pass at a time: the timer and the switch may both start one.
     let _one = state.cold_pass.lock().await;
-    let mut last_error = None;
-    let (report, error) = match graph_pass(state, &mut last_error).await {
-        Ok(r) => (r, last_error),
-        Err(e) => (GraphPassReport::default(), Some(e)),
-    };
-    if report.copied + report.failed > 0 {
-        eprintln!(
+    let mut archive = ArchivePart::default();
+    let done = graph_pass(state, &mut archive).await;
+    match &done {
+        Ok(r) if r.copied + r.failed > 0 => eprintln!(
             "cold: {} copied to the Graph drive, {} failed",
-            report.copied, report.failed
-        );
+            r.copied, r.failed
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("cold: Graph pass failed: {e}"),
     }
-    if let Some(e) = &error {
-        eprintln!("cold: last failure of this Graph pass: {e}");
+    record(
+        &mut state
+            .cold_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        done.map(|_| archive),
+        crate::ingest::now_unix_ms(),
+    );
+}
+
+/// Keep what a pass found. A pass that could not be completed counted only part
+/// of the documents, so the numbers of the last complete one stay.
+fn record(status: &mut ColdStatus, pass: Result<ArchivePart, String>, now_ms: i64) {
+    match pass {
+        Ok(archive) => {
+            *status = ColdStatus {
+                checked_at_unix_ms: Some(now_ms),
+                archive,
+                incomplete: None,
+            }
+        }
+        Err(e) => status.incomplete = Some(e),
     }
-    *state
-        .cold_status
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = ColdStatus {
-        checked_at_unix_ms: Some(crate::ingest::now_unix_ms()),
-        report,
-        error,
-    };
 }
 
 /// The cold stores `collection` may use: what the customer policy names for it.
@@ -134,14 +155,14 @@ pub async fn collections_for(state: &AppState, tier: Tier) -> Result<Vec<Collect
 }
 
 /// Copy the originals of the collections whose chosen cold store is the Graph
-/// drive ([`collections_for`]) that have no placement there yet. A failure is counted, kept in `last_error`
-/// and retried by the next pass.
+/// drive ([`collections_for`]) that have no placement there yet. A failure is counted and retried by the
+/// next pass; what concerns the archive collection is kept in `archive` too.
 ///
 /// # Errors
 /// A metadata read failure before any copy.
 pub async fn graph_pass(
     state: &AppState,
-    last_error: &mut Option<String>,
+    archive: &mut ArchivePart,
 ) -> Result<GraphPassReport, String> {
     let mut report = GraphPassReport::default();
     let Some(g) = &state.cold_graph else {
@@ -170,7 +191,9 @@ pub async fn graph_pass(
             .iter()
             .any(|p| p.tier == g.cfg.tier.as_str());
         if placed {
-            report.placed += 1;
+            if c == Collection::Archive {
+                archive.placed += 1;
+            }
             continue;
         }
         // Asked again before every upload: a first pass can run for hours, and
@@ -181,13 +204,18 @@ pub async fn graph_pass(
         match copy_to_graph(state, g, c, &hash).await {
             Ok(true) => {
                 report.copied += 1;
-                report.placed += 1;
+                if c == Collection::Archive {
+                    archive.placed += 1;
+                }
             }
             Ok(false) => {}
             Err(e) => {
                 report.failed += 1;
                 eprintln!("cold: {hash} not copied to {}: {e}", g.cfg.tier.as_str());
-                *last_error = Some(e);
+                if c == Collection::Archive {
+                    archive.failed += 1;
+                    archive.error = Some(e);
+                }
             }
         }
     }
@@ -198,7 +226,9 @@ pub async fn graph_pass(
 /// lock is held for the local checks only, never across the upload, so a slow
 /// drive never holds up an upload or delete; the document is checked again
 /// after the upload, and a document deleted meanwhile gets no placement (its
-/// copy stays on the drive). `Ok(false)` when there was nothing to copy.
+/// copy stays on the drive). `Ok(false)` when there was nothing to copy, or
+/// the copy was turned off while the original was read. An upload that has
+/// begun when the copy is turned off still finishes.
 async fn copy_to_graph(
     state: &AppState,
     g: &GraphCold,
@@ -223,6 +253,14 @@ async fn copy_to_graph(
         hash,
     );
     let mime = row.mime;
+    // Waiting for the lock and reading the original from another store can take
+    // a while: ask once more, directly before the upload.
+    if !collections_for(state, g.cfg.tier)
+        .await?
+        .contains(&collection)
+    {
+        return Ok(false);
+    }
     let store = g.store.clone();
     let put_path = path.clone();
     tokio::task::spawn_blocking(move || store.put(&put_path, &bytes, &mime))
@@ -451,4 +489,28 @@ pub async fn free_local(state: &AppState, key: &ContentSha256) -> Result<FreeOut
         .map_err(|e| format!("delete task: {e}"))?
         .map_err(|e| format!("local original not removed: {e}"))?;
     Ok(FreeOutcome::Freed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pass that broke off keeps the last complete count and its time; the
+    /// next complete one replaces both and clears the failure.
+    /// Disable: write an empty `ArchivePart` in the `Err` arm of `record`.
+    #[test]
+    fn a_pass_that_broke_off_keeps_the_last_count() {
+        let mut s = ColdStatus::default();
+        let part = |placed| ArchivePart {
+            placed,
+            ..ArchivePart::default()
+        };
+        record(&mut s, Ok(part(7)), 1);
+        record(&mut s, Err("no metadata".into()), 2);
+        assert_eq!((s.archive.placed, s.checked_at_unix_ms), (7, Some(1)));
+        assert_eq!(s.incomplete.as_deref(), Some("no metadata"));
+        record(&mut s, Ok(part(8)), 3);
+        assert_eq!((s.archive.placed, s.checked_at_unix_ms), (8, Some(3)));
+        assert_eq!(s.incomplete, None);
+    }
 }
