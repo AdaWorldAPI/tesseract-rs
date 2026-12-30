@@ -5456,8 +5456,8 @@ they are under copyleft licences and this repository is not.
 
 The class proposer's first use: on the pages set in columns the groups for pictures and for
 adding text to columns stood out. Looking at the 18 tests there that only the original passes
-gave four faults, all our own; none needed one of its rules. Tests passed on those pages: 60 %
-to 67 % (the original 70 %).
+gave four faults, and the pictures two more, all our own; none needed one of its rules. Tests passed on those pages: 60 %
+to 67 % (the original 70 %), small print 72 to 74 %; no other kind of page lost anything real.
 
 - **Numbers beside text are no values.** The line numbers of a manuscript or the numbers of a
   reference list proved two text columns a table. Two columns of running text that take nine
