@@ -1,0 +1,138 @@
+# Codegraph intake: the layout code of the original Tesseract, at the release whose
+# output the benchmark compares ours with. Read by `codegraph/regenerate.sh` and by
+# `crates/codegraph-propose`; nothing else names a source file.
+#
+# Ore is what we have and can show; slag is the rest, with the reason
+# (`crates/codegraph-propose/src/lib.rs`, `ledger`).
+
+[cpp]
+crate = "tesseract"
+# A checkout of tesseract-ocr/tesseract at this commit (release 5.3.4).
+source_env = "TESSERACT_SRC"
+commit = "8ee020e"
+# Relative to `<checkout>/src`. A `.cpp` unit defines only what it holds itself, so a
+# header's inline functions are harvested by naming the header. `linefind.h` is left
+# out: it does not compile alone, and defines nothing.
+units = [
+  "ccmain/pagesegmain.cpp",
+  "ccmain/equationdetect.cpp",
+  "ccstruct/blobbox.cpp",
+  "ccstruct/blobbox.h",
+  "textord/alignedblob.cpp",
+  "textord/baselinedetect.cpp",
+  "textord/bbgrid.cpp",
+  "textord/blkocc.cpp",
+  "textord/blobgrid.cpp",
+  "textord/ccnontextdetect.cpp",
+  "textord/cjkpitch.cpp",
+  "textord/colfind.cpp",
+  "textord/colpartition.cpp",
+  "textord/colpartitiongrid.cpp",
+  "textord/colpartitionset.cpp",
+  "textord/devanagari_processing.cpp",
+  "textord/drawtord.cpp",
+  "textord/edgblob.cpp",
+  "textord/edgloop.cpp",
+  "textord/equationdetectbase.cpp",
+  "textord/fpchop.cpp",
+  "textord/gap_map.cpp",
+  "textord/imagefind.cpp",
+  "textord/linefind.cpp",
+  "textord/makerow.cpp",
+  "textord/oldbasel.cpp",
+  "textord/pithsync.cpp",
+  "textord/pitsync1.cpp",
+  "textord/scanedg.cpp",
+  "textord/sortflts.cpp",
+  "textord/strokewidth.cpp",
+  "textord/tabfind.cpp",
+  "textord/tablefind.cpp",
+  "textord/tablerecog.cpp",
+  "textord/tabvector.cpp",
+  "textord/textlineprojection.cpp",
+  "textord/textord.cpp",
+  "textord/topitch.cpp",
+  "textord/tordmain.cpp",
+  "textord/tospace.cpp",
+  "textord/tovars.cpp",
+  "textord/underlin.cpp",
+  "textord/wordseg.cpp",
+  "textord/workingpartset.cpp",
+  "textord/alignedblob.h",
+  "textord/baselinedetect.h",
+  "textord/bbgrid.h",
+  "textord/blkocc.h",
+  "textord/blobgrid.h",
+  "textord/ccnontextdetect.h",
+  "textord/cjkpitch.h",
+  "textord/colfind.h",
+  "textord/colpartition.h",
+  "textord/colpartitiongrid.h",
+  "textord/colpartitionset.h",
+  "textord/devanagari_processing.h",
+  "textord/drawtord.h",
+  "textord/edgblob.h",
+  "textord/edgloop.h",
+  "textord/equationdetectbase.h",
+  "textord/fpchop.h",
+  "textord/gap_map.h",
+  "textord/imagefind.h",
+  "textord/makerow.h",
+  "textord/oldbasel.h",
+  "textord/pithsync.h",
+  "textord/pitsync1.h",
+  "textord/scanedg.h",
+  "textord/sortflts.h",
+  "textord/strokewidth.h",
+  "textord/tabfind.h",
+  "textord/tablefind.h",
+  "textord/tablerecog.h",
+  "textord/tabvector.h",
+  "textord/textlineprojection.h",
+  "textord/textord.h",
+  "textord/topitch.h",
+  "textord/tordmain.h",
+  "textord/tovars.h",
+  "textord/underlin.h",
+  "textord/wordseg.h",
+  "textord/workingpartset.h",
+]
+# `{src}` is `<checkout>/src`, `{build}` the build directory of that release.
+args = [
+  "-xc++",
+  "-std=c++17",
+  "-I{src}/../include",
+  "-I{build}/include",
+  "-I{src}/arch",
+  "-I{src}/ccmain",
+  "-I{src}/ccstruct",
+  "-I{src}/ccutil",
+  "-I{src}/classify",
+  "-I{src}/cutil",
+  "-I{src}/dict",
+  "-I{src}/lstm",
+  "-I{src}/opencl",
+  "-I{src}/textord",
+  "-I{src}/viewer",
+  "-I{src}/wordrec",
+  "-I/usr/include/leptonica",
+  "-DGRAPHICS_DISABLED",
+  # As the release build: without it every `assert` is a call.
+  "-DNDEBUG",
+  "-I/usr/lib/llvm-18/lib/clang/18/include",
+]
+
+[scope]
+# The page layout, then the lines and words in its blocks.
+roots = [
+  "tesseract::Tesseract.AutoPageSeg(PageSegMode,BLOCK_LIST *,TO_BLOCK_LIST *,BLOBNBOX_LIST *,Tesseract *,OSResults *)",
+  "tesseract::Textord.TextordPage(PageSegMode,const FCOORD &,int,int,Image,Image,Image,bool,BLOBNBOX_LIST *,BLOCK_LIST *,TO_BLOCK_LIST *)",
+]
+files = ["textord/", "ccmain/", "ccstruct/"]
+ending = ".cpp"
+
+[proposer]
+min_support = 3
+# Debugging output and its switches.
+no_witness = ["Print", "WithinTestRegion", "Display", "DisplayBlobs"]
+k = 1

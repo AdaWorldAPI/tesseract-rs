@@ -1,0 +1,15 @@
+[package]
+name = "codegraph-propose"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Class proposer and ore/slag ledger over the Codegraph store of Tesseract's layout code, judged by an execution trace over benchmark pages."
+
+# A lab crate: nothing that reads a page depends on it.
+[dependencies]
+# Zero-dep: counts -> integer NARS truth.
+lance-graph-arm-discovery = { path = "../../../lance-graph/crates/lance-graph-arm-discovery" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"

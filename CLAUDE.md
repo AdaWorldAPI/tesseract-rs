@@ -5433,3 +5433,21 @@ Tesseract 5.3.4 with the same model file, say how much of both is left.
   back after what stands above it.
 - **Judge every layout change on the tables too.** The columns fix alone cost 17 of 60 table
   tests; it looked like a pure gain on the other pages.
+
+## ★ The original's layout code as a graph, judged by the benchmark (2026-12-29)
+
+`codegraph/` (read its README) and `crates/codegraph-propose`: a class proposer with an ore and
+slag ledger, after zammad-rs, odoo-rs and stockfish-rs. The method is theirs, the code is not:
+they are under copyleft licences and this repository is not.
+
+- **Harvest:** ruff's C++ arm names all but 195 of 18,283 facts in `textord/` and the page
+  segmentation. The store is `COMPLETE` when only sources that compile alone are listed.
+- **Oracle:** the original built with coverage counters, run on 200 benchmark pages (4 minutes).
+  Its texts are byte-identical to the plain build's.
+- **Use:** before looking into why we lose a kind of page, see which groups run there
+  (`lost.within_kind`). It is a correlation, never a reason to port a rule: we do without most of
+  them on purpose, or tables fall apart.
+- **What it says about us:** 29 functions of the line finder have a counterpart here, and none is
+  ore: they were compared with the original by hand once, and no committed test does it again.
+- **After a change that moves a `file.cpp:line` comment** to another file run
+  `codegraph/regenerate.sh proposals`; a test says when.
