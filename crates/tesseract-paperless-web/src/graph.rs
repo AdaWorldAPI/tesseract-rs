@@ -18,15 +18,16 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tesseract_paperless::archive_meta::Tier;
+use tesseract_paperless::archive_meta::{Collection, Tier};
 
 use crate::s3::{ObjectError, ObjectStore};
 
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 const LOGIN: &str = "https://login.microsoftonline.com";
 
-/// The largest file sent with one request (Graph's simple upload limit).
-pub const MAX_SIMPLE_UPLOAD: usize = 250 * 1024 * 1024;
+/// The largest file sent with one request: Graph's simple upload limit of
+/// "250 MB", read as the smaller of its two meanings.
+pub const MAX_SIMPLE_UPLOAD: usize = 250_000_000;
 
 /// The required variables. All set turns the Graph tier on; none set leaves it
 /// off; anything in between is an error.
@@ -86,6 +87,83 @@ pub fn valid_path(s: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
+}
+
+/// Characters `SharePoint` and `OneDrive` refuse in a file or folder name.
+const REFUSED_IN_NAMES: &[char] = &['"', '*', ':', '<', '>', '?', '/', '\\', '|'];
+
+/// A path under the drive root whose segments may be names people read (spaces,
+/// umlauts, `#`); [`GraphStore::item_url`] escapes them. Refused: what the drive
+/// refuses in a name, control characters, a segment that starts or ends with a
+/// space or ends with a dot, and `.` and `..`.
+pub fn valid_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 400
+        && s.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg.trim() == seg
+                && !seg.ends_with('.')
+                && !seg
+                    .chars()
+                    .any(|c| c.is_control() || REFUSED_IN_NAMES.contains(&c))
+        })
+}
+
+/// `key` with everything but letters, digits, `-_.~` and `/` percent-encoded.
+fn escape_key(key: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(key.len());
+    for b in key.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The longest document name kept in a file name, in characters: whole paths
+/// must stay under the drive's 400.
+const MAX_STEM: usize = 100;
+
+/// A file name people recognise and that no other document has: the uploaded
+/// name, then the start of the original's hash, then the extension
+/// (`Rechnung März 3f2a9c1d04be.pdf`). Characters the drive refuses become `_`.
+#[must_use]
+pub fn readable_name(filename: Option<&str>, hash: &str) -> String {
+    let given = filename.unwrap_or_default();
+    // Only the last part of a name that came with a path.
+    let given = given.rsplit(['/', '\\']).next().unwrap_or_default();
+    let (stem, ext) = match given.rsplit_once('.') {
+        Some((s, e))
+            if !s.is_empty()
+                && (1..=8).contains(&e.len())
+                && e.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (s, format!(".{}", e.to_ascii_lowercase()))
+        }
+        _ => (given, String::new()),
+    };
+    let stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_control() || REFUSED_IN_NAMES.contains(&c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(MAX_STEM)
+        .collect();
+    // A leading `~$` is the drive's mark for a temporary file.
+    let stem = stem.trim().trim_start_matches(['~', '$']).trim_start();
+    let short = hash.get(..12).unwrap_or(hash);
+    if stem.is_empty() {
+        format!("{short}{ext}")
+    } else {
+        format!("{stem} {short}{ext}")
+    }
 }
 
 fn clean(v: String) -> Option<String> {
@@ -191,10 +269,27 @@ impl GraphConfig {
         Self::from_vars(|k| std::env::var(k).ok())
     }
 
-    /// Where the original of `hash` goes: the path under the drive root.
+    /// Where an original goes: the path under the drive root,
+    /// `<folder>/<collection>/<year-month of upload>/<readable name>`. The month
+    /// keeps a folder small enough for the library's views. The customer is not
+    /// in the path: a document filed elsewhere later would stay in the wrong
+    /// customer's folder.
     #[must_use]
-    pub fn original_path(&self, hash: &str) -> String {
-        format!("{}/{hash}", self.folder)
+    pub fn original_path(
+        &self,
+        collection: Collection,
+        ingested_ms: i64,
+        filename: Option<&str>,
+        hash: &str,
+    ) -> String {
+        let day = crate::retention::day_of(ingested_ms);
+        let month = day.get(..7).unwrap_or("0000-00");
+        format!(
+            "{}/{}/{month}/{}",
+            self.folder,
+            collection.as_str(),
+            readable_name(filename, hash)
+        )
     }
 }
 
@@ -380,10 +475,14 @@ impl GraphStore {
     }
 
     fn item_url(&self, key: &str) -> Result<String, ObjectError> {
-        if !valid_path(key) {
+        if !valid_key(key) {
             return Err(ObjectError::new("bad_key"));
         }
-        Ok(format!("{GRAPH}/drives/{}/root:/{key}", self.cfg.drive_id))
+        Ok(format!(
+            "{GRAPH}/drives/{}/root:/{}",
+            self.cfg.drive_id,
+            escape_key(key)
+        ))
     }
 }
 
@@ -731,14 +830,74 @@ mod tests {
             .any(|r| r.url.starts_with("http://")));
     }
 
-    /// A key that would need escaping or climb out of the drive root is
-    /// refused before any request.
-    /// Disable: drop the `valid_path` check in `item_url`.
+    /// A document keeps its name on the drive, with the start of its hash so two
+    /// documents of one name never meet; what the drive refuses becomes `_`, and
+    /// the result is always a valid key.
+    /// Disable: drop the hash, the `_` replacement, or the `~$` rule.
+    #[test]
+    fn a_copy_keeps_its_name_and_never_meets_another() {
+        let h = "3f2a9c1d04be77";
+        for (given, want) in [
+            (Some("Rechnung März.PDF"), "Rechnung März 3f2a9c1d04be.pdf"),
+            (Some("a:b*c?.pdf"), "a_b_c_ 3f2a9c1d04be.pdf"),
+            (Some("C:\\scans\\x.png"), "x 3f2a9c1d04be.png"),
+            (Some("~$offen.docx"), "offen 3f2a9c1d04be.docx"),
+            (Some("Vertrag Nr. 5"), "Vertrag Nr. 5 3f2a9c1d04be"),
+            (Some(".."), ".. 3f2a9c1d04be"),
+            (Some(""), "3f2a9c1d04be"),
+            (None, "3f2a9c1d04be"),
+        ] {
+            let got = readable_name(given, h);
+            assert_eq!(got, want, "{given:?}");
+            assert!(valid_key(&got), "{got:?}");
+        }
+        assert_ne!(
+            readable_name(Some("scan.pdf"), "aaaaaaaaaaaa1"),
+            readable_name(Some("scan.pdf"), "bbbbbbbbbbbb1")
+        );
+        let long = "ü".repeat(500);
+        let path = GraphConfig::for_tests(Tier::SharePoint).original_path(
+            Collection::Archive,
+            1_798_657_611_000,
+            Some(&long),
+            h,
+        );
+        assert!(path.starts_with("paperless/originals/archive/2026-12/ü"));
+        assert!(valid_key(&path));
+    }
+
+    /// A readable name is escaped in the address, so `#`, `%` or a space never
+    /// changes which file is meant.
+    /// Disable: put the key into the address as it is.
+    #[test]
+    fn a_readable_name_is_escaped_in_the_address() {
+        let fake = Arc::new(FakeGraph::default());
+        let at =
+            "https://graph.microsoft.com/v1.0/drives/b!drive/root:/p/M%C3%A4rz%20%231%20100%25.pdf";
+        fake.answer("PUT", at, 201, None, b"{}");
+        store(&fake)
+            .put("p/März #1 100%.pdf", b"x", "application/pdf")
+            .expect("put");
+        let seen = fake.seen.lock().expect("lock");
+        assert_eq!(seen.last().expect("sent").url, format!("{at}:/content"));
+    }
+
+    /// A key that would climb out of the drive root, or that the drive refuses
+    /// as a name, is refused before any request.
+    /// Disable: drop the `valid_key` check in `item_url`.
     #[test]
     fn a_key_outside_the_plain_path_shape_is_refused_unsent() {
         let fake = Arc::new(FakeGraph::default());
         let s = store(&fake);
-        for bad in ["../secret", "a b", "a/../b", "a?x=1", ""] {
+        for bad in [
+            "../secret",
+            "a /b",
+            "a/../b",
+            "a?x=1",
+            "a:/content",
+            "a//b",
+            "",
+        ] {
             assert!(s.get(bad).is_err(), "{bad:?}");
         }
         assert!(fake.seen.lock().expect("lock").is_empty());

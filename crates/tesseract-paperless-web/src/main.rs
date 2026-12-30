@@ -306,14 +306,7 @@ async fn main() {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
             loop {
                 every.tick().await;
-                match cold::graph_pass(&st).await {
-                    Ok(r) if r.copied + r.failed > 0 => eprintln!(
-                        "cold: {} copied to the Graph drive, {} failed",
-                        r.copied, r.failed
-                    ),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("cold: Graph pass failed: {e}"),
-                }
+                cold::graph_pass_now(&st).await;
             }
         });
     }

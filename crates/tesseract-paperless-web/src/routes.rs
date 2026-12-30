@@ -173,6 +173,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/dashboard", get(dashboard))
+        .route("/dashboard/drive-copy", post(drive_copy_switch))
         .route("/inbox", get(inbox))
         .route("/healthz", get(healthz))
         .route("/lang", get(crate::i18n::switch))
@@ -5863,9 +5864,115 @@ struct DashboardTemplate {
     recent: Vec<RecentItem>,
     /// The S3 copy's state, `None` when no copy is configured.
     replica: Option<String>,
+    /// The copy on a `SharePoint` or `OneDrive` drive, `None` when none is
+    /// configured or the caller may not switch it.
+    drive: Option<DriveCopy>,
     /// The caller's saved views marked for the dashboard.
     widgets: Vec<ViewWidget>,
     error: Option<String>,
+}
+
+/// The drive copy of the archive collection as the dashboard shows it.
+struct DriveCopy {
+    /// `SharePoint` or `OneDrive`.
+    name: &'static str,
+    folder: String,
+    on: bool,
+    placed: usize,
+    failed: usize,
+    checked: Option<String>,
+    error: Option<String>,
+}
+
+/// The state of the drive copy, or `None` without a drive the archive
+/// collection may use.
+async fn drive_copy(state: &AppState) -> Option<DriveCopy> {
+    use tesseract_paperless::archive_meta::{Collection, Tier};
+    let g = state.cold_graph.as_ref()?;
+    if !crate::cold::allowed(state, Collection::Archive).contains(&g.cfg.tier) {
+        return None;
+    }
+    let status = state
+        .cold_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let (on, unread) = match crate::cold::collections_for(state, g.cfg.tier).await {
+        Ok(c) => (c.contains(&Collection::Archive), None),
+        Err(e) => (false, Some(e)),
+    };
+    Some(DriveCopy {
+        name: if g.cfg.tier == Tier::OneDrive {
+            "OneDrive"
+        } else {
+            "SharePoint"
+        },
+        folder: g.cfg.folder.clone(),
+        on,
+        placed: status.report.placed,
+        failed: status.report.failed,
+        checked: status.checked_at_unix_ms.map(format_unix_ms),
+        error: unread.or(status.error),
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct DriveCopyForm {
+    /// `on` or `off`.
+    to: String,
+}
+
+/// `POST /dashboard/drive-copy`: start or stop copying the archive's originals
+/// to the configured drive. Only for a caller who sees every document, since
+/// all of them go there. Turning it off removes nothing from the drive.
+async fn drive_copy_switch(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Form(form): Form<DriveCopyForm>,
+) -> Response {
+    use tesseract_paperless::archive_meta::Collection;
+    if scope_of(&state, caller.as_ref()) != Scope::All {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "only someone who sees every document may copy them all to a drive",
+        );
+    }
+    let tier = match &state.cold_graph {
+        Some(g) if crate::cold::allowed(&state, Collection::Archive).contains(&g.cfg.tier) => {
+            g.cfg.tier
+        }
+        _ => return fail(StatusCode::NOT_FOUND, "no drive is set up for the archive"),
+    };
+    let choice = match form.to.as_str() {
+        "on" => Some(tier),
+        "off" => None,
+        _ => return fail(StatusCode::UNPROCESSABLE_ENTITY, "on or off"),
+    };
+    let by = caller
+        .as_ref()
+        .map_or("(no sign-in)", |Extension(c)| c.subject.as_str());
+    if let Err(e) = state
+        .store
+        .meta()
+        .set_cold_choice(
+            Collection::Archive,
+            choice,
+            by,
+            crate::ingest::now_unix_ms(),
+        )
+        .await
+    {
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the choice was not saved: {e}"),
+        );
+    }
+    state.replicate_metadata();
+    if choice.is_some() {
+        let st = state.clone();
+        tokio::spawn(async move { crate::cold::graph_pass_now(&st).await });
+    }
+    Redirect::to("/dashboard").into_response()
 }
 
 /// One line about the S3 copy for the dashboard, or `None` without a copy.
@@ -5909,6 +6016,11 @@ async fn dashboard(
     // who sees every customer is shown it.
     let replica = if scope == Scope::All {
         replica_summary(&state)
+    } else {
+        None
+    };
+    let drive = if scope == Scope::All {
+        drive_copy(&state).await
     } else {
         None
     };
@@ -5958,7 +6070,8 @@ async fn dashboard(
                     ingested_at: format_unix_ms(r.ingested_at_unix_ms),
                 })
                 .collect(),
-            replica: replica.clone(),
+            replica,
+            drive,
             widgets,
             error: None,
         }),
@@ -5968,6 +6081,7 @@ async fn dashboard(
             kinds: Vec::new(),
             recent: Vec::new(),
             replica,
+            drive,
             widgets: Vec::new(),
             error: Some(format!("archive read failed: {e}")),
         }),
@@ -7423,7 +7537,9 @@ mod tests {
         let meta = h.state.store.meta();
         use tesseract_paperless::archive_meta::Tier;
 
-        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        let r = crate::cold::graph_pass(&h.state, &mut None)
+            .await
+            .expect("pass");
         assert_eq!((r.copied, r.failed), (0, 0), "nothing before a choice");
         // Docs choose OneDrive, which this drive is not; contracts choose it.
         meta.set_cold_choice(Collection::Docs, Some(Tier::OneDrive), "op", 1)
@@ -7434,7 +7550,9 @@ mod tests {
             .expect("choose");
 
         drive.down.store(true, Ordering::SeqCst);
-        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        let r = crate::cold::graph_pass(&h.state, &mut None)
+            .await
+            .expect("pass");
         assert_eq!((r.copied, r.failed), (0, 1));
         assert!(
             meta.placements_of(&contract)
@@ -7445,12 +7563,32 @@ mod tests {
         );
 
         drive.down.store(false, Ordering::SeqCst);
-        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        let r = crate::cold::graph_pass(&h.state, &mut None)
+            .await
+            .expect("pass");
         assert_eq!((r.copied, r.failed), (1, 0));
         let placed = meta.placements_of(&contract).await.expect("read");
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].tier, "sharepoint");
-        assert_eq!(placed[0].locator, format!("paperless/originals/{contract}"));
+        let row = h
+            .state
+            .store
+            .get(&contract)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            placed[0].locator,
+            format!(
+                "paperless/originals/contract/{}/{} {}.png",
+                &crate::retention::day_of(row.ingested_at_unix_ms)[..7],
+                row.filename
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim_end_matches(".png"),
+                &contract[..12]
+            )
+        );
         assert!(drive.keys().contains(&placed[0].locator));
         assert!(
             meta.placements_of(&howto).await.expect("read").is_empty(),
@@ -7458,7 +7596,7 @@ mod tests {
         );
         assert!(meta.placements_of(&bare).await.expect("read").is_empty());
         assert_eq!(
-            crate::cold::graph_pass(&h.state)
+            crate::cold::graph_pass(&h.state, &mut None)
                 .await
                 .expect("pass")
                 .copied,
@@ -7471,7 +7609,7 @@ mod tests {
             .await
             .expect("choose");
         assert_eq!(
-            crate::cold::graph_pass(&h.state)
+            crate::cold::graph_pass(&h.state, &mut None)
                 .await
                 .expect("pass")
                 .copied,
@@ -14128,7 +14266,9 @@ mod tests {
         )
         .await
         .expect("choose");
-        let r = crate::cold::graph_pass(&h.state).await.expect("pass");
+        let r = crate::cold::graph_pass(&h.state, &mut None)
+            .await
+            .expect("pass");
         assert_eq!(r.copied, 2);
         let (unplaced, unplaced_key) = stored(b"contract not copied yet").await;
         let tampered_at = &meta.placements_of(&tampered).await.expect("read")[0].locator;
@@ -14394,6 +14534,96 @@ mod tests {
                 .expect("hold"),
             crate::retention::Hold::Until(_)
         ));
+    }
+
+    /// Without a customer policy the archive's own documents go to the drive
+    /// once someone turns the copy on, and only then; the file keeps its name.
+    /// Turning it off stops new copies and leaves the old one. A caller who does
+    /// not see every document may not turn it on, and sees no card.
+    /// Disable: answer an empty list in `cold::allowed` without a policy, copy
+    /// without a choice, or drop the `Scope::All` check in `drive_copy_switch`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_archive_goes_to_the_drive_once_someone_turns_it_on() {
+        use tesseract_paperless::archive_meta::{Collection, Tier};
+        let drive = Arc::new(crate::s3::memory::MemoryStore::default());
+        let with_drive = |policy: Option<&'static str>| {
+            let drive = drive.clone();
+            async move {
+                let h = harness_with(policy).await;
+                let Harness { state, app, _dirs } = h;
+                drop(app);
+                let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("shared"));
+                state.cold_graph = Some(crate::cold::GraphCold {
+                    cfg: crate::graph::GraphConfig::for_tests(Tier::SharePoint),
+                    store: drive,
+                });
+                let state = Arc::new(state);
+                Harness {
+                    app: router(state.clone()),
+                    state,
+                    _dirs,
+                }
+            }
+        };
+        let switch = |to: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/dashboard/drive-copy")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("to={to}")))
+                .expect("request")
+        };
+        let h = with_drive(None).await;
+        let hash = seed_in(&h, b"an ordinary upload", Collection::Archive, None).await;
+        let key = ContentSha256::from_hex(&hash).expect("hex");
+        h.state.blobs.put(&key, b"an ordinary upload").expect("put");
+
+        crate::cold::graph_pass_now(&h.state).await;
+        assert!(drive.keys().is_empty(), "nothing before the switch");
+        let (_, _, page) = send_raw(&h, get_req("/dashboard")).await;
+        assert!(String::from_utf8_lossy(&page).contains("Einschalten"));
+
+        let (status, _, _) = send_raw(&h, switch("on")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        crate::cold::graph_pass_now(&h.state).await;
+        let keys = drive.keys();
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert!(
+            keys[0].starts_with("paperless/originals/archive/"),
+            "{keys:?}"
+        );
+        assert!(keys[0].contains(&hash[..12]), "{keys:?}");
+        let (_, _, page) = send_raw(&h, get_req("/dashboard")).await;
+        let page = String::from_utf8_lossy(&page);
+        assert!(page.contains("Ausschalten") && page.contains("1 Dokumente"));
+
+        send_raw(&h, switch("off")).await;
+        let second = seed_in(&h, b"uploaded after the switch", Collection::Archive, None).await;
+        let key = ContentSha256::from_hex(&second).expect("hex");
+        h.state
+            .blobs
+            .put(&key, b"uploaded after the switch")
+            .expect("put");
+        crate::cold::graph_pass_now(&h.state).await;
+        assert_eq!(drive.keys(), keys, "off adds nothing and removes nothing");
+
+        let h = with_drive(Some(
+            r#"{"version": 2, "cold_stores": {"archive": ["sharepoint"]},
+                "grants": [{"org":"o1","role_key":"k01","collection":"archive","customers":["K01"]}]}"#,
+        ))
+        .await;
+        let (status, _, _) = send_raw(&h, switch("on")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(h
+            .state
+            .store
+            .meta()
+            .cold_choices()
+            .await
+            .expect("read")
+            .is_empty());
+        let (_, _, page) = send_raw(&h, get_req("/dashboard")).await;
+        assert!(!String::from_utf8_lossy(&page).contains("drive-copy"));
     }
 
     const POLICY_COLD: &str = r#"{"version": 2,

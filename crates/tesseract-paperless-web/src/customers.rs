@@ -80,7 +80,9 @@
 //!
 //! An operator or admin then picks one of them per collection. A collection the
 //! policy names no store for keeps its originals local (plus the archive's S3
-//! copy, which copies everything).
+//! copy, which copies everything). The archive collection may name `sharepoint` or
+//! `onedrive`; its switch is on the dashboard. Without a policy it may use the
+//! drive that is configured (`crate::cold::allowed`).
 //!
 //! # Retention
 //!
@@ -511,13 +513,6 @@ fn parse_cold_stores(
     let mut out = BTreeMap::new();
     for (name, tiers) in raw {
         let collection = match Collection::parse(name) {
-            Some(Collection::Archive) => {
-                return Err(
-                    "customer policy cold_stores: the archive collection is copied by the \
-                     archive's own S3 copy; name contract, docs or wiki"
-                        .into(),
-                )
-            }
             Some(c) => c,
             None => {
                 return Err(format!(
@@ -535,6 +530,13 @@ fn parse_cold_stores(
             let tier = Tier::parse(t).ok_or_else(|| {
                 format!("customer policy cold_stores: {name}: unknown store {t:?}")
             })?;
+            if collection == Collection::Archive && tier == Tier::S3 {
+                return Err(
+                    "customer policy cold_stores: the archive collection is copied to S3 by \
+                     the archive's own S3 copy; name sharepoint or onedrive for it"
+                        .into(),
+                );
+            }
             if list.contains(&tier) {
                 return Err(format!(
                     "customer policy cold_stores: {name}: {t} is listed twice"

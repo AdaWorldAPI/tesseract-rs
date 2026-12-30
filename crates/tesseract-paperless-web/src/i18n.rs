@@ -242,6 +242,24 @@ pub fn de(en: &str) -> Option<&'static str> {
         // dashboard
         "All in the inbox" => "Alle im Eingang",
         "Upload a document" => "Dokument hochladen",
+        "Copy to" => "Kopie in",
+        "On." => "Eingeschaltet.",
+        "documents are on the drive, in the folder" => "Dokumente liegen dort im Ordner",
+        "could not be copied; the archive tries again every 15 minutes." => {
+            "ließen sich nicht kopieren; das Archiv versucht es alle 15 Minuten erneut."
+        }
+        "Last checked:" => "Zuletzt geprüft:",
+        "Off. When it is on, every original is copied to the folder" => {
+            "Ausgeschaltet. Eingeschaltet wird jedes Original kopiert, in den Ordner"
+        }
+        "Everyone with access to that folder can then open the documents." => {
+            "Wer Zugriff auf diesen Ordner hat, kann die Dokumente dann öffnen."
+        }
+        "Deleting a document here, or turning this off, leaves its copy on the drive." => {
+            "Beim Löschen eines Dokuments oder beim Ausschalten bleibt die Kopie dort erhalten."
+        }
+        "Turn on" => "Einschalten",
+        "Turn off" => "Ausschalten",
         // document
         "All documents" => "Alle Dokumente",
         "ingested" => "erfasst",

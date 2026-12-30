@@ -17,9 +17,9 @@
 //! [`graph_pass`] copies the originals of the collections whose chosen cold
 //! store is this drive to the Graph drive and records each placement once the
 //! upload was confirmed (bytes before address). The choice is an operator's or
-//! admin's, among the stores the customer policy allows the collection
-//! (`api_collections::choose_cold`, O-2); a choice the policy no longer allows
-//! is not followed. It never deletes from the drive: a copy that persists there
+//! admin's, among the stores [`allowed`] for the collection
+//! (`api_collections::choose_cold`, O-2; for the archive collection the switch
+//! on the dashboard); a choice that is no longer allowed is not followed. It never deletes from the drive: a copy that persists there
 //! is what lets the archive free its own space (Speicherplatz freigeben, as in
 //! `OneDrive`, O-4): drop its local original and read it back from the drive,
 //! through [`original_bytes`], when the document is opened.
@@ -59,17 +59,67 @@ pub struct GraphCold {
 pub struct GraphPassReport {
     pub copied: usize,
     pub failed: usize,
+    /// Documents of the chosen collections that have a copy on the drive now.
+    pub placed: usize,
 }
 
-/// The collections whose chosen cold store is `tier` and still allowed by the
-/// policy. Without a policy no collection has a cold store.
+/// What the last [`graph_pass`] ended with, for the dashboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColdStatus {
+    /// When it ended, milliseconds since the Unix epoch.
+    pub checked_at_unix_ms: Option<i64>,
+    pub report: GraphPassReport,
+    /// The class of the last failure in that pass, if there was one.
+    pub error: Option<String>,
+}
+
+/// Run [`graph_pass`] and keep its outcome for the dashboard.
+pub async fn graph_pass_now(state: &AppState) {
+    // One pass at a time: the timer and the switch may both start one.
+    let _one = state.cold_pass.lock().await;
+    let mut last_error = None;
+    let (report, error) = match graph_pass(state, &mut last_error).await {
+        Ok(r) => (r, last_error),
+        Err(e) => (GraphPassReport::default(), Some(e)),
+    };
+    if report.copied + report.failed > 0 {
+        eprintln!(
+            "cold: {} copied to the Graph drive, {} failed",
+            report.copied, report.failed
+        );
+    }
+    if let Some(e) = &error {
+        eprintln!("cold: last failure of this Graph pass: {e}");
+    }
+    *state
+        .cold_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = ColdStatus {
+        checked_at_unix_ms: Some(crate::ingest::now_unix_ms()),
+        report,
+        error,
+    };
+}
+
+/// The cold stores `collection` may use: what the customer policy names for it.
+///
+/// Without a policy the archive has one collection and every admitted user sees
+/// all of it, so there is nobody to ask but the person at the switch: the
+/// archive collection may use the drive that is configured.
+#[must_use]
+pub fn allowed(state: &AppState, collection: Collection) -> Vec<Tier> {
+    match (&state.policy, &state.cold_graph) {
+        (Some(policy), _) => policy.cold_stores(collection).to_vec(),
+        (None, Some(g)) if collection == Collection::Archive => vec![g.cfg.tier],
+        (None, _) => Vec::new(),
+    }
+}
+
+/// The collections whose chosen cold store is `tier` and still [`allowed`].
 ///
 /// # Errors
 /// A metadata read failure.
 pub async fn collections_for(state: &AppState, tier: Tier) -> Result<Vec<Collection>, String> {
-    let Some(policy) = &state.policy else {
-        return Ok(Vec::new());
-    };
     let choices = state
         .store
         .meta()
@@ -78,17 +128,21 @@ pub async fn collections_for(state: &AppState, tier: Tier) -> Result<Vec<Collect
         .map_err(|e| e.to_string())?;
     Ok(choices
         .values()
-        .filter(|c| c.tier == tier && policy.cold_stores(c.collection).contains(&tier))
+        .filter(|c| c.tier == tier && allowed(state, c.collection).contains(&tier))
         .map(|c| c.collection)
         .collect())
 }
 
 /// Copy the originals of the collections whose chosen cold store is the Graph
-/// drive ([`collections_for`]) that have no placement there yet. A failure is counted and retried by the next pass.
+/// drive ([`collections_for`]) that have no placement there yet. A failure is counted, kept in `last_error`
+/// and retried by the next pass.
 ///
 /// # Errors
 /// A metadata read failure before any copy.
-pub async fn graph_pass(state: &AppState) -> Result<GraphPassReport, String> {
+pub async fn graph_pass(
+    state: &AppState,
+    last_error: &mut Option<String>,
+) -> Result<GraphPassReport, String> {
     let mut report = GraphPassReport::default();
     let Some(g) = &state.cold_graph else {
         return Ok(report);
@@ -116,14 +170,19 @@ pub async fn graph_pass(state: &AppState) -> Result<GraphPassReport, String> {
             .iter()
             .any(|p| p.tier == g.cfg.tier.as_str());
         if placed {
+            report.placed += 1;
             continue;
         }
-        match copy_to_graph(state, g, &hash).await {
-            Ok(true) => report.copied += 1,
+        match copy_to_graph(state, g, c, &hash).await {
+            Ok(true) => {
+                report.copied += 1;
+                report.placed += 1;
+            }
             Ok(false) => {}
             Err(e) => {
                 report.failed += 1;
                 eprintln!("cold: {hash} not copied to {}: {e}", g.cfg.tier.as_str());
+                *last_error = Some(e);
             }
         }
     }
@@ -135,28 +194,33 @@ pub async fn graph_pass(state: &AppState) -> Result<GraphPassReport, String> {
 /// drive never holds up an upload or delete; the document is checked again
 /// after the upload, and a document deleted meanwhile gets no placement (its
 /// copy stays on the drive). `Ok(false)` when there was nothing to copy.
-async fn copy_to_graph(state: &AppState, g: &GraphCold, hash: &str) -> Result<bool, String> {
+async fn copy_to_graph(
+    state: &AppState,
+    g: &GraphCold,
+    collection: Collection,
+    hash: &str,
+) -> Result<bool, String> {
     let key = ContentSha256::from_hex(hash).ok_or("not a hash")?;
-    let bytes = {
+    let (bytes, row) = {
         let _held = state.hash_lock(&key).lock_owned().await;
-        if state
-            .store
-            .get(hash)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
+        let Some(row) = state.store.get(hash).await.map_err(|e| e.to_string())? else {
             return Ok(false);
-        }
+        };
         match original_bytes(state, &key).await? {
-            Some(b) => b,
+            Some(b) => (b, row),
             None => return Ok(false),
         }
     };
-    let path = g.cfg.original_path(hash);
+    let path = g.cfg.original_path(
+        collection,
+        row.ingested_at_unix_ms,
+        row.filename.as_deref(),
+        hash,
+    );
+    let mime = row.mime;
     let store = g.store.clone();
     let put_path = path.clone();
-    tokio::task::spawn_blocking(move || store.put(&put_path, &bytes, "application/octet-stream"))
+    tokio::task::spawn_blocking(move || store.put(&put_path, &bytes, &mime))
         .await
         .map_err(|e| format!("upload task: {e}"))?
         .map_err(|e| e.to_string())?;

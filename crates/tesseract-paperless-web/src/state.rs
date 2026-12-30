@@ -78,6 +78,10 @@ pub struct AppState {
     /// The Graph drive of the cold tier (`cold.rs`), when `PAPERLESS_GRAPH_*`
     /// is configured. Set after loading, like the policy.
     pub cold_graph: Option<crate::cold::GraphCold>,
+    /// What the last Graph pass found, for the dashboard.
+    pub cold_status: std::sync::Mutex<crate::cold::ColdStatus>,
+    /// Held during a Graph pass, so two never upload the same document.
+    pub cold_pass: tokio::sync::Mutex<()>,
     /// What the last replication pass found, for the dashboard.
     pub replica_status: std::sync::Mutex<ReplicaStatus>,
     /// Bounds how many S3 copies run at once in the background.
@@ -389,6 +393,8 @@ impl AppState {
             blobs,
             replica,
             cold_graph: None,
+            cold_status: std::sync::Mutex::default(),
+            cold_pass: tokio::sync::Mutex::default(),
             replica_status: std::sync::Mutex::new(ReplicaStatus::default()),
             replica_permits: Arc::new(Semaphore::new(REPLICA_PERMITS)),
             hash_locks: (0..HASH_LOCK_STRIPES)
