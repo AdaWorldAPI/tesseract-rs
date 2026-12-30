@@ -589,7 +589,13 @@ fn function(source: &str, name: &str) -> Option<(String, String)> {
     });
     let indent = lines[at].len() - lines[at].trim_start().len();
     let end = format!("{}}}", " ".repeat(indent));
-    let body = lines[at + 1..].iter().take_while(|l| **l != end);
+    // An empty function ends on its first line.
+    let rest = if lines[at].ends_with('}') {
+        lines.len()
+    } else {
+        at + 1
+    };
+    let body = lines[rest..].iter().take_while(|l| **l != end);
     let join = |l: Vec<&str>| l.join("\n");
     Some((
         join(attributes.copied().collect()),

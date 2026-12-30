@@ -210,3 +210,25 @@ fn an_oracle_row_that_does_not_hold_is_refused() {
     assert!(gate("reduce_fixture").ends_with("is no test"));
     assert!(gate("fixtures_match_the_oracle_dumps").contains("does not compare"));
 }
+
+/// The function after an empty test says nothing about it.
+/// Disable: `rest` is `at + 1`.
+#[test]
+fn an_empty_test_is_no_gate() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gates");
+    std::fs::create_dir_all(&dir).expect("directory");
+    let ours = "fn ours() {}\n\n#[test]\nfn empty() {}\n\n#[test]\nfn full() {\n    assert!(ours() == ());\n}\n";
+    std::fs::write(dir.join("o.rs"), ours).expect("source");
+    std::fs::write(dir.join("o.cpp"), "int main() { theirs(); }").expect("program");
+    let row = |gate: &str| {
+        let o = Oracle {
+            cpp: "l.theirs()".into(),
+            file: "o.cpp".into(),
+            rust: "o.rs::ours".into(),
+            gate: format!("o.rs::{gate}"),
+        };
+        witnessed(&dir, &o)
+    };
+    assert_eq!(row("full"), Ok(()));
+    assert!(row("empty").is_err());
+}
