@@ -1818,7 +1818,7 @@ pub(crate) mod tests {
         let digest = format!("{:?}", ContentSha256::of(texts.as_bytes()));
         assert_eq!(
             (READER_VERSION, &digest[..16]),
-            (2, "fcb6863a4b6bb795"),
+            (3, "fcb6863a4b6bb795"),
             "the reading changed: raise READER_VERSION and note the new digest\n{texts}"
         );
     }

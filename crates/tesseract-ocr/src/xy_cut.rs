@@ -142,9 +142,9 @@ pub struct XyCutParams {
     pub min_row_gap_px: usize,
     /// Median glyph height of the page. Default `0`, unknown; [`xy_cut`] measures it.
     pub glyph_px: usize,
-    /// Maximum recursion depth. Default `6` — a Manhattan page is typically
-    /// fully decomposed in 2–3 levels; 6 leaves headroom for pathological nests
-    /// while bounding worst-case work.
+    /// Maximum recursion depth. Default `32`: a backstop only, for every cut leaves
+    /// smaller regions down to `min_region_px`. It was 6, and a page with crop marks,
+    /// a footer and pictures used that up before its columns were parted.
     pub max_depth: usize,
     /// A profile bin counts as inked when the inked fraction of its
     /// perpendicular extent is **strictly greater** than this. Default `0.0` ⇒
@@ -168,7 +168,7 @@ impl Default for XyCutParams {
             min_region_px: 24,
             min_row_gap_px: 0,
             glyph_px: 0,
-            max_depth: 6,
+            max_depth: 32,
             ink_threshold_frac: 0.0,
             binarize_mode: BinarizeMode::default(),
         }
@@ -1340,11 +1340,13 @@ fn split_rect_inner(
     // ... and only in a rect with several text lines (`GUTTER_MIN_LINES`):
     // on a single line the word gaps look like a column grid.
     // For the same reason only a wide gap parts such a line at all.
-    let lines = ink_runs(&row) >= GUTTER_MIN_LINES;
-    // Blurred lines touch, and then many are one run: one line is flat.
+    let runs = ink_runs(&row);
+    let lines = runs >= GUTTER_MIN_LINES;
+    // Blurred lines touch, and then many are one run: one line is flat. So are two,
+    // each for itself: the word spaces of a justified heading line up in both.
     let first = row.iter().position(|&ink| ink).unwrap_or(0);
     let last = row.iter().rposition(|&ink| ink).unwrap_or(0);
-    let flat = !lines && last - first < FLAT_GLYPHS * params.glyph_px;
+    let flat = !lines && last - first < runs * FLAT_GLYPHS * params.glyph_px;
     let vcut = axis_cuts(
         &col,
         params.min_gap_frac,
@@ -1938,6 +1940,42 @@ mod tests {
                 bottom: 60
             }
         );
+    }
+
+    /// Two lines whose word spaces lie one below the other, 12 px wide with glyphs of
+    /// 8, are a heading, not columns. Disable: `flat` for one run only.
+    #[test]
+    fn a_heading_of_two_lines_is_not_cut_at_its_word_spaces() {
+        let (w, h) = (500, 300);
+        let mut g = page(w, h);
+        for y in [20, 38] {
+            for word in 0..4 {
+                for letter in 0..8 {
+                    let x = 40 + word * 74 + 8 * letter;
+                    fill(&mut g, w, x, x + 6, y, y + 8);
+                }
+            }
+        }
+        let leaves = xy_cut(&g, w, h, &XyCutParams::default());
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+    }
+
+    /// Every cut frees one block only, by turns at the left and at the top, so the
+    /// two columns in the middle come last. Disable: a `max_depth` of 6.
+    #[test]
+    fn columns_are_parted_however_deep_they_lie() {
+        let (w, h) = (1500, 1500);
+        let mut g = page(w, h);
+        for i in 0..5 {
+            let at = 10 + 70 * i;
+            fill(&mut g, w, at, at + 40, at, 890);
+            fill(&mut g, w, at + 70, 890, at, at + 40);
+        }
+        fill(&mut g, w, 360, 600, 360, 890);
+        fill(&mut g, w, 630, 890, 360, 890);
+        let leaves = xy_cut(&g, w, h, &XyCutParams::default());
+        assert_eq!(leaves.len(), 12, "{leaves:?}");
+        assert_eq!((leaves[10].left, leaves[11].left), (360, 630));
     }
 
     #[test]
