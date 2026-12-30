@@ -5483,3 +5483,15 @@ to 67 % (the original 70 %), small print 72 to 74 %; no other kind of page lost 
   are read as part of their lines; a chart beside a table of the same height
   is taken into it; a page of text around a framed periodic table is one table; the dots of a
   table of contents are read as letters; white text on a black box becomes tables of nonsense.
+
+## ★ The SharePoint and OneDrive copy takes ordinary uploads, under readable names (2026-12-30)
+
+`docs/SHAREPOINT-COPY.md` has the set-up. The client existed since December and would have copied
+nothing: uploads are in the `archive` collection, and only `contract`, `docs` and `wiki` were allowed.
+
+- Without a customer policy the archive collection may use the configured drive, but only after a
+  person turns it on (dashboard, `POST /dashboard/drive-copy`): everyone with access to the library
+  can then open every document.
+- Path: `<folder>/<collection>/<year-month>/<name> <12 of the hash>.<ext>`. Not the customer: a
+  document filed elsewhere later would stay in the wrong customer's folder.
+- It only adds. The S3 copy stays the backup.

@@ -948,14 +948,11 @@ pub(crate) async fn cold(
         Ok(_) => {}
         Err(r) => return r,
     }
-    let allowed = state
-        .policy
-        .as_ref()
-        .map_or(&[][..], |p| p.cold_stores(collection));
+    let allowed = crate::cold::allowed(&state, collection);
     match state.store.meta().cold_choices().await {
         Ok(choices) => json(
             StatusCode::OK,
-            &cold_json(collection, allowed, choices.get(&collection)),
+            &cold_json(collection, &allowed, choices.get(&collection)),
         ),
         Err(e) => read_failed(&e),
     }
@@ -996,10 +993,7 @@ pub(crate) async fn choose_cold(
     let Some(Extension(who)) = caller.as_ref() else {
         return error(StatusCode::FORBIDDEN, "sign in to choose a cold store");
     };
-    let allowed = state
-        .policy
-        .as_ref()
-        .map_or(&[][..], |p| p.cold_stores(collection));
+    let allowed = crate::cold::allowed(&state, collection);
     let tier = match body.tier.as_deref() {
         None => None,
         Some(t) => match Tier::parse(t).filter(|t| allowed.contains(t)) {
@@ -1023,7 +1017,7 @@ pub(crate) async fn choose_cold(
     match meta.cold_choices().await {
         Ok(choices) => json(
             StatusCode::OK,
-            &cold_json(collection, allowed, choices.get(&collection)),
+            &cold_json(collection, &allowed, choices.get(&collection)),
         ),
         Err(e) => read_failed(&e),
     }
