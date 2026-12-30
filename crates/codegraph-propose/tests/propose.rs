@@ -198,7 +198,7 @@ fn an_oracle_row_that_does_not_hold_is_refused() {
     let ours = "crates/tesseract-ocr/src/binreduce.rs";
     let (rust, gate) = (
         format!("{ours}::reduce_rank_binary2"),
-        format!("{ours}::reduce_fixture"),
+        format!("{ours}::reduce_all_four_levels_match_liblept"),
     );
     let cpp = "l.pixReduceRankBinary2(PIX *,int,unsigned char *)";
     assert_eq!(row(cpp, file, &rust, &gate), Ok(()));
@@ -206,4 +206,7 @@ fn an_oracle_row_that_does_not_hold_is_refused() {
     assert!(row(cpp, "none.cpp", &rust, &gate).is_err());
     assert!(row(cpp, file, &format!("{ours}::nothing"), &gate).is_err());
     assert!(row(cpp, file, &rust, &format!("{ours}::nothing")).is_err());
+    let gate = |name: &str| row(cpp, file, &rust, &format!("{ours}::{name}")).unwrap_err();
+    assert!(gate("reduce_fixture").ends_with("is no test"));
+    assert!(gate("fixtures_match_the_oracle_dumps").contains("does not compare"));
 }
