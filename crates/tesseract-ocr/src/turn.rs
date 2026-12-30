@@ -57,7 +57,7 @@ impl Turn {
 }
 
 /// From here on a word counts as surely read. Nonsense seldom gets there.
-const SURE: f32 = 97.0;
+pub(crate) const SURE: f32 = 97.0;
 
 /// Below this share of [`readable`] characters a page may lie the wrong way
 /// round. Measured with the model's dictionaries on 29 pages (German and English,

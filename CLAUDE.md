@@ -5392,3 +5392,44 @@ on 40 of 40 lines, about as fast (0.05 to 0.07 s a line).
   does not turn pages, which needs the dictionaries.
 - Six of the seven documents in the live archive had been read before 2026-12-08. Before
   judging the reader by an archived text, look at when it was read.
+
+## ★ Measured on olmOCR-bench: stops at line ends, and ink for dense print (2026-12-29)
+
+Operator: smaller marks at the end of a line keep getting cut off, and ink and grey need
+different methods. 200 pages of olmOCR-bench (English), read by us and by the original
+Tesseract 5.3.4 with the same model file, say how much of both is left.
+
+- **Tool:** `pages_to_doc_v1` (tesseract-ogar example) reads a folder as the archive does. The
+  pages are fetched, never committed. Same model, so what we lose is lost before the network:
+  columns, lines, binarization, order.
+- **Stops:** 4.1 % of the marks at line ends were lost, 0.5 % within lines. After a `1` or a
+  closing quote the gap to the stop is wider than half a letter step, the limit in
+  `makerow_row_crops`. What stands on the line behind its last letter has a whole step now.
+- **Ink or grey:** a page with over 15 % ink counted as flooded and was read with a local
+  method. Dense small print has 15 to 30 %. Forced to Otsu, twelve such pages passed 29 of 63
+  tests instead of 17; Sauvola 16. What tells a flooded page is that its paper has become ink
+  (`xy_cut::flooded_areas`), not how much ink there is.
+- **Columns are not a table:** two long rules, under the header and over the footer, made the
+  whole page one table on 30 of 40 multi-column pages and 37 of 40 pages with a table. A ruled
+  region whose print is mostly running text (`table_grid::running_text`, 0.5) is text now. That
+  measure needs no rows, which columns beside each other do not share.
+- **A rule down the page, or a scan's dark edge,** leaves no row blank, so no heading could be
+  cut off and the columns stayed one. The layout is found without printed lines
+  (`without_rules`); what is read, and what is known as a table, is the page as before.
+- **Straight pages were tilted:** set small in columns, the row finder joins lines of two
+  columns and reports a tilt (up to 14 %) that is not there; 14 of 40 pages. A correction counts
+  only when the rows line up better after it, in four strips side by side (`row_sharpness`).
+  Over the full width two columns half a line apart also line up when tilted.
+- **More words are not more text.** A block without text (a figure, a formula) had the page
+  read across as well, and the reading with more words won: across two columns that is the
+  garbled one. Sure letters decide now (`finds_more`). This was the largest loss on
+  two-column pages.
+- **Order of cuts:** a gap down the page comes before the space between paragraphs, all such
+  gaps at once (one by one uses up `max_depth`). Lines set wide apart stay together
+  (`usual_leading`), and one line is cut only at a gap wider than a word space
+  (`LINE_GAP_GLYPHS`).
+- **A ruled table reaches from its first rule to its last** (`pageseg::framed_tables`): three or
+  more rules of one width with columns between them. It is taken out before the layout and put
+  back after what stands above it.
+- **Judge every layout change on the tables too.** The columns fix alone cost 17 of 60 table
+  tests; it looked like a pure gain on the other pages.

@@ -182,3 +182,34 @@ fn every_line_keeps_its_comma_or_full_stop() {
         assert_eq!(marks(page_with_commas(k)), ",,,,,,,", "{k} times");
     }
 }
+
+/// After a `1` or a quote the full stop stands further off than after other
+/// letters. Here it stands four fifths of a letter off at the end of every line.
+/// Disable: always use `reach` for what stands on the line in `makerow_row_crops`.
+#[test]
+fn a_full_stop_further_off_is_kept() {
+    let (mut g, w, h) = page("page_07");
+    let mut moved = 0;
+    for l in read((g.clone(), w, h)).page.lines {
+        let rows = l.bbox.1 as usize..l.bbox.3 as usize;
+        let paper = |x: &usize| rows.clone().all(|y| g[y * w + x] > 200);
+        let right = (0..w).rfind(|x| !paper(x)).expect("ink") + 1;
+        let left = (0..right).rfind(paper).expect("paper") + 1;
+        let letter = (0..left).rfind(|x| !paper(x)).expect("ink") + 1;
+        let start = (0..w).find(|x| !paper(x)).expect("ink");
+        let letters: usize = l.words.iter().map(|w| w.text.chars().count() + 1).sum();
+        let to = letter + (right - start) * 4 / (letters * 5);
+        assert!(to > left, "already there");
+        for y in rows {
+            let dot = g[y * w + left..y * w + right].to_vec();
+            g[y * w + left..y * w + right].fill(255);
+            g[y * w + to..][..dot.len()].copy_from_slice(&dot);
+        }
+        moved += 1;
+    }
+    let kept = read((g, w, h)).page.lines;
+    let stops = kept
+        .iter()
+        .filter(|l| l.words.last().is_some_and(|w| w.text.ends_with('.')));
+    assert_eq!((stops.count(), moved), (7, 7));
+}

@@ -500,6 +500,27 @@ fn rectify_grey_traced(
 /// diminishing returns, not a reason to keep looping).
 const MAX_RECTIFY_PASSES: u32 = 3;
 
+/// How much better the text rows must line up after the correction. Measured:
+/// `1.03` to `1.34` on tilted and keystoned pages. On straight pages set small in
+/// columns the row finder joins lines of two columns and reports a tilt that is
+/// not there: correcting it gave `0.79` to `0.97` on 14 of 40 pages of
+/// olmOCR-bench, whose columns then no straight gap parted.
+const MIN_SHARPER: f64 = 1.01;
+
+/// The page is looked at in this many strips side by side. Across all of its
+/// width, lines of two columns at different heights line up when it is tilted.
+const SHARPNESS_STRIPS: usize = 4;
+
+/// How well the text rows of a page line up: ink gathered in few rows of pixels
+/// scores higher than the same ink spread out.
+fn row_sharpness(grey: &[u8], w: usize, h: usize) -> f64 {
+    let binary = crate::xy_cut::binarize_page_escalating(grey, w, h, 16).binary;
+    let ink = |part: &[u8]| part.iter().filter(|&&p| p == 0).count() as f64;
+    let strips = |row| <[u8]>::chunks(row, w.div_ceil(SHARPNESS_STRIPS));
+    let parts = binary.chunks(w).flat_map(strips);
+    parts.map(|part| ink(part).powi(2)).sum()
+}
+
 /// Detect + fit + apply, iterating up to [`MAX_RECTIFY_PASSES`] times until
 /// the measured ramp is no longer [`ShearRamp::is_significant`]. Returns
 /// `(new_grey, new_h)` — [`rectify_grey`]'s canvas may grow (or, after its
@@ -507,8 +528,9 @@ const MAX_RECTIFY_PASSES: u32 = 3;
 /// height for anything downstream, not the original `h`. A SAFE NO-OP
 /// (returns `(grey unchanged, h unchanged)`, cloned) when there aren't enough
 /// recognizable rows to fit a ramp, or the very first fit already isn't
-/// significant — the common case (an already-straight page) must never be
-/// perturbed by needless resampling.
+/// significant or does not make the rows line up better ([`MIN_SHARPER`]) —
+/// the common case (an already-straight page) must never be perturbed by
+/// needless resampling.
 #[must_use]
 pub fn auto_rectify(grey: &[u8], w: usize, h: usize) -> (Vec<u8>, usize) {
     match auto_rectify_traced(grey, w, h) {
@@ -526,6 +548,7 @@ pub fn auto_rectify_traced(
     h: usize,
 ) -> Option<(Vec<u8>, usize, Vec<ShearStep>)> {
     let mut current: Option<(Vec<u8>, usize, Vec<ShearStep>)> = None;
+    let mut sharp = None;
     for _ in 0..MAX_RECTIFY_PASSES {
         let (page, page_h) = current.as_ref().map_or((grey, h), |c| (&c.0[..], c.1));
         let Some(ramp) = fit_shear_ramp(&detect_row_shears(page, w, page_h)) else {
@@ -535,6 +558,16 @@ pub fn auto_rectify_traced(
             break;
         }
         let (out, out_h, step) = rectify_grey_traced(page, w, page_h, &ramp);
+        // The first pass has to prove the tilt, the others only refine it.
+        let (before, least) = match sharp {
+            None => (row_sharpness(grey, w, h), MIN_SHARPER),
+            Some(before) => (before, 1.0 / MIN_SHARPER),
+        };
+        let after = row_sharpness(&out, w, out_h);
+        if after < least * before {
+            break;
+        }
+        sharp = Some(after);
         let mut steps = current.map(|c| c.2).unwrap_or_default();
         steps.push(step);
         current = Some((out, out_h, steps));
@@ -741,15 +774,11 @@ mod tests {
             400 * out_h,
             "buffer length must match the reported height"
         );
-        // No believable ramp left is the best outcome.
-        let after = fit_shear_ramp(&detect_row_shears(&out, 400, out_h))
-            .unwrap_or(ShearRamp { m0: 0.0, m1: 0.0 });
-        assert!(
-            !after.is_significant(out_h),
-            "auto-rectified output should read as ~straight: m0={} m1={}",
-            after.m0,
-            after.m1
-        );
+        // Its rows line up nearly as well as before the distortion.
+        let (straight, _) = synthetic_sheared_page(400, 300, 8, 0.0, 0.0);
+        let sharp = |g: &[u8], h| row_sharpness(g, 400, h) / row_sharpness(&straight, 400, 300);
+        let (before, after) = (sharp(&distorted, 300), sharp(&out, out_h));
+        assert!(before < 0.5 && after > 0.7, "{before} {after}");
     }
 
     /// The direct falsifier for the reported "eager cropping" gap: a same-

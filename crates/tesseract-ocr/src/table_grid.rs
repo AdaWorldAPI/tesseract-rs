@@ -371,6 +371,44 @@ fn best_table(
     best.map(|(_, i, j, cols)| (i, j, cols))
 }
 
+/// How much of the print in `binary` stands in stretches long enough for running
+/// text, `0..=1`. A stretch is glyphs side by side with no more than [`MIN_GAP`]
+/// between them; it needs no rows, which columns set beside each other do not
+/// share. `None` without enough glyphs.
+#[must_use]
+pub fn running_text(binary: &[u8], w: usize, h: usize) -> Option<f32> {
+    let text = text_height(binary, w, h, MIN_GLYPHS)? as f32;
+    let mut glyphs = glyphs(binary, w, h, text);
+    // A frame, a picture or a rule down the page is no print.
+    glyphs.retain(|g| ((g.1 .1 - g.1 .0) as f32) <= MAX_ROW * text);
+    glyphs.sort_unstable();
+    let gap = (MIN_GAP * text) as usize;
+    let near = |a: Span, b: Span| a.0 < b.1 && b.0 < a.1;
+    let mut stretches: Vec<(Span, Span)> = Vec::new();
+    // Those a glyph further right can still reach.
+    let mut open: Vec<usize> = Vec::new();
+    for (x, y) in glyphs {
+        open.retain(|&i| stretches[i].0 .1 + gap > x.0);
+        // The last letter of a stretch says on which line it is.
+        match open.iter().find(|&&i| near(stretches[i].1, y)) {
+            Some(&i) => {
+                stretches[i].0 .1 = stretches[i].0 .1.max(x.1);
+                if (y.1 - y.0) as f32 >= MIN_ROW * text {
+                    stretches[i].1 = y;
+                }
+            }
+            None => {
+                open.push(stretches.len());
+                stretches.push((x, y));
+            }
+        }
+    }
+    let widths = stretches.iter().map(|(x, _)| (x.1 - x.0) as f32);
+    let long = widths.clone().filter(|w| *w >= PROSE_WIDTH * text);
+    let all: f32 = widths.sum();
+    (all > 0.0).then(|| long.sum::<f32>() / all)
+}
+
 /// The rows of a page, with cells parted by wide gaps and by word spaces.
 struct Page {
     w: usize,

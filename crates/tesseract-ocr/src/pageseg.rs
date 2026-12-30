@@ -393,6 +393,8 @@ pub struct TableDecision {
     /// Whether at least two of them are long enough to be printed rules rather
     /// than letters that touch ([`RULE_MIN_GLYPHS`]).
     pub printed_hb: bool,
+    /// Whether three rules and more run from side to side, the first at its top.
+    pub framed: bool,
     /// `nvb` — vertical black lines (`o1.100 + c4.1` components).
     pub nvb: usize,
     /// `nvw` — long vertical whitespace corridors (width ≥ 5 after `r1 + o1.100`).
@@ -449,6 +451,20 @@ const RULE_MIN_GLYPHS: usize = 15;
 /// conditions (`pageseg.c`, `pixDecideIfTable`).
 pub const TABLE_SCORE_THRESHOLD: i32 = 2;
 
+/// From the first inked column to the last.
+fn ink_width(binary: &[u8], w: usize) -> usize {
+    let rows = || binary.chunks(w);
+    let left = rows().filter_map(|r| r.iter().position(|&p| p == 0)).min();
+    let right = rows().filter_map(|r| r.iter().rposition(|&p| p == 0)).max();
+    left.zip(right).map_or(0, |(l, r)| r + 1 - l)
+}
+
+/// A table is framed by at least this many rules from side to side (above and
+/// below its heading, and at its end), the first one in the top part of it
+/// (one in this many). Pages have two, or one table further down.
+const FRAMING_RULES: usize = 3;
+const FRAME_TOP: usize = 6;
+
 /// What [`border_analysis`] recovers from a region in one pass: the two printed
 /// rule counts and the region with those rules removed.
 struct BorderAnalysis {
@@ -456,6 +472,8 @@ struct BorderAnalysis {
     nhb: usize,
     /// Width of the second longest of them, 0 with fewer than two.
     second_hb: usize,
+    /// Whether its rules frame it ([`FRAMING_RULES`]).
+    framed: bool,
     /// `nvb` — vertical black lines (`o1.100 + c4.1` components).
     nvb: usize,
     /// The region with both rule families subtracted (`pix1 - (pix3 | pix5)`).
@@ -487,10 +505,12 @@ fn border_analysis(binary: &[u8], w: usize, h: usize) -> Option<BorderAnalysis> 
     // Horizontal + vertical black lines (dims preserved — no reduce/expand op).
     let (pix2, _, _) = morph_sequence(binary, w, h, "o100.1 + c1.4")?;
     let (pix4, _, _) = morph_sequence(binary, w, h, "o1.100 + c4.1")?;
-    let mut hb: Vec<usize> = conn_comp_bb(&pix2, w, h, 8)
-        .iter()
-        .map(|c| c.w as usize)
-        .collect();
+    let lines = conn_comp_bb(&pix2, w, h, 8);
+    // Those from one side of the ink to the other.
+    let across = |c: &&crate::conncomp::ConnCompBox| 10 * c.w as usize >= 9 * ink_width(binary, w);
+    let framing: Vec<usize> = lines.iter().filter(across).map(|c| c.y as usize).collect();
+    let framed = framing.len() >= FRAMING_RULES && FRAME_TOP * framing[0] <= h;
+    let mut hb: Vec<usize> = lines.iter().map(|c| c.w as usize).collect();
     let nhb = hb.len();
     hb.sort_unstable_by(|a, b| b.cmp(a));
     let second_hb = hb.get(1).copied().unwrap_or(0);
@@ -504,6 +524,7 @@ fn border_analysis(binary: &[u8], w: usize, h: usize) -> Option<BorderAnalysis> 
     Some(BorderAnalysis {
         nhb,
         second_hb,
+        framed,
         nvb,
         delined,
     })
@@ -709,6 +730,7 @@ pub fn decide_if_table(binary: &[u8], w: usize, h: usize) -> TableDecision {
     let empty = TableDecision {
         nhb: 0,
         printed_hb: false,
+        framed: false,
         nvb: 0,
         nvw: 0,
         score: 0,
@@ -717,6 +739,7 @@ pub fn decide_if_table(binary: &[u8], w: usize, h: usize) -> TableDecision {
     let Some(BorderAnalysis {
         nhb,
         second_hb,
+        framed,
         nvb,
         delined,
     }) = border_analysis(binary, w, h)
@@ -766,6 +789,7 @@ pub fn decide_if_table(binary: &[u8], w: usize, h: usize) -> TableDecision {
     TableDecision {
         nhb,
         printed_hb,
+        framed,
         nvb,
         nvw,
         score,
@@ -825,6 +849,106 @@ pub fn region_table_decision(
     h: usize,
     region: (i32, i32, i32, i32),
 ) -> Option<TableDecision> {
+    let (crop, cw, ch) = region_crop(binary, w, h, region)?;
+    Some(decide_if_table(&crop, cw, ch))
+}
+
+/// Whether `region` is a table with printed rules: it clears
+/// [`TABLE_SCORE_THRESHOLD`], has the rules ([`TableDecision::has_ruled_evidence`])
+/// and holds something else than running text, or is framed by its rules, for
+/// the cells of a table can be full of text.
+///
+/// The last one is what a page needs. Two long rules, one under the header and
+/// one over the footer, used to make the whole page one table: 30 of 40 pages set
+/// in columns of olmOCR-bench and 37 of 40 pages with a table on them.
+#[must_use]
+pub fn region_is_ruled_table(
+    binary: &[u8],
+    w: usize,
+    h: usize,
+    region: (i32, i32, i32, i32),
+) -> bool {
+    let Some((crop, cw, ch)) = region_crop(binary, w, h, region) else {
+        return false;
+    };
+    let d = decide_if_table(&crop, cw, ch);
+    d.score >= TABLE_SCORE_THRESHOLD
+        && d.has_ruled_evidence()
+        && (d.framed
+            || crate::table_grid::running_text(&crop, cw, ch).is_none_or(|t| t < MOSTLY_TEXT))
+}
+
+/// The tables of a page that their own rules show: at least [`FRAMING_RULES`] of one
+/// width one below the other, with columns in every space between them. Each
+/// reaches from its first rule to its last, as (left, top, right, bottom).
+///
+/// Rules between the sections of a text column have no columns between them.
+#[must_use]
+pub fn framed_tables(binary: &[u8], w: usize, h: usize) -> Vec<(usize, usize, usize, usize)> {
+    let glyph = crate::xy_cut::text_height(binary, w, h, 5).unwrap_or(0);
+    let Some((lines, _, _)) = morph_sequence(binary, w, h, "o100.1 + c1.4") else {
+        return Vec::new();
+    };
+    let mut rules: Vec<_> = conn_comp_bb(&lines, w, h, 8)
+        .iter()
+        .map(|c| (c.y as usize, c.x as usize, c.w as usize, c.h as usize))
+        .filter(|r| glyph > 0 && r.2 >= RULE_MIN_GLYPHS * glyph && r.3 <= glyph)
+        .collect();
+    rules.sort_unstable();
+    let alike = |a: usize, b: usize| a.abs_diff(b) <= glyph;
+    let mut tables = Vec::new();
+    while !rules.is_empty() {
+        let (_, x, width, _) = rules[0];
+        let same = |r: &(usize, usize, usize, usize)| alike(r.1, x) && alike(r.1 + r.2, x + width);
+        let group: Vec<_> = rules.iter().copied().filter(same).collect();
+        rules.retain(|r| !same(r));
+        let mut run = vec![group[0]];
+        for &rule in group.iter().skip(1).chain([&(h, x, 0, 0)]) {
+            let above = run[run.len() - 1];
+            let part = (x, above.0 + above.3, x + width, rule.0);
+            if rule.2 > 0 && has_columns(binary, w, part, glyph) {
+                run.push(rule);
+                continue;
+            }
+            if run.len() >= FRAMING_RULES {
+                let last = run[run.len() - 1];
+                tables.push((x, run[0].0, x + width, last.0 + last.3));
+            }
+            run = vec![rule];
+        }
+    }
+    tables.sort_unstable_by_key(|t| (t.1, t.0));
+    tables
+}
+
+/// Whether a gap at least a glyph wide runs down all of this part, with print on
+/// either side of it.
+fn has_columns(binary: &[u8], w: usize, part: (usize, usize, usize, usize), glyph: usize) -> bool {
+    let (left, top, right, bottom) = part;
+    let blank = |x: &usize| (top..bottom).all(|y| binary[y * w + x] != 0);
+    let blanks: Vec<bool> = (left..right).map(|x| blank(&x)).collect();
+    let Some(first) = blanks.iter().position(|b| !b) else {
+        return false;
+    };
+    let last = blanks.iter().rposition(|b| !b).unwrap_or(first);
+    blanks[first..last]
+        .split(|b| !b)
+        .any(|gap| gap.len() >= glyph)
+}
+
+/// The share of running text ([`crate::table_grid::running_text`]) from which a
+/// region is text, whatever rules it has. Whole pages of olmOCR-bench: at most
+/// `0.28` where a table fills the page, `0.34` to `0.98` (median `0.88`) for text
+/// in columns.
+const MOSTLY_TEXT: f32 = 0.5;
+
+/// The part of `binary` in `region`, if it is large enough to be judged.
+fn region_crop(
+    binary: &[u8],
+    w: usize,
+    h: usize,
+    region: (i32, i32, i32, i32),
+) -> Option<(Vec<u8>, usize, usize)> {
     let (l, t, r, b) = region;
     let l = l.max(0) as usize;
     let t = t.max(0) as usize;
@@ -839,7 +963,7 @@ pub fn region_table_decision(
         let row = (t + y) * w + l;
         crop[y * cw..(y + 1) * cw].copy_from_slice(&binary[row..row + cw]);
     }
-    Some(decide_if_table(&crop, cw, ch))
+    Some((crop, cw, ch))
 }
 
 #[cfg(test)]

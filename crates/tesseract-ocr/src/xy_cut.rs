@@ -338,7 +338,20 @@ pub fn xy_cut_table_aware_with(
         "table_binary must be the SAME w*h as grey — it is the ORIGINAL \
          page's binarization, not a crop"
     );
-    let binary = binarize_page_with(grey, w, h, params.binarize_mode);
+    let mut binary = binarize_page_with(grey, w, h, params.binarize_mode);
+    let mut rest = std::borrow::Cow::Borrowed(table_binary);
+    // A table its own rules frame is one region, wherever it stands; the page is
+    // laid out without it.
+    let tables = match require_ruled {
+        true => crate::pageseg::framed_tables(table_binary, w, h),
+        false => Vec::new(),
+    };
+    for &(l, t, r, b) in &tables {
+        for y in t..b {
+            binary[y * w + l..y * w + r].fill(255);
+            rest.to_mut()[y * w + l..y * w + r].fill(255);
+        }
+    }
     let root = PageRect {
         left: 0,
         top: 0,
@@ -353,9 +366,52 @@ pub fn xy_cut_table_aware_with(
         root,
         params.max_depth,
         params,
-        Some((table_binary, require_ruled)),
+        Some((&rest, require_ruled)),
         &mut out,
     );
+    // A line above a table is too little for a region of its own; with one below, its
+    // region would hold the table, which would then be read twice.
+    for &(left, top, right, bottom) in &tables {
+        let around = |r: PageRect| {
+            let holds = r.left < right && left < r.right && r.top < bottom && top < r.bottom;
+            if !holds {
+                return vec![r];
+            }
+            let (upper, lower) = (top.max(r.top), bottom.min(r.bottom));
+            let part = |left, top, right, bottom| PageRect {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let parts = [
+                part(r.left, r.top, r.right, upper),
+                part(r.left, upper, left.max(r.left), lower),
+                part(right.min(r.right), upper, r.right, lower),
+                part(r.left, lower, r.right, r.bottom),
+            ];
+            let inked = parts.into_iter().filter_map(|p| ink_bbox(&binary, w, p));
+            inked.collect()
+        };
+        out = out.into_iter().flat_map(around).collect();
+    }
+    for (left, top, right, bottom) in tables {
+        // After what stands above it in its column, else before what stands below
+        // it there, else after the columns to its left.
+        let column = |r: &PageRect| r.left < right && left < r.right;
+        let last = |test: &dyn Fn(&PageRect) -> bool| out.iter().rposition(test).map(|i| i + 1);
+        let at = last(&|r| column(r) && r.top < top)
+            .or_else(|| out.iter().position(column))
+            .or_else(|| last(&|r| r.right <= left))
+            .unwrap_or(0);
+        let table = PageRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        out.insert(at, table);
+    }
     out
 }
 
@@ -554,17 +610,49 @@ pub struct EscalatedBinarization {
 /// must still pass (`faded_060.pgm`'s Sauvola result, `0.0246`).
 const PLAUSIBLE_INK_FRAC_LO: f32 = 0.005;
 
-/// Upper edge of the plausible-ink-fraction band. Above this, a method has
-/// classified roughly HALF the page as ink — Otsu's measured catastrophic
-/// mode under uneven illumination (`0.45`–`0.50` across all four
-/// `uneven_*.pgm` fixtures, vs. a healthy reading around `0.026`–`0.030`).
-///
-/// `0.15` sits strictly between the two real numbers it must separate: the
-/// highest healthy reading measured across every fixture in this file's own
-/// test corpus (`0.0303`) and the lowest flood reading measured
-/// (`uneven_vignette_060.pgm`'s Otsu result, `0.4566`) — five times the
-/// healthy ceiling, nowhere near the flood floor.
+/// Up to this much ink a page needs no second look: ordinary print has
+/// `0.026` to `0.030`, a flooded page `0.45` and more.
 const PLAUSIBLE_INK_FRAC_HI: f32 = 0.15;
+
+/// Above that it depends on where the ink is. On a flooded page the paper itself
+/// has become ink: in some of [`TILES`] x [`TILES`] areas nine pixels of ten and
+/// more. This is the largest share of such areas on a page that is only printed
+/// densely.
+///
+/// Measured on 200 pages of olmOCR-bench: 27 have 15 to 30 % ink, all on even
+/// paper, most of them newspapers, and at most `0.05` of their areas are black
+/// (pictures). On the `uneven_*.pgm` pages `0.31` and more are. Without this
+/// check dense print was read with a local method, which is worse at it: 17
+/// instead of 29 of 63 tests passed on twelve such pages.
+const FLOODED_AREAS: f32 = 0.15;
+/// More ink than on any of those pages (`0.303`): noise, spread evenly.
+const DENSEST_INK_FRAC: f32 = 0.35;
+const TILES: usize = 8;
+
+/// The share of the page's areas that are ink almost all over.
+fn flooded_areas(binary: &[u8], w: usize, h: usize) -> f32 {
+    let side = |n: usize, i: usize| i * n / TILES..(i + 1) * n / TILES;
+    let flooded = |i: usize| {
+        let (rows, cols) = (side(h, i / TILES), side(w, i % TILES));
+        let all = rows.len() * cols.len();
+        let ink: usize = rows
+            .map(|y| y * w)
+            .map(|y| binary[y + cols.start..y + cols.end].iter())
+            .map(|row| row.filter(|&&p| p == 0).count())
+            .sum();
+        all > 0 && 10 * ink >= 9 * all
+    };
+    (0..TILES * TILES).filter(|&i| flooded(i)).count() as f32 / (TILES * TILES) as f32
+}
+
+/// Whether `binary` can be what is printed on the page, rather than a page gone
+/// blank or black.
+pub(crate) fn is_plausible(binary: &[u8], w: usize, h: usize) -> bool {
+    let ink_frac = ink_fraction(binary);
+    is_plausible_ink_frac(ink_frac)
+        || (PLAUSIBLE_INK_FRAC_HI..=DENSEST_INK_FRAC).contains(&ink_frac)
+            && flooded_areas(binary, w, h) <= FLOODED_AREAS
+}
 
 /// Fraction of pixels classified as ink (`0`) in a binarized `{0, 255}`
 /// buffer. `0.0` for an empty buffer (never divides by zero).
@@ -651,7 +739,7 @@ pub fn binarize_page_escalating(
 ) -> EscalatedBinarization {
     let otsu = binarize_page_with(grey, w, h, BinarizeMode::Otsu);
     let otsu_frac = ink_fraction(&otsu);
-    if is_plausible_ink_frac(otsu_frac) {
+    if is_plausible(&otsu, w, h) {
         return EscalatedBinarization {
             binary: otsu,
             mode: EscalatedMode::Otsu,
@@ -661,7 +749,7 @@ pub fn binarize_page_escalating(
 
     let sauvola = binarize_page_with(grey, w, h, BinarizeMode::Sauvola { whsize, k: 0.34 });
     let sauvola_frac = ink_fraction(&sauvola);
-    if is_plausible_ink_frac(sauvola_frac) {
+    if is_plausible(&sauvola, w, h) {
         return EscalatedBinarization {
             binary: sauvola,
             mode: EscalatedMode::Sauvola,
@@ -671,7 +759,7 @@ pub fn binarize_page_escalating(
 
     let wolf = binarize_page_with(grey, w, h, BinarizeMode::Wolf { whsize, k: 0.5 });
     let wolf_frac = ink_fraction(&wolf);
-    if is_plausible_ink_frac(wolf_frac) {
+    if is_plausible(&wolf, w, h) {
         return EscalatedBinarization {
             binary: wolf,
             mode: EscalatedMode::Wolf,
@@ -699,7 +787,7 @@ pub fn binarize_mode_for(grey: &[u8], w: usize, h: usize) -> BinarizeMode {
     let whsize = 16;
     let found = binarize_page_escalating(grey, w, h, whsize);
     match found.mode {
-        _ if !is_plausible_ink_frac(found.ink_frac) => BinarizeMode::Otsu,
+        _ if !is_plausible(&found.binary, w, h) => BinarizeMode::Otsu,
         EscalatedMode::Otsu => BinarizeMode::Otsu,
         EscalatedMode::Sauvola => BinarizeMode::Sauvola { whsize, k: 0.34 },
         EscalatedMode::Wolf => BinarizeMode::Wolf { whsize, k: 0.5 },
@@ -772,6 +860,44 @@ const GUTTER_MIN_COLUMN_FRAC: f32 = 0.05;
 /// line. Three lines is a policy pin: a two-line rect can still carry
 /// accidental word-gap alignments, and a real column of text holds many more.
 const GUTTER_MIN_LINES: usize = 3;
+
+/// How much larger than the usual space between the lines of a rect a space has to
+/// be to part two regions, in tenths, and from how many lines on there is a usual
+/// one.
+const LEADING_TENTHS: usize = 14;
+const LEADING_LINES: usize = 5;
+
+/// The least space that parts regions in a rect with these rows: clearly more than
+/// its lines usually have, or text set with wide leading comes apart into lines.
+/// 0 with too few lines to tell.
+fn usual_leading(row: &[bool]) -> usize {
+    let mut spaces: Vec<usize> = row
+        .split(|&ink| ink)
+        .map(<[bool]>::len)
+        .filter(|&n| n > 0)
+        .collect();
+    // The blank margins above and below are no line space.
+    if row.first() == Some(&false) {
+        spaces.remove(0);
+    }
+    if row.last() == Some(&false) {
+        spaces.pop();
+    }
+    if spaces.len() + 1 < LEADING_LINES {
+        return 0;
+    }
+    spaces.sort_unstable();
+    (spaces[spaces.len() / 2] * LEADING_TENTHS).div_ceil(10)
+}
+
+/// How wide a gap within one line has to be, in glyph heights, to part it: a page
+/// number from a running title. The spaces of a justified line reach three in
+/// narrow columns.
+const LINE_GAP_GLYPHS: usize = 4;
+
+/// One line is less than this many glyph heights high, from its ascenders to its
+/// descenders.
+const FLAT_GLYPHS: usize = 3;
 
 /// How wide a gap between two columns is, in glyph heights, and through how many
 /// lines it has to run. Word spaces do not line up that often by chance. The same
@@ -1192,10 +1318,12 @@ fn split_rect_inner(
             rect.right as i32,
             rect.bottom as i32,
         );
-        let is_table = crate::pageseg::region_table_decision(tb, w, h, region).is_some_and(|d| {
-            d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD
-                && (!require_ruled || d.has_ruled_evidence())
-        });
+        let is_table = if require_ruled {
+            crate::pageseg::region_is_ruled_table(tb, w, h, region)
+        } else {
+            crate::pageseg::region_table_decision(tb, w, h, region)
+                .is_some_and(|d| d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD)
+        };
         if is_table {
             if let Some(bb) = ink_bbox(binary, w, rect) {
                 out.push(bb);
@@ -1211,17 +1339,23 @@ fn split_rect_inner(
     // vertical axis passes `true`".
     // ... and only in a rect with several text lines (`GUTTER_MIN_LINES`):
     // on a single line the word gaps look like a column grid.
+    // For the same reason only a wide gap parts such a line at all.
+    let lines = ink_runs(&row) >= GUTTER_MIN_LINES;
+    // Blurred lines touch, and then many are one run: one line is flat.
+    let first = row.iter().position(|&ink| ink).unwrap_or(0);
+    let last = row.iter().rposition(|&ink| ink).unwrap_or(0);
+    let flat = !lines && last - first < FLAT_GLYPHS * params.glyph_px;
     let vcut = axis_cuts(
         &col,
         params.min_gap_frac,
-        params.glyph_px,
+        if flat { LINE_GAP_GLYPHS } else { 1 } * params.glyph_px,
         params.min_region_px,
-        ink_runs(&row) >= GUTTER_MIN_LINES,
+        lines,
     );
     let hcut = axis_cuts(
         &row,
         params.min_gap_frac,
-        params.min_row_gap_px,
+        params.min_row_gap_px.max(usual_leading(&row)),
         params.min_region_px,
         false,
     )
@@ -1230,15 +1364,13 @@ fn split_rect_inner(
         none.then(|| heading_cut(binary, w, rect, &row, params))?
     });
 
-    // Before a cut across, which may only be the space between two lines.
-    let gutter = match &vcut {
-        None => long_gutter(binary, w, rect, params),
-        Some(_) => None,
-    };
-    let (vcut, hcut) = match gutter {
-        Some(Cut::Down(x)) => (Some((1, vec![x])), None),
-        Some(Cut::Across(ys)) => (None, Some((1, ys))),
-        None => (vcut, hcut),
+    // A gap between columns comes before any cut across, which may only be the
+    // space between two lines or paragraphs.
+    let (vcut, hcut) = match long_gutter(binary, w, rect, params) {
+        // With all others that go all the way down: `max_depth` is no width.
+        Some(Cut::Down(x)) => (Some(vcut.unwrap_or((1, vec![x]))), None),
+        Some(Cut::Across(ys)) if vcut.is_none() => (None, Some((1, ys))),
+        _ => (vcut, hcut),
     };
 
     // Choose the axis with the thickest valid valley; tie → vertical.

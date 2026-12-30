@@ -573,13 +573,18 @@ fn page_has_ruled_table(
 
 /// Whether one layout block is a table with printed rules on `binary`.
 fn is_ruled_table(binary: &[u8], w: usize, h: usize, r: crate::xy_cut::PageRect) -> bool {
-    crate::pageseg::region_table_decision(
-        binary,
-        w,
-        h,
-        (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32),
-    )
-    .is_some_and(|d| d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD && d.has_ruled_evidence())
+    let region = (r.left as i32, r.top as i32, r.right as i32, r.bottom as i32);
+    crate::pageseg::region_is_ruled_table(binary, w, h, region)
+}
+
+/// Whether a reading of the whole page found clearly more than one block by block,
+/// each given as its sure letters and its words. The words only have to do when
+/// neither has a sure letter.
+fn finds_more(whole: (usize, usize), blocks: (usize, usize)) -> bool {
+    if whole.0 + blocks.0 == 0 {
+        return whole.1 > blocks.1;
+    }
+    10 * whole.0 > 11 * blocks.0
 }
 
 /// The layout blocks [`LstmRecognizer::recognize_document_with_options`]
@@ -1090,12 +1095,23 @@ impl LstmRecognizer {
                     seen = Some((left, right));
                     for &(nl, nb, nr, nt) in &block.noise {
                         let vcenter = (nb + nt) as f32 / 2.0;
-                        // Down to where descenders reach, also on a line without
-                        // any: a comma hangs below the letters.
-                        let descent = row.line_m() * nl as f32 + row.parallel_c() + row.descdrop;
-                        if vcenter < bottom.min(descent.max(lines.floor)) || vcenter > top {
+                        // Down to where descenders reach and up to where
+                        // ascenders do, also on a line without any: a comma
+                        // hangs below the letters, a quote stands above them.
+                        let line = row.line_m() * nl as f32 + row.parallel_c();
+                        let descent = (line + row.descdrop).max(lines.floor);
+                        let ascent = (line + row.xheight + row.ascrise).min(lines.ceiling);
+                        if vcenter < bottom.min(descent) || vcenter > top.max(ascent) {
                             continue;
                         }
+                        // What stands on the line after its last letter is a
+                        // stop, and after a `1` or a quote it stands further off.
+                        let on_line = nt as f32 >= line && nb as f32 <= line + 0.2 * row.xheight;
+                        let reach = if on_line && nl > right {
+                            2.0 * reach
+                        } else {
+                            reach
+                        };
                         let dist = if nr < left {
                             (left - nr) as f32
                         } else if nl > right {
@@ -1593,17 +1609,24 @@ impl LstmRecognizer {
         // a genuine non-text block (a figure — fine) or a degenerate
         // over-split crop the row finder cannot handle (e.g. XY-cut carving a
         // sparse page into per-glyph micro-blocks) — which would silently
-        // LOSE text the whole-page reading finds. Arbitrate by total
-        // recognized words: only when a block came back empty, run the
-        // whole-page surface too and keep whichever recognized MORE words
-        // (ties → the blocked reading, whose column order is strictly
-        // better). The extra whole-page pass costs one recognition, paid only
-        // in the suspicious case, never on a cleanly-split page.
+        // LOSE text the whole-page reading finds. Arbitrate by the letters read
+        // surely, only when a block came back empty. Every page with a figure
+        // or a formula gets here, and across two columns their marks make many
+        // more words than there are: counted by words, the whole-page reading
+        // won and mixed the lines of the columns. It has to find clearly more.
         if any_block_empty || out.is_empty() {
             let whole = self.read_whole(grey, w, h, with, binarize_mode)?;
-            let words_of =
-                |ls: &[crate::renderer::LineWords]| ls.iter().map(|l| l.words.len()).sum::<usize>();
-            if words_of(&whole) > words_of(&out) {
+            // Its sure letters, and its words.
+            let found = |ls: &[crate::renderer::LineWords]| {
+                let words = || ls.iter().flat_map(|l| &l.words);
+                let sure = words()
+                    .filter(|w| crate::renderer::word_confidence(w) >= crate::turn::SURE)
+                    .map(|w| crate::renderer::word_text(&self.charset, w))
+                    .map(|t| t.chars().filter(|c| c.is_alphanumeric()).count())
+                    .sum();
+                (sure, words().count())
+            };
+            if finds_more(found(&whole), found(&out)) {
                 return Ok(whole);
             }
         }
@@ -1800,6 +1823,9 @@ impl LstmRecognizer {
             binarize_mode,
             ..crate::xy_cut::XyCutParams::default()
         };
+        // A rule down the page, or the dark edge of a scan, leaves no row blank,
+        // so nothing could be cut across it. The layout is found without them.
+        let layout_without_rules = opts.strip_borders;
         // `ruled_tables_only`: strip only when the page holds a ruled table.
         // A page without one then takes exactly the default path, so the
         // option is a no-op there (stripping an unevenly lit page removes
@@ -1914,11 +1940,22 @@ impl LstmRecognizer {
             Some((r, g, b)) => (r, g, b),
             None => (recog_grey, grey, &binary),
         };
+        let without_rules = |grey: &[u8]| {
+            let wanted = layout_without_rules && !rest_opts.strip_borders;
+            let ink = wanted.then(|| Self::binarize_page_with(grey, w, h, binarize_mode))?;
+            // On a page gone black the dark paper would count as a line, and take
+            // the text on it along.
+            if !crate::xy_cut::is_plausible(&ink, w, h) {
+                return None;
+            }
+            crate::pageseg::strip_borders_grey(grey, &ink, w, h)
+        };
         let mut lines = if !tables.is_empty() && !blank(&recog_binary, &recog_binary).contains(&0) {
             Vec::new()
         } else {
-            let rec_blocks =
-                segment_for_document(rest_recog, w, h, &xy_params, rest_binary, rest_opts);
+            let layout = without_rules(rest_recog);
+            let layout = layout.as_deref().unwrap_or(rest_recog);
+            let rec_blocks = segment_for_document(layout, w, h, &xy_params, rest_binary, rest_opts);
             if rec_blocks.len() <= 1 {
                 self.read_whole(rest_recog, w, h, with, binarize_mode)?
             } else {
@@ -1971,7 +2008,9 @@ impl LstmRecognizer {
         // rect — `grey` (not `recog_grey`) is used here deliberately,
         // unchanged from before this fix, since classification block
         // BOUNDARIES for non-table regions are not part of this fix's scope.
-        let mut rects = segment_for_document(rest_grey, w, h, &xy_params, rest_binary, rest_opts);
+        let layout = without_rules(rest_grey);
+        let layout = layout.as_deref().unwrap_or(rest_grey);
+        let mut rects = segment_for_document(layout, w, h, &xy_params, rest_binary, rest_opts);
         for (t, _) in &tables {
             let middle = t.rect.top + t.rect.bottom;
             let at = rects
@@ -2219,13 +2258,11 @@ impl LstmRecognizer {
         block: (i32, i32, i32, i32),
         require_ruled: bool,
     ) -> bool {
-        match crate::pageseg::region_table_decision(binary, w, h, block) {
-            Some(d) => {
-                d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD
-                    && (!require_ruled || d.has_ruled_evidence())
-            }
-            None => false,
+        if require_ruled {
+            return crate::pageseg::region_is_ruled_table(binary, w, h, block);
         }
+        crate::pageseg::region_table_decision(binary, w, h, block)
+            .is_some_and(|d| d.score >= crate::pageseg::TABLE_SCORE_THRESHOLD)
     }
 
     /// `LSTMRecognizer::SetRandomSeed` (`lstmrecognizer.h:287-291`): the exact
@@ -3140,6 +3177,26 @@ mod makerow_page_tests {
     /// under the 100 px structural-scale floor is skipped. Cropping the block —
     /// not the text-line union — is what keeps the borders and column corridors
     /// the decision keys on (the #39 fix).
+    /// Three pages of olmOCR-bench with formulas or pictures between their columns.
+    /// Read across the columns they give more words and fewer sure letters.
+    /// Disable: compare the words.
+    #[test]
+    fn more_words_are_not_more_text() {
+        for (whole, blocks) in [
+            ((3798, 1012), (4405, 972)),
+            ((2736, 628), (2957, 609)),
+            ((2118, 538), (2329, 512)),
+        ] {
+            assert!(!finds_more(whole, blocks));
+        }
+        assert!(finds_more((200, 40), (20, 4)), "blocks that lost text");
+        assert!(
+            finds_more((0, 9), (0, 0)),
+            "nothing sure, but only one read"
+        );
+        assert!(!finds_more((0, 0), (0, 0)));
+    }
+
     #[test]
     fn block_is_table_detects_grid_not_paragraph() {
         let (w, h) = (480usize, 280usize);
