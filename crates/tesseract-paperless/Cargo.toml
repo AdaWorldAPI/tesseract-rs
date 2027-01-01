@@ -139,13 +139,15 @@ deepnsm-v2 = { path = "../../../lance-graph/crates/deepnsm-v2", optional = true 
 # defect (re-measured). Drop the feature once a release gates `job.rs` too.
 # 2026-11-11: now 0.41.* / 14.* (lancedb 0.41.0 pins lance =14.0.2); `remote`
 # kept, not re-checked on 0.41.0.
-lancedb = { version = "0.41.*", default-features = false, features = ["remote"], optional = true }
-lance = { version = "14.*", default-features = false, optional = true }
-arrow = { version = "58", default-features = false, optional = true }
+# 2027-01-01: now 0.42.* / 15.* with arrow 59 (lancedb 0.42.1 pins lance =15.0.0),
+# the line lance-graph is on.
+lancedb = { version = "0.42.*", default-features = false, features = ["remote"], optional = true }
+lance = { version = "15.*", default-features = false, optional = true }
+arrow = { version = "59", default-features = false, optional = true }
 # `merge_insert`'s `execute` takes a `Box<dyn RecordBatchReader + Send>`; the
 # concrete `RecordBatchIterator` lives in `arrow-array` directly.
-arrow-array = { version = "58", default-features = false, optional = true }
-arrow-schema = { version = "58", default-features = false, optional = true }
+arrow-array = { version = "59", default-features = false, optional = true }
+arrow-schema = { version = "59", default-features = false, optional = true }
 futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "fs", "macros", "sync"], optional = true }
 serde_json = { version = "1", optional = true }
